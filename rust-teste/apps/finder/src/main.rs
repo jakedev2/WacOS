@@ -2403,6 +2403,7 @@ unsafe fn on_launch_request(cd: &COPYDATASTRUCT) -> LRESULT {
     // a reserva já tinha desenhado a pasta dela escondida: desenha a pasta pedida ANTES de aparecer
     paint();
     let _ = ShowWindow(h, SW_SHOWNORMAL);
+    garante_aberta(h);
     bring_to_front(h);
     let _ = UpdateWindow(h);
     sombra_update();
@@ -2414,6 +2415,15 @@ unsafe fn on_launch_request(cd: &COPYDATASTRUCT) -> LRESULT {
     }
     eprintln!("reserva usada: {cmd} (janela na tela em {} ms)", t0.elapsed().as_millis());
     LRESULT(comum::windows::Win32::System::Threading::GetCurrentProcessId() as isize)
+}
+/// Issue #505: o 1º ShowWindow de um processo troca o pedido pelo do STARTUPINFO de quem abriu (STARTF_USESHOWWINDOW);
+/// aberto por um lançador que pede minimizado (ShellExecute com SW_SHOWMINNOACTIVE, o Finder como gerenciador de
+/// arquivos padrão), o Finder abria sempre minimizado. O 2º pedido é respeitado: volta ao normal.
+unsafe fn garante_aberta(h: HWND) {
+    if IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() {
+        let _ = ShowWindow(h, SW_RESTORE);
+        let _ = ShowWindow(h, SW_SHOWNORMAL);
+    }
 }
 /// Antes de tudo: se há uma reserva pronta, entrega o pedido a ela e (no modo escolher) espera ela terminar para
 /// devolver o mesmo código de saída. Custa só abrir e fechar este processo. None: sem reserva (segue normal)
@@ -3082,6 +3092,7 @@ fn main() {
         } else {
             apply_launch(&l);
             let _ = ShowWindow(h, SW_SHOWNORMAL);
+            garante_aberta(h);
             bring_to_front(h);
             let _ = UpdateWindow(h);
             marcar_pedido(&args);

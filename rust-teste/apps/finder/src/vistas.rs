@@ -335,7 +335,10 @@ pub fn open(i: i32) {
     // programas e instaladores: pergunta antes (Abrir / Abrir como Administrador / Cancelar)
     let alvo = if x == "lnk" { thumbs::link_target(&e.path) } else { String::new() };
     let ext_exe = if alvo.is_empty() { x.clone() } else { thumbs::ext(&alvo) };
-    if ["exe", "msi", "bat", "cmd", "com", "ps1"].contains(&ext_exe.as_str()) {
+    // issue #539: como o Gatekeeper do Mac, só pergunta para o que veio da internet (Mark-of-the-Web); antes perguntava
+    // a cada programa, toda vez, e o Explorador não pergunta nada
+    let alvo_real = if alvo.is_empty() { e.path.clone() } else { alvo.clone() };
+    if ["exe", "msi", "bat", "cmd", "com", "ps1"].contains(&ext_exe.as_str()) && veio_da_internet(&alvo_real) {
         match crate::conflito::pergunta_executavel(s().hwnd, &e.label) {
             crate::conflito::Exec::Abrir => {}
             crate::conflito::Exec::Admin => {
@@ -352,6 +355,12 @@ pub fn open(i: i32) {
     unsafe {
         ShellExecuteW(s().hwnd, PCWSTR::null(), pc(&p), PCWSTR::null(), pc(&d), SW_SHOWNORMAL);
     }
+}
+/// o arquivo tem a marca de baixado da internet (fluxo :Zone.Identifier com ZoneId 3 = Internet ou 4 = Restrito)
+fn veio_da_internet(path: &str) -> bool {
+    let Ok(t) = std::fs::read(format!("{path}:Zone.Identifier")) else { return false };
+    let t = String::from_utf8_lossy(&t);
+    t.lines().filter_map(|l| l.trim().strip_prefix("ZoneId=")).any(|z| z.trim().parse::<u32>().is_ok_and(|n| n >= 3))
 }
 pub fn open_selection() {
     let sel: Vec<i32> = (0..s().items.len() as i32).filter(|&i| s().items[i as usize].sel).collect();
