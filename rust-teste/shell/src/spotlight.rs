@@ -2583,18 +2583,20 @@ fn compact() -> bool {
 fn since() -> f32 {
     ((anim::now() - s().reveal_at) / 1000.0) as f32
 }
-/// 0 = ainda na gota, 1 = no lugar (no vídeo: se separam de ~170 a ~330 ms)
+/// 0 = ainda na gota, 1 = no lugar (no vídeo: se separam de ~170 a ~330 ms). Antes a gota ficava parada 150 ms
+/// enquanto a ponta da cápsula recuava por cima dela e depois saltava de uma vez (gravação do usuário: 5 quadros
+/// parados e um pulo); agora começa a sair junto com a ponta, com uma mola um pouco mais macia, e chega no mesmo tempo
 fn circ_e(i: i32) -> f32 {
     if !s().reveal {
         return 0.0;
     }
-    let t = since() - 0.15 - i as f32 * 0.022;
+    let t = since() - 0.06 - i as f32 * 0.03;
     if t <= 0.0 {
         0.0
     } else if t > 1.2 {
         1.0
     } else {
-        anim::spring(t, 0.24, 0.78)
+        anim::spring(t, 0.32, 0.80)
     }
 }
 fn goo_animating() -> bool {
@@ -3018,7 +3020,9 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
         dc.DrawRoundedRectangle(&comum::rr(rf(0.5, 0.5, w_ - 0.5, h - 0.5), r_ - 0.5, r_ - 0.5), &br, 1.0, None);
     }
     // Golden Gate: a barra é uma cápsula escura e esfumada, com texto branco, centrada quando o painel é mais largo
-    let fpw = if gg { w_.min(GG_BAR_W) } else { pw };
+    // Tahoe: na cápsula com os círculos, o campo (e o microfone) acompanha a ponta que recua com a mola; antes o
+    // microfone pulava 256 px num quadro, porque st.pill vai direto para a largura curta quando o ponteiro chega
+    let fpw = if gg { w_.min(GG_BAR_W) } else if compact_ { cap_end(pw).max(pill_w()) } else { pw };
     let fx0 = if gg { (w_ - fpw) / 2.0 } else { 0.0 };
     let mut pf = p;
     let mut field_old = Matrix3x2::default();

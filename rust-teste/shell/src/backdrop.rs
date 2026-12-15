@@ -970,6 +970,25 @@ pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_fr
         && e.piece_tint.r == tint.r
         && e.piece_tint.a == tint.a
         && e.pieces.iter().zip(pieces).all(|(a, b)| a.r.left == b.r.left && a.r.top == b.r.top && a.r.right == b.r.right && a.r.bottom == b.r.bottom && a.radius == b.radius && a.goo == b.goo && a.broken == b.broken && a.circ.len() == b.circ.len());
+    // a gota do Spotlight: o retângulo da peça fica parado (a janela toda) enquanto a ponta da cápsula e os círculos
+    // andam dentro dele. Antes isso contava como "igual" e o vidro ficava parado por trás, com a cápsula ainda comprida
+    // (o rastro escuro) e pulando quando outra coisa redesenhava: a abertura dos quatro botões parecia engasgada
+    let forma_igual = |a: &Piece, b: &Piece| {
+        let rr = |x: &RectF, y: &RectF| x.left == y.left && x.top == y.top && x.right == y.right && x.bottom == y.bottom;
+        rr(&a.cap, &b.cap)
+            && a.cap_r == b.cap_r
+            && a.piso == b.piso
+            && a.circ.iter().zip(&b.circ).all(|(x, y)| x.point.x == y.point.x && x.point.y == y.point.y && x.radiusX == y.radiusX && x.radiusY == y.radiusY)
+    };
+    if same && !e.pieces.iter().zip(pieces).all(|(a, b)| forma_igual(a, b)) {
+        e.pieces = pieces.to_vec();
+        if e.real {
+            rg::redraw(e);
+        } else {
+            let _ = apply(e);
+        }
+        return;
+    }
     if same {
         // as mesmas peças, mas a janela abriu noutro monitor (Spotlight pelo Win no 2º monitor): troca o material já
         // neste quadro, sem esperar o tique de 250 ms do vidro real
