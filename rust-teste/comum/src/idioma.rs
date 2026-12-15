@@ -244,7 +244,7 @@ pub fn date_time(st: &SYSTEMTIME, kind: usize) -> String {
     if sep.is_empty() {
         sep = " ".into();
     }
-    format!("{}{}{:02}:{:02}", date(st, kind), sep, st.wHour, st.wMinute)
+    format!("{}{}{}", date(st, kind), sep, crate::ajustes::hora_curta(st.wHour, st.wMinute)) // issue #369: 12/24 h
 }
 
 pub fn locale_info(tipo: u32) -> String {

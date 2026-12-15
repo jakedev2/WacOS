@@ -91,6 +91,40 @@ pub fn interpretar(texto: &str) -> BTreeMap<String, String> {
     out
 }
 
+/// relogio_formato (issue #43) para os apps: "12", "24" ou "auto" (o formato do Windows). O mesmo que o Shell usa na
+/// barra de menus (shell::hora12); lido do ajustes.txt no máximo a cada 5 s.
+pub fn hora12() -> bool {
+    use std::sync::Mutex;
+    static C: Mutex<(u64, bool)> = Mutex::new((0, false));
+    let agora = unsafe { crate::windows::Win32::System::SystemInformation::GetTickCount64() };
+    let mut c = C.lock().unwrap_or_else(|e| e.into_inner());
+    if c.0 != 0 && agora.wrapping_sub(c.0) < 5000 {
+        return c.1;
+    }
+    let formato = caminho_padrao().and_then(|p| ler(&p).ok()).and_then(|m| m.get("relogio_formato").cloned()).unwrap_or_default();
+    let v = match formato.as_str() {
+        "12" => true,
+        "24" => false,
+        _ => {
+            let mut b = [0u16; 80];
+            let n = unsafe { crate::windows::Win32::Globalization::GetLocaleInfoEx(PCWSTR::null(), crate::windows::Win32::Globalization::LOCALE_STIMEFORMAT, Some(&mut b)) };
+            String::from_utf16_lossy(&b[..(n.max(1) as usize - 1).min(b.len())]).contains('h')
+        }
+    };
+    *c = (agora.max(1), v);
+    v
+}
+/// "14:05" ou "2:05 PM" conforme hora12()
+pub fn hora_curta(hora: u16, minuto: u16) -> String {
+    if !hora12() {
+        return format!("{hora:02}:{minuto:02}");
+    }
+    let h = match hora % 12 {
+        0 => 12,
+        x => x,
+    };
+    format!("{h}:{minuto:02} {}", if hora < 12 { "AM" } else { "PM" })
+}
 /// Lê o arquivo. Err se não abriu (o C++ devolve false). Bytes que não são UTF-8 viram U+FFFD em vez de falhar
 /// (o C++ com ccs=UTF-8 também não para no meio).
 pub fn ler(caminho: &Path) -> io::Result<BTreeMap<String, String>> {

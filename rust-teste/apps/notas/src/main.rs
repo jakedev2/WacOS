@@ -437,7 +437,7 @@ fn short_date(ft: u64) -> String {
     let s = local(ft);
     let (d, t) = (day_of(ft), day_of(now()));
     if d == t {
-        format!("{:02}:{:02}", s.wHour, s.wMinute)
+        comum::ajustes::hora_curta(s.wHour, s.wMinute) // issue #369: segue o formato de 12/24 h dos Ajustes
     } else if d == t - 1 {
         tr("Ontem")
     } else if t - d < 7 && t > d {
@@ -450,7 +450,7 @@ fn short_date(ft: u64) -> String {
 pub fn long_date(ft: u64) -> String {
     let s = local(ft);
     if idioma::pt() {
-        format!("{} de {} de {} às {:02}:{:02}", s.wDay, MONTHS[(s.wMonth as usize).clamp(1, 12) - 1], s.wYear, s.wHour, s.wMinute)
+        format!("{} de {} de {} às {}", s.wDay, MONTHS[(s.wMonth as usize).clamp(1, 12) - 1], s.wYear, comum::ajustes::hora_curta(s.wHour, s.wMinute))
     } else {
         idioma::date_time(&s, 0)
     }
