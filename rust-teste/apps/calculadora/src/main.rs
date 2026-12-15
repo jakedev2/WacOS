@@ -663,6 +663,9 @@ fn current_value() -> f64 {
 // ---------------------------------------------------------------------------
 // texto com sobrescritos e subscritos
 fn font(size: f32, wt: DWRITE_FONT_WEIGHT, serif: bool, fam: i32) -> IDWriteTextFormat {
+    // minimizada (cliente 0x0) o tamanho calculado da tela sai <= 0 ou NaN e o DirectWrite recusa: o unwrap derrubava
+    // a Calculadora ao voltar do Dock no modo Científica (GitHub #353)
+    let size = if size.is_finite() { size.max(1.0) } else { 1.0 };
     let key = ((size * 20.0).round() as i32, wt.0, serif, fam);
     if let Some(f) = a().fonts.get(&key) {
         return f.clone();
@@ -2689,6 +2692,9 @@ unsafe fn render_into(rt: &ID2D1RenderTarget) {
 fn render() {
     unsafe {
         let h = a().hwnd;
+        if IsIconic(h).as_bool() {
+            return; // minimizada: nada a desenhar (e o cliente 0x0 não serve para medir nada)
+        }
         if a().rt.is_none() {
             let mut rc = RECT::default();
             let _ = GetClientRect(h, &mut rc);
