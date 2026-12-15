@@ -2812,7 +2812,13 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 paint();
                 let _ = EndPaint(h, &ps);
             }
-            WM_WINDOWPOSCHANGED => sombra_update(),
+            WM_WINDOWPOSCHANGED => {
+                sombra_update();
+                // o DefWindowProc é quem gera WM_SIZE/WM_MOVE: sem ele a swap chain nunca mudava de tamanho e, ao
+                // redimensionar ou maximizar, o conteúdo ficava do tamanho antigo e o resto transparente/borrado
+                // (issues #113, #496, #499)
+                return DefWindowProcW(h, m, w_, l);
+            }
             WM_ACTIVATE => {
                 a().active = loword(w_.0) != WA_INACTIVE;
                 if let Some(sh) = SOMBRA.get().as_mut() {
