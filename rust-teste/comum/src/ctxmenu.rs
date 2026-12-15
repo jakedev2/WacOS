@@ -1361,6 +1361,11 @@ unsafe fn layout(l: &mut Level, sc: f32) -> (f32, f32) {
             if !m.sep && !m.header && m.icon == 0 && m.img == 0 && m.swatch == 0 && m.dots.is_empty() && (!golden() || golden_icon(&m.label)) {
                 m.icon = auto_icon(&m.label);
             }
+            // macOS 27: os menus perderam quase todos os ícones que o Tahoe pôs (também os que o app escolheu, como os
+            // do menu do Finder); só ficam os mesmos poucos de golden_icon
+            if golden() && m.icon != 0 && !golden_icon(&m.label) {
+                m.icon = 0;
+            }
         }
     }
     let (mut has_check, mut has_sub_, mut has_icon) = (false, false, false);
