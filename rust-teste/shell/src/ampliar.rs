@@ -349,12 +349,24 @@ fn check_ready(an: &mut Anim, now: u32) -> bool {
     }
     let el = now.wrapping_sub(an.poll_start);
     if an.flags & 8 != 0 {
-        if el >= 1200 {
+        // GitHub #573: em página de fundo liso ou alinhada à esquerda o layout novo muda menos de 25 % da área que as
+        // duas fotos têm em comum, o layout_velho dizia "velho" até o fim e o Chrome/Edge ficava 1,2 s parado atrás da
+        // foto (todo ampliar, nos registros). Agora vale também: a página pintou um quadro novo (mudou algo desde a 1ª
+        // conferência; o layout velho fica parado até o novo chegar) e esse quadro já não se mexe. Limite de 0,8 s
+        if el >= 800 {
             log!("ampliar: a página não mudou de layout em {el} ms, a foto sai assim mesmo");
             return true;
         }
         let Some(sig) = signature(an.h, an.to) else { return el >= 350 };
-        let pronta = !layout_velho(an, &sig);
+        if an.sig_first.is_empty() {
+            an.sig_first = sig.clone();
+            an.sig_last = sig.clone();
+        } else if sig_diff(&sig, &an.sig_first) > 2 {
+            an.changed = true;
+        }
+        let parado = sig_diff(&sig, &an.sig_last) <= 2;
+        an.sig_last = sig.clone();
+        let pronta = !layout_velho(an, &sig) || (an.changed && parado && el >= 120); // os primeiros quadros ao reaparecer ainda se acomodam
         if pronta {
             log!("ampliar: layout novo {el} ms depois de a janela aparecer");
         }
@@ -931,6 +943,9 @@ pub fn shown(h: HWND) {
         if an.h == h && (an.b.v.is_some() || an.show_at != 0) && an.fade_at == 0 && an.poll_start == 0 {
             if an.flags & 4 != 0 {
                 an.poll_start = tick(); // confere a janela (check_ready)
+                an.sig_first.clear();
+                an.sig_last.clear();
+                an.changed = false;
                 an.end = an.poll_start + 2500;
                 continue;
             }
