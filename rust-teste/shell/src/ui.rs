@@ -2376,7 +2376,8 @@ fn moldura_do_windows(img: &Img) -> i32 {
 /// amplia (bilinear, pixels pré-multiplicados) um quadrado pequeno
 fn amplia(img: &mut Img, alvo: u32) {
     let s = img.w;
-    if s >= alvo || s < 2 {
+    // só um quadrado de verdade: com w != h (o trim_to_square pode devolver 257x256) as linhas de baixo leem fora
+    if s >= alvo || s < 2 || img.h != s || img.px.len() < (s * s * 4) as usize {
         return;
     }
     let mut out = vec![0u8; (alvo * alvo * 4) as usize];

@@ -1295,8 +1295,11 @@ fn icon_key(r: &Res) -> String {
     }
 }
 /// moldura do Windows em volta de um ícone pequeno ampliado (borda opaca, faixa transparente por dentro)
-fn framed(sz: u32, px: &[u8]) -> bool {
-    if sz < 40 {
+fn framed(img: &ui::Img) -> bool {
+    // o trim_to_square deixa a imagem como veio quando ela já quase não tem margem (ex.: 257x256): só testa um
+    // quadrado de verdade, senão o px[...] lê além do fim (pânico em spotlight.rs, GitHub #309/#541/#551)
+    let (sz, px) = (img.w, &img.px[..]);
+    if sz < 40 || img.h != sz || px.len() < (sz as usize) * (sz as usize) * 4 {
         return false;
     }
     let a = |x: u32, y: u32| px[((y * sz + x) * 4 + 3) as usize];
@@ -1398,7 +1401,7 @@ fn imagem_do_app_mac(r: &Res, px: i32) -> Option<(ui::Img, bool, bool)> {
     let before = i.w;
     ui::trim_to_square(&mut i);
     let mut lowres = i.w < 96 && i.w < before;
-    if !lowres && framed(i.w, &i.px) {
+    if !lowres && framed(&i) {
         // só ícone pequeno: no tamanho grande o Windows põe uma moldura; vale o de 48 no quadrado cinza
         if let Some(mut s48) = ui::shell_image(&t, 48, true) {
             ui::trim_to_square(&mut s48);
