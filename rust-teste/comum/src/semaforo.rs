@@ -265,6 +265,16 @@ pub fn pick(normal: [Cor; 3], k: Kind) -> [Cor; 3] {
     }
 }
 
+/// issue #523: a cor das luzes com a janela inativa, uma só para o sistema todo. Medido no macOS (Finder e Ajustes do
+/// Sistema, as duas janelas inativas): branco a ~15 % por cima do material no escuro; no claro, preto a ~12 %
+/// (o cinza 0,84 sobre o fundo claro). Antes cada app tinha a sua (Ajustes 18 %, Finder cinza 0,24, Safari RGB 86).
+pub fn apagada(dark: bool) -> Cor {
+    if dark {
+        col(1.0, 1.0, 1.0, 0.15)
+    } else {
+        col(0.0, 0.0, 0.0, 0.12)
+    }
+}
 pub fn close() -> Cor {
     pick([col(1.0, 0.373, 0.341, 1.0), col(0.0, 0.0, 0.0, 0.0), col(0.0, 0.0, 0.0, 0.0)], Kind::Fill)[0]
 }

@@ -1872,13 +1872,7 @@ fn draw_lights(c: &Ctx) {
         // padrão do projeto: 14 pt, 23 entre centros; semaforos_direita=1 espelha para a direita
         let p = pt(semaforo::luz_x(k as i32, cw, 23.0, 23.0), 25.0);
         unsafe {
-            fill_ellipse(c, p, 7.0, if lit {
-                on[k]
-            } else if dark {
-                col(1.0, 1.0, 1.0, 0.18)
-            } else {
-                col(0.0, 0.0, 0.0, 0.16)
-            });
+            fill_ellipse(c, p, 7.0, if lit { on[k] } else { semaforo::apagada(dark) });
             semaforo::gloss(&c.rt, p, 7.0, &c.br);
             c.br.SetColor(&col(0.0, 0.0, 0.0, 0.14));
             c.rt.DrawEllipse(&ell(p, 6.75, 6.75), &c.br, 0.5, None);

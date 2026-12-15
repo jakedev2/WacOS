@@ -525,7 +525,7 @@ fn semaforos(cy: f32, x0: f32) {
         if aceso && golden {
             unsafe { semaforo::draw_mac27(rt(), i, p, raio, if e { 0.14 } else { 0.0 }) };
         } else {
-            let face = if aceso { c } else if e { rgb(86, 86, 89, 1.0) } else { rgb(202, 202, 205, 1.0) };
+            let face = if aceso { c } else { comum::semaforo::apagada(e) };
             circle(p, raio, face, true, 0.0);
             circle(p, raio - 0.3, col(0.0, 0.0, 0.0, 0.15), false, 0.6);
         }

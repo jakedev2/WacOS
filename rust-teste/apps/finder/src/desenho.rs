@@ -630,13 +630,7 @@ pub unsafe fn draw_lights(rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush) {
         let c = light_center(k as i32);
         // issue #169: no Abrir/Salvar (modal) o minimizar fica apagado, como numa folha do Mac
         let lit = lit && !(k == 1 && s().pick.on);
-        b.SetColor(&if lit {
-            fill[k]
-        } else if dark {
-            col(0.24, 0.24, 0.25, 1.0)
-        } else {
-            col(0.839, 0.839, 0.839, 1.0)
-        });
+        b.SetColor(&if lit { fill[k] } else { semaforo::apagada(dark) });
         rt.FillEllipse(&ell(c, 7.0, 7.0), b);
         semaforo::gloss(rt, c, 7.0, b);
         b.SetColor(&if lit {
