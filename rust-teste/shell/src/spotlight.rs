@@ -63,6 +63,10 @@ const LEO_COL: f32 = 112.0;
 const APP_CELL_H: f32 = 92.0;
 const APP_ICON: f32 = 77.0;
 const APP_COLS: f32 = 7.0;
+/// colunas da grade de apps: 5 no Tahoe (painel da largura da barra), 7 no macOS 27 e no Sequoia
+fn app_cols() -> f32 {
+    if liquid::on() && !gg() { 5.0 } else { APP_COLS }
+}
 const APP_ICON_TOP: f32 = 1.0;
 /// GitHub #15: no Tahoe e no Golden Gate o Launchpad abre esta grade (Apps), que não lia o "Tamanho dos ícones do
 /// Launchpad" (launchpad_icones: 1 grande, 0,85 médio, 0,7 pequeno). A grade fica; o ícone encolhe no centro do lugar dele.
@@ -523,11 +527,18 @@ const TF_CHIP: usize = 6;
 fn tf(i: usize) -> IDWriteTextFormat {
     s().tf.as_ref().unwrap()[i].clone()
 }
+/// o Spotlight no desenho do macOS 27 (cápsula escura "Pesquisar ou Perguntar", painel separado e mais largo). Padrão:
+/// mesmo no tema Golden Gate, o do Tahoe (pílula clara com os quatro botões, que cresce numa peça só com os resultados);
+/// spotlight_estilo=golden volta ao do macOS 27
+fn gg() -> bool {
+    liquid::golden() && shell::setting("spotlight_estilo", "tahoe") == "golden"
+}
 fn metricas() {
     let st = s();
     let t = liquid::on();
     st.w = if t {
-        if st.mode == 1 {
+        // Tahoe: o painel Aplicativos fica da largura da barra (5 colunas), como no vídeo da Apple; o macOS 27 alarga
+        if st.mode == 1 && gg() {
             764.0
         } else {
             640.0
@@ -539,7 +550,7 @@ fn metricas() {
     st.card_h = if t { 57.0 } else { 66.0 };
     st.circ_gap = if t { 8.0 } else { 12.0 };
     st.gg_gap = 0.0;
-    if t && liquid::golden() {
+    if t && gg() {
         st.w = if st.mode == 1 { 842.0 } else { GG_BAR_W };
         st.field_h = 85.0;
         st.card_h = 63.5;
@@ -1652,7 +1663,7 @@ fn chips() -> Vec<String> {
     }
     if st.mode == 1 {
         (1..launchpad::category_count()).map(launchpad::category_name).collect()
-    } else if st.mode == 2 || (st.mode == 0 && liquid::golden()) {
+    } else if st.mode == 2 || (st.mode == 0 && gg()) {
         ["Documentos", "Pastas", "Imagens", "Músicas e Filmes", "Outros"].iter().map(|x| tr(x)).collect()
     } else {
         Vec::new()
@@ -1660,7 +1671,7 @@ fn chips() -> Vec<String> {
 }
 fn has_chips() -> bool {
     let st = s();
-    (mode_panel() && st.mode != 3) || (liquid::golden() && st.mode == 0 && !st.query.is_empty())
+    (mode_panel() && st.mode != 3) || (gg() && st.mode == 0 && !st.query.is_empty())
 }
 /// macOS 27: com fichas, a lista começa 6 abaixo delas
 fn list_top() -> f32 {
@@ -1668,7 +1679,7 @@ fn list_top() -> f32 {
     if liquid::leopard() {
         return st.field_h + 1.0;
     }
-    if liquid::golden() && has_chips() {
+    if gg() && has_chips() {
         st.field_h + st.gg_gap + 52.0
     } else {
         st.field_h + 1.0 + st.gg_gap + if has_chips() { CHIPS_H } else { 0.0 }
@@ -1676,7 +1687,7 @@ fn list_top() -> f32 {
 }
 fn chip_allows(k: Kind, name: &str) -> bool {
     let st = s();
-    let gg_all = liquid::golden() && st.mode == 0;
+    let gg_all = gg() && st.mode == 0;
     if st.chip == 0 || (!mode_panel() && !gg_all) {
         return true;
     }
@@ -1795,7 +1806,7 @@ fn build_mode() {
                 v.sort_by_key(|r| rank.get(&r.name).copied().unwrap_or(1 << 30));
             }
             // macOS 27 (Apps.png): a primeira fileira são os 7 mais usados, separada por uma linha fina
-            if liquid::golden() && !st.apps_list && st.chip == 0 && v.len() > 14 {
+            if gg() && !st.apps_list && st.chip == 0 && v.len() > 14 {
                 let mut top = v.clone();
                 top.sort_by(|a, b| b.score.cmp(&a.score));
                 for r in top.into_iter().take(7) {
@@ -2036,7 +2047,7 @@ fn build_kill(q: &str) {
     st.kill_armed = -1;
     let procs = list_processes();
     let order = kill_order(&procs, q);
-    if !liquid::golden() {
+    if !gg() {
         st.rows.push(row(&tr_pick("Processos", "Processes"), -1, RowType::Head));
     }
     for i in order.into_iter().take(300) {
@@ -2129,7 +2140,7 @@ fn rebuild() {
     if q.is_empty() {
         if mode_panel() {
             build_mode();
-        } else if liquid::golden() && st.mode == 0 {
+        } else if gg() && st.mode == 0 {
             // macOS 27: com o campo vazio, a lista mostra os modos com os atalhos à direita
             for k in 0..4 {
                 let mut m = row("", -1, RowType::Mode);
@@ -2275,7 +2286,7 @@ fn rebuild() {
         groups.push((tr("Sugestões do Google"), web));
     }
     // macOS 27: uma lista só, sem cabeçalhos, sem o cartão do melhor resultado e sem miniaturas
-    let flat = liquid::golden();
+    let flat = gg();
     for (g, (head, list)) in groups.into_iter().enumerate() {
         let card = top.is_some() && g == 0 && !flat;
         let tiles = !flat && head == section(Kind::Image);
@@ -2320,7 +2331,7 @@ fn layout() -> f32 {
         }
         return y + 4.0;
     }
-    let gg = liquid::golden();
+    let gg = gg();
     let mut y = if gg {
         if st.mode == 1 {
             17.5
@@ -2336,7 +2347,7 @@ fn layout() -> f32 {
     let mut in_tiles = false;
     // macOS 27 (Apps.png): 7 colunas de 115 a 18,5 da borda, fileiras de 102
     let gpad = if gg { 18.5 } else { PAD };
-    let cell_w = if gg { 115.0 } else { (w_ - 2.0 * PAD) / APP_COLS };
+    let cell_w = if gg { 115.0 } else { (w_ - 2.0 * PAD) / app_cols() };
     let cell_h = if gg { 102.0 } else { APP_CELL_H };
     let mut col = 0;
     let card_h = st.card_h;
@@ -2349,7 +2360,7 @@ fn layout() -> f32 {
             if r.sect == 8 {
                 y += 15.0;
             }
-            if col == APP_COLS as i32 {
+            if col == app_cols() as i32 {
                 col = 0;
                 y += cell_h;
             }
@@ -2429,7 +2440,7 @@ struct Pal {
 fn colors() -> Pal {
     let p = |a: [Cor; 8]| Pal { tint: a[0], text: a[1], text2: a[2], sep: a[3], sel: a[4], hi: a[5], card: a[6], place: a[7] };
     // macOS 27: sempre escuro e esfumado, com texto branco, também no modo claro
-    if liquid::golden() {
+    if gg() {
         return p([col(0.09, 0.07, 0.06, 0.42), col(1.0, 1.0, 1.0, 0.95), col(1.0, 1.0, 1.0, 0.55), col(1.0, 1.0, 1.0, 0.10), crate::ui::destaque_ou(col(0.04, 0.45, 0.96, 1.0)), col(1.0, 1.0, 1.0, 0.14), col(1.0, 1.0, 1.0, 0.08), col(1.0, 1.0, 1.0, 0.50)]);
     }
     if ui::dark() {
@@ -2567,7 +2578,7 @@ fn accessory(r: &Res) -> String {
 // ---- Tahoe: a cápsula comprida; com o ponteiro em cima, a ponta recua e a gota se divide nos quatro círculos
 fn compact() -> bool {
     let st = s();
-    liquid::on() && !liquid::golden() && st.query.is_empty() && st.mode == 0 && st.h <= st.field_h + 1.5
+    liquid::on() && !gg() && st.query.is_empty() && st.mode == 0 && st.h <= st.field_h + 1.5
 }
 fn since() -> f32 {
     ((anim::now() - s().reveal_at) / 1000.0) as f32
@@ -2596,7 +2607,7 @@ fn pill_w() -> f32 {
 /// 0 cápsula, 1 painel
 fn morph_t() -> f32 {
     let st = s();
-    if liquid::on() && !liquid::golden() && st.pill >= 0.0 {
+    if liquid::on() && !gg() && st.pill >= 0.0 {
         ((st.pill - pill_w()) / (st.w - pill_w())).clamp(0.0, 1.0)
     } else {
         1.0
@@ -2635,7 +2646,7 @@ fn mode_name(m: i32) -> String {
         1 => tr("Aplicativos"),
         2 => tr("Arquivos"),
         3 => tr("Ações"),
-        _ if liquid::golden() => tr("Pesquisar ou Perguntar"),
+        _ if gg() => tr("Pesquisar ou Perguntar"),
         _ => tr("Busca do Spotlight"),
     }
 }
@@ -2805,7 +2816,7 @@ fn tinta_gg() -> Cor {
     col(0.09, 0.07, 0.06, a)
 }
 fn tahoe_tint() -> Cor {
-    let gg = liquid::golden();
+    let gg = gg();
     if gg {
         tinta_gg()
     } else if !liquid::on() {
@@ -2888,7 +2899,7 @@ pub fn paint() {
             }
         }
         backdrop::set_pieces(st.back, st.w * k, h * k, &pcs, tint, 10.0);
-    } else if liquid::golden() && (real || !compact_) {
+    } else if gg() && (real || !compact_) {
         // o campo e o painel de baixo são duas peças, com ou sem o vidro real (GitLab #16: sem ele o vidro era um
         // retângulo só, da largura do painel, e ficava um desfoque largo dos dois lados do campo, mais estreito)
         let fpw = st.w.min(GG_BAR_W);
@@ -2914,7 +2925,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
     let Ok(br) = dc.CreateSolidColorBrush(&p.text, None) else { return };
     let (w_, fh) = (st.w, st.field_h);
     let h = st.h;
-    let gg = liquid::golden();
+    let gg = gg();
     let tint = tahoe_tint();
     let mut base = Matrix3x2::default();
     dc.GetTransform(&mut base);
@@ -3584,7 +3595,7 @@ fn step() -> bool {
     moving |= now - st.list_in < 260.0;
     let target_h = panel_h();
     let list_h = (target_h - list_top()).max(0.0);
-    if liquid::golden() {
+    if gg() {
         // macOS 27: o painel não cresce; aparece do tamanho final, esmaecido, em ~140 ms
         if st.h <= fh + 1.5 && target_h > fh + 1.5 {
             st.panel_in_at = now + if now - st.open_at < 100.0 { 110.0 } else { 0.0 };
@@ -4378,7 +4389,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                     st.key_nav = true;
                     let dir = if VIRTUAL_KEY(vk) == VK_UP { -1 } else { 1 };
                     if st.sel >= 0 && st.rows[st.sel as usize].ty == RowType::App {
-                        let i = st.sel + dir * APP_COLS as i32;
+                        let i = st.sel + dir * app_cols() as i32;
                         if i >= 0 && (i as usize) < st.rows.len() && st.rows[i as usize].ty == RowType::App {
                             st.sel = i;
                             animate();
@@ -4965,7 +4976,7 @@ pub fn largura_campo() -> f32 {
         560.0
     } else if !liquid::on() {
         720.0
-    } else if liquid::golden() {
+    } else if gg() {
         GG_BAR_W
     } else {
         640.0
@@ -5084,7 +5095,7 @@ fn open_with(mode: i32) {
         st.h = st.field_h;
         st.scroll_now = 0.0;
     }
-    if !st.visible && liquid::golden() && st.foto.is_none() {
+    if !st.visible && gg() && st.foto.is_none() {
         mede_fundo();
         log!("spotlight: fundo atrás do painel {:.2} (tinta {:.0} %)", st.fundo_lum, tinta_gg().a * 100.0);
     }
