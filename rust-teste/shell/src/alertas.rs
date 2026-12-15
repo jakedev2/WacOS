@@ -1534,6 +1534,25 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             }
             LRESULT(0)
         }
+        // GitHub #576: sem isto o Alt+F4 (ou um WM_CLOSE de fora) caía no DefWindowProc e destruía o alerta; o fundo
+        // de vidro e a sombra ficavam na tela, vazios, e a pergunta seguia "aberta" (nenhum alerta novo abria). Fechar
+        // vale como Cancelar, e a janela continua viva para o próximo alerta
+        WM_CLOSE => {
+            if aberto() {
+                answer(false, false);
+            } else {
+                close();
+            }
+            LRESULT(0)
+        }
+        WM_SYSCOMMAND if (w_.0 & 0xFFF0) as u32 == SC_CLOSE => {
+            if aberto() {
+                answer(false, false);
+            } else {
+                close();
+            }
+            LRESULT(0)
+        }
         WM_MOVE => {
             if IsWindowVisible(st.back).as_bool() {
                 let mut r = RECT::default();

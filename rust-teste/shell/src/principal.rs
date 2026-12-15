@@ -300,6 +300,16 @@ fn post(m: u32, w: usize, l: isize) {
         let _ = PostMessageW(msg(), m, WPARAM(w), LPARAM(l));
     }
 }
+/// janelas do Shell que tratam o Alt+F4 (WM_CLOSE / SC_CLOSE) por conta própria: a mesa abre o Desligar, as outras
+/// fecham direito. As demais morriam no DefWindowProc (GitHub #576)
+fn fecha_sozinha(h: HWND) -> bool {
+    const TRATAM: [&str; 14] = [
+        "SequoiaMesa", "SequoiaMesaControle", "ShellMesaDono", "ShellBloqueio", "ShellBloqueioControle", "ShellDashboard", "ShellSpaces",
+        "ShellIconPicker", "ShellNovidades", "ShellPilha", "ShellSeletor", "ShellSiri", "ShellSobre", "ShellTimeMachine",
+    ];
+    let c = shell::class_name(unsafe { GetAncestor(h, GA_ROOT) });
+    TRATAM.iter().any(|t| c == *t)
+}
 fn inject(vk: u32, up: bool) {
     let mut i = INPUT { r#type: INPUT_KEYBOARD, ..Default::default() };
     let ext = vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32;
@@ -405,6 +415,25 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 post(WM_APP_VOLUME, vk as usize, 0);
             }
             return LRESULT(1);
+        }
+        // GitHub #576: Alt+F4 numa janela do próprio Shell que não trata o fechar (o alerta do Desligar, o Spotlight,
+        // o Launchpad...) virava SC_CLOSE -> WM_CLOSE -> DestroyWindow no DefWindowProc: a janela sumia, o fundo de
+        // vidro e a sombra ficavam na tela, vazios, e nada mais abria até reiniciar o WacOS. Nelas o Alt+F4 vale como
+        // Esc (fecha como o Mac fecha um painel); as que tratam o fechar (a mesa, o Sobre, a Siri...) seguem normais
+        if down && !ours && vk == VK_F4.0 as u32 && k.flags.0 & LLKHF_ALTDOWN.0 != 0 && !down_now(VK_CONTROL) && !down_now(VK_SHIFT) {
+            let fg = GetForegroundWindow();
+            let mut pid = 0u32;
+            let tid = if fg.0.is_null() { 0 } else { GetWindowThreadProcessId(fg, Some(&mut pid)) };
+            if tid != 0 && pid == GetCurrentProcessId() && !fecha_sozinha(fg) {
+                let mut gi = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+                let alvo = if GetGUIThreadInfo(tid, &mut gi).is_ok() && !gi.hwndFocus.0.is_null() { gi.hwndFocus } else { fg };
+                let _ = PostMessageW(alvo, WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(1));
+                let _ = PostMessageW(alvo, WM_KEYUP, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0xC000_0001u32 as isize));
+                inject(0xE8, false); // a tecla muda: o Alt solto não vira um "Alt sozinho" (o menu da janela)
+                inject(0xE8, true);
+                log!("Alt+F4 em {} do Shell: vale como Esc (#576)", shell::class_name(fg));
+                return LRESULT(1);
+            }
         }
     }
     if locked {
