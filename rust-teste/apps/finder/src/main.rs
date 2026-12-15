@@ -35,6 +35,7 @@ mod padrao;
 mod painel;
 mod pasta;
 mod pastacor;
+mod personalizar; // Personalizar Pasta… em painel, como no macOS 26/27
 mod quicklook;
 mod rodape;
 mod search;

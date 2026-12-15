@@ -479,6 +479,7 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
     const M_PCOLOR0: i32 = 200;
     const M_PEMOJI0: i32 = 220;
     const M_PRESET: i32 = 260;
+    const M_PCUSTOM: i32 = 262;
     let i_ = |l: String, id: i32, icon: u16| Item::new(l, id).icon(icon);
     let novos = if paths.is_empty() { comum::novoarq::tipos() } else { Vec::new() };
     let mut items: Vec<Item> = Vec::new();
@@ -498,22 +499,8 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
         }
         if all_dirs {
             items.push(i_(tr("Abrir em Nova Aba"), M_OPENTAB, 0xE8A7));
-            // Personalizar Pasta (Tahoe): fileira de cores e os símbolos
-            let cur = pastacor::get(&paths[0]);
-            let mut pers = i_(tr("Personalizar Pasta"), 0, 0xE790);
-            let mut row = Item::new(" ", 0);
-            for c in 0..pastacor::COUNT {
-                let (r, g, b) = pastacor::COLORS[c];
-                row.dots.push(Dot { id: M_PCOLOR0 + c as i32, rgb: (r as u32) << 16 | (g as u32) << 8 | b as u32, on: cur.as_ref().is_some_and(|i| i.color == c as i32) });
-            }
-            pers.sub.push(row);
-            pers.sub.push(Item::sep());
-            for (k, e) in pastacor::EMOJIS.iter().enumerate() {
-                pers.sub.push(Item::new(*e, M_PEMOJI0 + k as i32).checked(cur.as_ref().is_some_and(|i| i.emoji == *e)));
-            }
-            pers.sub.push(Item::sep());
-            pers.sub.push(Item::new(tr("Voltar ao Padrão"), M_PRESET).disabled(cur.is_none()));
-            items.push(pers);
+            // Personalizar Pasta… (macOS 26/27): abre um painel com a prévia, as cores e os emojis, não um submenu
+            items.push(i_(tr("Personalizar Pasta…"), M_PCUSTOM, 0xE790));
             items.push(i_(tr("Adicionar ao Dock"), M_DOCK, 0xE718)); // issue #469
             items.push(i_(tr("Adicionar ao Launchpad"), M_LAUNCHPAD, 0xE80A));
         } else {
@@ -664,6 +651,9 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
                 let _ = handlers[(id - M_WITH0) as usize].Invoke(&d);
             }
         }
+    }
+    if id == M_PCUSTOM && !paths.is_empty() {
+        crate::personalizar::show(s().hwnd, screen, paths.to_vec(), s().dark, s().tahoe, &s().ui_family.clone());
     }
     let n_emoji = pastacor::EMOJIS.len() as i32;
     if (M_PCOLOR0..M_PCOLOR0 + pastacor::COUNT as i32).contains(&id) || (M_PEMOJI0..M_PEMOJI0 + n_emoji).contains(&id) || id == M_PRESET {

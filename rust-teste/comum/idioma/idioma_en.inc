@@ -1307,3 +1307,5 @@
 { L"Manter Ambos", L"Keep Both" },
 { L"Não foi possível adicionar ao Launchpad", L"Couldn't add to Launchpad" },
 { L"Tentar Novamente", L"Try Again" },
+// Personalizar Pasta em painel (Finder)
+{ L"Personalizar Pasta…", L"Customize Folder…" },
