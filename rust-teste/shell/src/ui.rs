@@ -2096,6 +2096,22 @@ pub fn file_image(path: &str, px: i32) -> Option<Img> {
     }
     shell_image(path, px, false).or_else(|| shell_image(path, px, true))
 }
+/// issue #189: uma pasta comum (sem ícone próprio no desktop.ini) com a pasta do Mac do tema, como na mesa; o ícone do
+/// Windows (com a borda escura) aparecia na Pilha do Dock e na Grade/Leque dos Downloads
+pub fn mac_folder_image(path: &str, px: i32) -> Option<Img> {
+    if !std::path::Path::new(path).is_dir() || crate::mesa::icone_proprio(path) {
+        return None;
+    }
+    let png = pack_icon("folder default");
+    if png.is_empty() {
+        return None;
+    }
+    let mut i = load_png(&png)?;
+    if px > 0 {
+        downscale(&mut i, px as u32);
+    }
+    Some(i)
+}
 /// ícone de documento do Mac para arquivo sem miniatura (comum\docicone.h): folha com o canto dobrado e o tipo
 pub fn doc_pixels(name: &str, px: i32) -> Option<Img> {
     if px < 8 {

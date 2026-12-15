@@ -1304,7 +1304,7 @@ fn refresh_stack(px: i32) {
         return;
     }
     d().stack_paths = paths.clone();
-    let carrega = move || -> Vec<(String, ui::Img)> { paths.iter().filter_map(|p| ui::file_image(p, px).map(|i| (p.clone(), i))).collect() };
+    let carrega = move || -> Vec<(String, ui::Img)> { paths.iter().filter_map(|p| ui::mac_folder_image(p, px).or_else(|| ui::file_image(p, px)).map(|i| (p.clone(), i))).collect() };
     if shell::foto() {
         *STACK_NEW.lock().unwrap() = Some(carrega());
         return;
