@@ -724,7 +724,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
                 let clicou = GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0;
                 // o mesmo com o app que estava na frente antes do clique no Dock (clicar num app e logo na pasta
                 // Downloads): o Windows devolvia o foco a ele e a pilha abria e fechava sozinha
-                if st.open && !st.closing && !clicou && anim::now() - st.open_at < 700.0 {
+                if st.open && !st.closing && !clicou && anim::now() - st.open_at < GRACA_FOCO {
                     log!("pilha: o foco foi para outra janela ({}) logo depois de abrir; pegando de volta", if to.0.is_null() { String::new() } else { shell::class_name(to) });
                     let _ = PostMessageW(h, WM_PL_REFOCO, WPARAM(0), LPARAM(0));
                     return LRESULT(0);
@@ -1028,7 +1028,7 @@ fn load_files(files: &[String], px: i32, manter: bool) {
                 }
             }
             if img.is_none() {
-                img = ui::file_image(p, px);
+                img = ui::mac_folder_image(p, px).or_else(|| ui::file_image(p, px));
             }
             let Some(img) = img else { continue };
             cache_put(chave(p), p, &img);
@@ -1175,10 +1175,17 @@ fn fora_fecha() -> bool {
                 return true;
             }
         }
+        // issue #13: o Windows às vezes devolve o foco ao app de antes um pouco depois do clique no Dock (mais de
+        // 300 ms); sem clique novo, isso não é o usuário saindo da pilha: nos primeiros 1,5 s o WM_ACTIVATE pega de volta
+        if anim::now() - st.open_at < GRACA_FOCO {
+            return false;
+        }
         let fg = GetForegroundWindow();
         !fg.0.is_null() && fg.0 as isize != FRENTE_AO_ABRIR.load(Ordering::Relaxed) && !nossa(fg)
     }
 }
+/// quanto tempo depois de abrir uma troca de foco sem clique novo não fecha a pilha (issue #13)
+const GRACA_FOCO: f64 = 1500.0;
 fn pega_foco() {
     let st = s();
     unsafe {
