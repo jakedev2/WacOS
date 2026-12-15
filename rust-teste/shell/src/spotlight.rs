@@ -2583,24 +2583,25 @@ fn compact() -> bool {
 fn since() -> f32 {
     ((anim::now() - s().reveal_at) / 1000.0) as f32
 }
-/// 0 = ainda na gota, 1 = no lugar (no vídeo: se separam de ~170 a ~330 ms). Antes a gota ficava parada 150 ms
-/// enquanto a ponta da cápsula recuava por cima dela e depois saltava de uma vez (gravação do usuário: 5 quadros
-/// parados e um pulo); agora começa a sair junto com a ponta, com uma mola um pouco mais macia, e chega no mesmo tempo
+/// 0 = ainda na gota, 1 = no lugar. Medido quadro a quadro num vídeo do Tahoe (30 fps): a cauda já se forma enquanto
+/// a ponta recua (40 ms); em ~100 ms são quatro contas grudadas, com 65 % da altura; o fio solta da cápsula em ~170 ms,
+/// as contas se separam em ~200-240 ms e param em ~300 ms, sem quicar. Sem espera no começo: as da direita atrasam
+/// um pouco, o que afina a cauda para a ponta
 fn circ_e(i: i32) -> f32 {
     if !s().reveal {
         return 0.0;
     }
-    let t = since() - 0.06 - i as f32 * 0.03;
+    let t = since() - i as f32 * 0.015;
     if t <= 0.0 {
         0.0
     } else if t > 1.2 {
         1.0
     } else {
-        anim::spring(t, 0.32, 0.80)
+        anim::spring(t, 0.36, 0.92)
     }
 }
 fn goo_animating() -> bool {
-    s().reveal && anim::now() - s().reveal_at < 950.0
+    s().reveal && anim::now() - s().reveal_at < 650.0
 }
 fn pill_w() -> f32 {
     let st = s();
@@ -2630,7 +2631,7 @@ fn circle_now(i: i32, cdx: f32) -> RectF {
     let x0 = (c0.left + c0.right) / 2.0 + cdx;
     let xs = x0 - r * 0.55 + (xf - x0) * 0.62;
     let cx = xs + (xf - xs) * e;
-    let grow = 0.70 + 0.30 * e.min(1.0);
+    let grow = 0.40 + 0.60 * e.min(1.0); // a cauda começa fina (no vídeo, ~45 % da altura) e as contas crescem no lugar
     let sp = (e * (1.0 - e) * 4.0).clamp(0.0, 1.0);
     let (rx, ry) = (r * grow * (1.0 + 0.10 * sp), r * grow * (1.0 - 0.05 * sp));
     rf(cx - rx, fh / 2.0 - ry, cx + rx, fh / 2.0 + ry)
@@ -2641,7 +2642,7 @@ fn cap_end(pw: f32) -> f32 {
     if !st.reveal {
         return st.w;
     }
-    st.w - (st.w - pw) * anim::spring(since(), 0.20, 0.64)
+    st.w - (st.w - pw) * anim::spring(since(), 0.18, 0.92) // ~100 ms, quase sem passar do ponto (no vídeo, nada)
 }
 fn mode_name(m: i32) -> String {
     match m {
@@ -3005,7 +3006,8 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
                     liquid::rim(&rt, c, cr, dark, 0.8, if hov { 1.0 } else { 0.0 }, lx, ly);
                 }
                 const SYMS: [&str; 4] = ["square.grid.2x2", "folder", "slider.horizontal.3", "rectangle.on.rectangle"];
-                br.SetColor(&col(p.text2.r, p.text2.g, p.text2.b, p.text2.a * ((e - 0.55) / 0.4).clamp(0.0, 1.0)));
+                // os símbolos chegam no fim, quando as contas já se separaram (no vídeo: borrados em ~200 ms, nítidos em ~280)
+                br.SetColor(&col(p.text2.r, p.text2.g, p.text2.b, p.text2.a * ((e - 0.72) / 0.24).clamp(0.0, 1.0)));
                 let (cx, sz) = ((c.left + c.right) / 2.0, 11.0);
                 sym(&rt, SYMS[i as usize], rf(cx - sz, fh / 2.0 - sz, cx + sz, fh / 2.0 + sz), &br);
             }
