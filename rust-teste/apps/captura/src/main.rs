@@ -1757,7 +1757,10 @@ fn show_options() {
     ]);
     let o = &a().ov[ss().bar_ov];
     let oh = o.h;
-    let p = POINT { x: ss().btn[B_OPTIONS].left, y: ss().btn[B_OPTIONS].top - (6.0 * o.m.sc) as i32 };
+    // abre para cima do botão, centrado nele, como no Mac (para baixo saía da tela: a barra fica no pé dela)
+    let b = ss().btn[B_OPTIONS];
+    let p = POINT { x: (b.left + b.right) / 2, y: b.top - (6.0 * o.m.sc) as i32 };
+    ctxmenu::above_next();
     let prev = unsafe {
         let prev = GetForegroundWindow();
         focus_for_menu(oh);
@@ -2258,6 +2261,20 @@ fn focus_for_menu(h: HWND) {
         keybd_event(0xE8, 0, KEYEVENTF_KEYUP, m);
         keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, m);
         let _ = SetForegroundWindow(h);
+        // issue #336: o menu fecha na hora se a dona não está na frente (o laço do ctxmenu confere). A barra é
+        // WS_EX_NOACTIVATE e o truque do Alt nem sempre destrava o foco (o Shell segura o Alt com o mapeamento do Mac):
+        // o botão Opções "não fazia nada". Segunda tentativa: ligada à fila da janela da frente, como o Windows permite
+        if GetForegroundWindow() != h {
+            let fg = GetForegroundWindow();
+            let ft = if fg.0.is_null() { 0 } else { GetWindowThreadProcessId(fg, None) };
+            let me = GetCurrentThreadId();
+            let ligou = ft != 0 && ft != me && AttachThreadInput(ft, me, true).as_bool();
+            let _ = BringWindowToTop(h);
+            let _ = SetForegroundWindow(h);
+            if ligou {
+                let _ = AttachThreadInput(ft, me, false);
+            }
+        }
     }
 }
 fn thumb_menu(h: HWND) {

@@ -1269,6 +1269,8 @@ fn layout() -> Geo {
 fn cell_center(g: &Geo, k: usize) -> Ponto {
     pt(g.left + (k % COLS) as f32 * g.step, g.top + (k / COLS) as f32 * g.row_step)
 }
+/// o cursor da busca (x, cima, baixo em DIP), anotado ao desenhar o campo (issue #277)
+static IME_CURSOR: Global<(f32, f32, f32)> = Global::new((0.0, 0.0, 0.0));
 fn search_rect(g: &Geo) -> RectF {
     if liquid::on() {
         return rf(g.w / 2.0 - 240.0 * g.k, 24.0 * g.k, g.w / 2.0 + 240.0 * g.k, 64.0 * g.k);
@@ -1529,6 +1531,8 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, g: &Geo) {
         // Discord ("Overtyped"): busca longa passava da caixa. Fica recortada nela, rolada para mostrar o fim (onde se digita).
         let (x0, x1) = (tx + gw, sr.right - 10.0 * g.k);
         let sobra = (tw - (x1 - x0)).max(0.0);
+        // o cursor da busca, para a lista do teclado chinês/japonês aparecer embaixo dele (issue #277)
+        *IME_CURSOR.get() = (if st.query.is_empty() { x0 } else { (x0 + tw).min(x1) }, sr.top, sr.bottom);
         dc.PushAxisAlignedClip(&rf(x0, sr.top, x1, sr.bottom), D2D1_ANTIALIAS_MODE_ALIASED);
         txt(&shown, &tf_search, rf(x0 - sobra, sr.top, x1 + 2.0, sr.bottom), c);
         dc.PopAxisAlignedClip();
@@ -2693,6 +2697,11 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, mut l: LPARAM) -> L
         WM_IME_SETCONTEXT => l = LPARAM(l.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize)),
         // editando o nome da pasta, o IME segue o caminho do Windows (o resultado chega como WM_CHAR)
         WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION if !editando() => {
+            if m != WM_IME_ENDCOMPOSITION {
+                let (x, t, b) = *IME_CURSOR.get();
+                let sc = ui::scale(h);
+                crate::composicao::posiciona(h, (x * sc) as i32, (t * sc) as i32, (b * sc) as i32);
+            }
             let mut mudou = false;
             let mut q = std::mem::take(&mut st.query);
             let tratou = st.ime.trata(h, m, l, &mut q, &mut mudou);

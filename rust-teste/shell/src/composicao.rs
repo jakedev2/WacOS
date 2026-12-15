@@ -77,3 +77,21 @@ impl Composicao {
         }
     }
 }
+/// issue #277: onde o teclado chinês/japonês mostra a composição e a lista de candidatos (pixels da área cliente de
+/// `h`): o cursor do campo, de `top` a `bottom`. Sem isto a lista aparecia longe do campo (no canto da janela, que no
+/// Launchpad é a tela inteira). O IMM32 recebe o ponto e o retângulo a evitar; os teclados TSF (Microsoft Pinyin,
+/// WeType) seguem o cursor do sistema, criado aqui invisível só para isso
+pub fn posiciona(h: HWND, x: i32, top: i32, bottom: i32) {
+    unsafe {
+        let c = ImmGetContext(h);
+        if !c.is_invalid() {
+            let cf = COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: POINT { x, y: top }, rcArea: RECT::default() };
+            let _ = ImmSetCompositionWindow(c, &cf);
+            let cand = CANDIDATEFORM { dwIndex: 0, dwStyle: CFS_EXCLUDE, ptCurrentPos: POINT { x, y: bottom }, rcArea: RECT { left: x, top, right: x + 1, bottom } };
+            let _ = ImmSetCandidateWindow(c, &cand);
+            let _ = ImmReleaseContext(h, c);
+        }
+        let _ = CreateCaret(h, None, 1, (bottom - top).max(1));
+        let _ = SetCaretPos(x, top);
+    }
+}

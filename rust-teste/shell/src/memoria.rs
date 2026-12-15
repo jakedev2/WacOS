@@ -640,6 +640,15 @@ fn protege_shell() {
         let _ = SetProcessInformation(me, ProcessMemoryPriority, &mp as *const _ as *const _, std::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32);
         if !crate::jogo::ativo() {
             let _ = SetPriorityClass(me, ABOVE_NORMAL_PRIORITY_CLASS);
+            // issue #463: na bateria o Windows 11 passa o Shell para o EcoQoS (núcleos lentos) e ignora o timer de 1 ms;
+            // a lupa do Dock e as rolagens ficavam lentas e engasgadas só fora da tomada. O Shell desenha a interface:
+            // fica fora do estrangulamento (o modo jogo ainda liga o EcoQoS de propósito, jogo::eco)
+            let t = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+                StateMask: 0,
+            };
+            let _ = SetProcessInformation(me, ProcessPowerThrottling, &t as *const _ as *const _, std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32);
         }
     }
 }

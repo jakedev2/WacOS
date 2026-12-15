@@ -42,11 +42,13 @@ if ($Fontes) {
                 $q = Join-Path $tmp "$nome-payload"
                 foreach ($pl in Get-ChildItem $p -Recurse -File | Where-Object { $_.Name -like 'Payload*' }) { & $7z x $pl.FullName "-o$q" -y | Out-Null }
                 foreach ($pl in Get-ChildItem $q -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'Payload*' }) { & $7z x $pl.FullName "-o$q\2" -y | Out-Null }
-                # as mesmas famílias e pesos que o pacote completo leva (Text, Display, Rounded, Mono; sem Ultralight, Thin, Black)
+                # as mesmas famílias e pesos que o pacote completo leva (Text, Display, Rounded, Mono; sem Ultralight, Thin, Black).
+                # Issue #18: o SF-Pro.ttf (variável, família "SF Pro") também vai: é a família que a tela de bloqueio (AuthUX.dll)
+                # pede para os símbolos; sem ela as setas e ícones viravam quadrados vazios. Só o itálico variável fica de fora
                 $n = 0
                 Get-ChildItem $q -Recurse -File -Include *.otf, *.ttf -ErrorAction SilentlyContinue | Where-Object {
                     $f = $_.Name
-                    $f -match '^SF' -and $f -notmatch '^SF-Pro(-Italic)?\.ttf$' -and $f -notmatch '(?i)ultralight|thin|black' -and
+                    $f -match '^SF' -and $f -notmatch '^SF-Pro-Italic\.ttf$' -and $f -notmatch '(?i)ultralight|thin|black' -and
                     ($f -notmatch '(?i)italic' -or $f -match '^SF-Pro-Text')
                 } | ForEach-Object { if (-not (Test-Path (Join-Path $Fontes $_.Name))) { Copy-Item $_.FullName $Fontes; $n++ } }
                 Write-Host "  $nome`: $n fonte(s)"

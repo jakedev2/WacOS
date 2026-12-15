@@ -1337,26 +1337,71 @@ pub fn copy(cut: bool) {
         changed();
     }
 }
+/// issue #369: colar uma imagem (captura de tela, "Copiar imagem" do navegador) ou arquivos copiados no Finder ou no
+/// Explorador vira anexo, como no Mac. Antes só o texto colava e a imagem não fazia nada. Com o clipboard aberto.
+unsafe fn clip_anexos() -> Vec<String> {
+    use comum::windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+    let mut out = Vec::new();
+    if let Ok(h) = GetClipboardData(15 /* CF_HDROP */) {
+        let d = HDROP(h.0);
+        for i in 0..DragQueryFileW(d, u32::MAX, None) {
+            let len = DragQueryFileW(d, i, None) as usize;
+            let mut b = vec![0u16; len + 1];
+            DragQueryFileW(d, i, Some(&mut b));
+            let p = String::from_utf16_lossy(&b[..len]);
+            if std::path::Path::new(&p).is_file() {
+                let dst = add_attachment(&p);
+                if !dst.is_empty() {
+                    out.push(dst);
+                }
+            }
+        }
+        return out;
+    }
+    // com texto junto (página da web copiada), o texto vence, como antes
+    if IsClipboardFormatAvailable(13).is_ok() {
+        return out;
+    }
+    if let Ok(h) = GetClipboardData(2 /* CF_BITMAP */) {
+        let Ok(wic) = CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) else { return out };
+        if let Ok(bmp) = wic.CreateBitmapFromHBITMAP(comum::windows::Win32::Graphics::Gdi::HBITMAP(h.0), None, WICBitmapIgnoreAlpha) {
+            let dst = format!("{}\\{:x}-{}.png", attach_dir(), now(), tr("Imagem"));
+            if comum::app2d::salvar_png(&bmp, &dst).is_ok() {
+                out.push(dst);
+            }
+        }
+    }
+    out
+}
 pub fn paste() {
     if !has_note() || unsafe { OpenClipboard(None) }.is_err() {
         return;
     }
     let mut v = Vec::new();
+    let mut anexos = Vec::new();
     if let Some(r) = clip_get(clip_format()) {
         v = deserialize(&r);
-    } else if let Some(s) = clip_get(13) {
-        let at = attr_at_caret() & !0x70; // texto colado sem realce
-        for line in s.split('\n') {
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            let t: WStr = line.encode_utf16().collect();
-            v.push(Para { at: vec![at; t.len()], text: t, ..Para::body() });
-        }
-        if v.len() == 1 {
-            v[0].style = pp(e().caret.p).style;
+    } else {
+        anexos = unsafe { clip_anexos() };
+        if anexos.is_empty() {
+            if let Some(s) = clip_get(13) {
+                let at = attr_at_caret() & !0x70; // texto colado sem realce
+                for line in s.split('\n') {
+                    let line = line.strip_suffix('\r').unwrap_or(line);
+                    let t: WStr = line.encode_utf16().collect();
+                    v.push(Para { at: vec![at; t.len()], text: t, ..Para::body() });
+                }
+                if v.len() == 1 {
+                    v[0].style = pp(e().caret.p).style;
+                }
+            }
         }
     }
     unsafe {
         let _ = CloseClipboard();
+    }
+    for a in &anexos {
+        insert_attachment(a);
     }
     if v.is_empty() {
         return;

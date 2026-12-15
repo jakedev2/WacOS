@@ -234,7 +234,11 @@ fn http_once(method: &str, url: &str, headers: &str, body: &[u8], max_bytes: usi
         .to_socket_addrs()
         .map_err(|_| "DNS resolution failed".to_string())?
         .collect();
-    if addrs.is_empty() || !addrs.iter().all(|a| crate::url_busca::ip_publica(a.ip())) {
+    // issue #406: com um proxy em modo TUN e "fake-ip" (Clash, Surge, sing-box: comuns na China), o DNS do PC devolve
+    // 198.18.x.x para todo domínio e o proxy resolve o nome de verdade. Os hosts já passaram pela lista acima (só os do
+    // macosicons.com), então esse bloco fica liberado aqui; rede local, loopback e o resto continuam barrados
+    let fake_ip = |ip: std::net::IpAddr| matches!(ip, std::net::IpAddr::V4(a) if a.octets()[0] == 198 && a.octets()[1] & 0xFE == 18);
+    if addrs.is_empty() || !addrs.iter().all(|a| crate::url_busca::ip_publica(a.ip()) || fake_ip(a.ip())) {
         return Err("Blocked non-public address".into());
     }
     unsafe {
