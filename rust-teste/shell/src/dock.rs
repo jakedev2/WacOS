@@ -348,6 +348,8 @@ struct D {
     ext_at: i32,
     press_pt: POINT,
     glass: bool,
+    /// issue #214: a última tentativa de pôr o vidro da Composição (GetTickCount), quando a 1ª falhou
+    vidro_tentado: u32,
     fullscreen: bool,
     hidden: bool,
     reveal: f32,
@@ -480,6 +482,7 @@ fn new_d() -> D {
         bounce_tail: HashMap::new(),
         last_badge: HashMap::new(),
         sb: ui::Surface::default(),
+        vidro_tentado: 0,
         gi: ui::GpuSurface::default(),
         drag_wnd: HWND::default(),
         drag_gi: ui::GpuSurface::default(),
@@ -640,9 +643,14 @@ fn pedir_lixeira() {
             if LIX_DE_NOVO.swap(false, Ordering::Relaxed) {
                 pedir_lixeira();
             }
-            if cheia != d().trash_full {
-                d().trash_full = cheia;
-                paint();
+            // issue #315: o resultado vale para todos os Docks (um por monitor), não só para o que está em uso agora
+            // (o d() daqui é sempre o principal: os outros ficavam com a Lixeira vazia para sempre)
+            for v in views() {
+                let _g = UseView::new(v);
+                if cheia != d().trash_full {
+                    d().trash_full = cheia;
+                    paint();
+                }
             }
         }));
     });
@@ -1939,8 +1947,53 @@ fn glass_tint() -> Cor {
     }
     tint
 }
+/// Issue #214 (também #381/#251/#216): no boot o compositor ainda não está pronto, o backdrop::attach falha uma vez e
+/// o Dock ficava para sempre no acrílico antigo (preto nos outros monitores, sem Liquid Glass). Tenta de novo a cada
+/// 2 s e, quando der, troca a janela do fundo por uma com o vidro.
+unsafe fn tenta_vidro(st: &mut D) {
+    if st.glass || st.icons.0.is_null() || ui::em_foto() {
+        return;
+    }
+    let agora = GetTickCount();
+    if st.vidro_tentado != 0 && agora.wrapping_sub(st.vidro_tentado) < 2000 {
+        return;
+    }
+    st.vidro_tentado = agora.max(1);
+    let hi = HINSTANCE(GetWindowLongPtrW(st.icons, GWLP_HINSTANCE) as *mut _);
+    let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
+    let Ok(nb) = CreateWindowExW(ex, w!("ShellDockFundo"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, hi, None) else { return };
+    if !backdrop::attach(nb) {
+        let _ = DestroyWindow(nb);
+        return;
+    }
+    let velho = st.back;
+    apps::ours().retain(|w| *w != velho);
+    apps::ours().push(nb);
+    st.back = nb;
+    // a superfície do acrílico antigo (DIB + DC de memória) não serve mais
+    st.sb.rt = None;
+    if !st.sb.dib.0.is_null() {
+        let _ = DeleteObject(st.sb.dib);
+    }
+    if !st.sb.mem.0.is_null() {
+        let _ = DeleteDC(st.sb.mem);
+    }
+    st.sb = ui::Surface::default();
+    st.sb.hwnd = nb;
+    st.glass = true;
+    st.last_bg = rf(0.0, 0.0, 0.0, 0.0);
+    let corner: u32 = 1;
+    let _ = DwmSetWindowAttribute(nb, DWMWINDOWATTRIBUTE(33), &corner as *const _ as *const c_void, 4);
+    let no_border: u32 = 0xFFFF_FFFE;
+    let _ = DwmSetWindowAttribute(nb, DWMWINDOWATTRIBUTE(34), &no_border as *const _ as *const c_void, 4);
+    if !velho.0.is_null() {
+        let _ = DestroyWindow(velho);
+    }
+    log!("dock: vidro da Composição recuperado (a 1ª tentativa falhou)");
+}
 fn paint_back() {
     let st = d();
+    unsafe { tenta_vidro(st) };
     let k = sc();
     let bgs = to_screen_rect(st.bg);
     let (mut x, mut y, mut w, mut h) = (bgs.left, bgs.top, bgs.right - bgs.left, bgs.bottom - bgs.top);
