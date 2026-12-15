@@ -117,11 +117,30 @@ fn has_window(pid: u32) -> bool {
         let c = &mut *(l.0 as *mut (u32, bool));
         let mut p = 0;
         GetWindowThreadProcessId(h, Some(&mut p));
-        if p == c.0 && IsWindowVisible(h).as_bool() {
+        if p == c.0 && IsWindowVisible(h).as_bool() && janela_de_verdade(h) {
             c.1 = true;
             return FALSE;
         }
         TRUE
+    }
+    // issue #316: um jogo na bandeja (Tauri/Tao) deixa uma janela auxiliar de 15x15 visível ("Tao Thread Event
+    // Target"); contada como janela do jogo, o modo jogo ficava ligado por horas (sombras paradas, clique no papel de
+    // parede sem efeito). Só conta janela de app: sem WS_EX_TOOLWINDOW, não minúscula e não escondida (cloaked).
+    unsafe fn janela_de_verdade(h: HWND) -> bool {
+        let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TOOLWINDOW.0 != 0 {
+            return false;
+        }
+        if IsIconic(h).as_bool() {
+            return true; // o jogo minimizado continua aberto (o retângulo dele é o ícone, 160x28)
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(h, &mut r).is_err() || r.right - r.left < 64 || r.bottom - r.top < 64 {
+            return false;
+        }
+        let mut cloak = 0u32;
+        let _ = comum::windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(h, comum::windows::Win32::Graphics::Dwm::DWMWA_CLOAKED, &mut cloak as *mut u32 as *mut _, 4);
+        cloak == 0
     }
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut c as *mut _ as isize));

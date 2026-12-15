@@ -135,6 +135,11 @@ fn in_move_size(h: HWND) -> bool {
 }
 /// na_hora = janela que acabou de aparecer: vai direto para o lugar (issue #29)
 fn clamp(h: HWND, na_hora: bool) {
+    // issue #486: "clicar no papel de parede mostra a mesa" leva as janelas para a borda de propósito; para o clamp isso
+    // parecia uma janela arrastada para fora e ele a puxava de volta 0,18 s depois (piscava e voltava ao lugar)
+    if crate::revelar::active() {
+        return;
+    }
     if !candidate(h) || in_move_size(h) {
         return;
     }
