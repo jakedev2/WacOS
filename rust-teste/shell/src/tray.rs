@@ -304,7 +304,8 @@ fn forward(m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
 /// issue #384: barras de outros programas que reservam uma borda da tela (AppBar: SideDesk). O SHAppBarMessage chega
 /// como WM_COPYDATA com dwData 0 (APPBARMSGDATA3264: hWnd em 32 bits no byte 4, uEdge no 12, ABM_* no 40); o
 /// Explorador continua tratando, o Shell só anota quem reserva qual borda (principal::work_area_for desconta)
-static APPBARS: Global<Vec<(isize, u32)>> = Global::new(Vec::new());
+/// (hwnd, borda, o retângulo pedido no ABM_SETPOS)
+static APPBARS: Global<Vec<(isize, u32, RECT)>> = Global::new(Vec::new());
 unsafe fn anota_appbar(cd: &COPYDATASTRUCT) {
     if cd.lpData.is_null() || cd.cbData < 44 {
         return;
@@ -312,6 +313,9 @@ unsafe fn anota_appbar(cd: &COPYDATASTRUCT) {
     let b = cd.lpData as *const u8;
     let hw = HWND(*(b.add(4) as *const u32) as usize as *mut c_void);
     let edge = *(b.add(12) as *const u32);
+    // issue #319: o retângulo que a barra pede (rc, no byte 16). A janela dela pode ser bem maior que a parte visível
+    // (MyDockFinder: 165 px de vão entre a janela maximizada e o Dock dela)
+    let rc = std::ptr::read_unaligned(b.add(16) as *const RECT);
     let msg = *(b.add(40) as *const u32);
     if !IsWindow(hw).as_bool() || crate::apps::is_shell_window(hw) {
         return;
@@ -327,9 +331,12 @@ unsafe fn anota_appbar(cd: &COPYDATASTRUCT) {
     } else if msg == 3 && edge <= 3 {
         // ABM_SETPOS
         match pos {
-            Some(i) => v[i].1 = edge,
+            Some(i) => {
+                v[i].1 = edge;
+                v[i].2 = rc;
+            }
             None => {
-                v.push((hw.0 as isize, edge));
+                v.push((hw.0 as isize, edge, rc));
                 log!("appbar: {:?} reserva a borda {}", hw.0, edge);
             }
         }
@@ -343,10 +350,10 @@ unsafe fn anota_appbar(cd: &COPYDATASTRUCT) {
     SetTimer(s().tray, 384, 400, Some(depois)); // depois de o app se pôr no lugar
 }
 /// as barras que reservam uma borda (hwnd, borda: 0 esquerda, 1 topo, 2 direita, 3 embaixo)
-pub fn app_bars() -> Vec<(HWND, u32)> {
+pub fn app_bars() -> Vec<(HWND, u32, RECT)> {
     let v = APPBARS.get();
     v.retain(|a| unsafe { IsWindow(HWND(a.0 as *mut c_void)).as_bool() });
-    v.iter().map(|a| (HWND(a.0 as *mut c_void), a.1)).collect()
+    v.iter().map(|a| (HWND(a.0 as *mut c_void), a.1, a.2)).collect()
 }
 /// onde foi o último clique num ícone da bandeja (tela), para responder ao Shell_NotifyIconGetRect
 static ULTIMO_CLIQUE: AtomicI64 = AtomicI64::new(i64::MIN);

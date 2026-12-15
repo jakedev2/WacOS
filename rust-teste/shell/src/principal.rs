@@ -1556,12 +1556,24 @@ pub fn work_area_for(hm: HMONITOR) -> RECT {
             }
         }
         // issue #384: a borda que outro programa reservou (AppBar, como o SideDesk) continua dele
-        for (hw, edge) in crate::tray::app_bars() {
+        for (hw, edge, pedido) in crate::tray::app_bars() {
             let mut r = RECT::default();
             if !IsWindowVisible(hw).as_bool() || GetWindowRect(hw, &mut r).is_err() || MonitorFromWindow(hw, MONITOR_DEFAULTTONULL) != hm {
                 continue;
             }
+            // issue #319: vale o que a barra pediu no ABM_SETPOS quando é menor que a janela (a janela do MyDockFinder
+            // começa bem acima da parte que ela usa); sem pedido válido, a janela inteira, como antes
             let m = mi.rcMonitor;
+            let valido = pedido.right > pedido.left && pedido.bottom > pedido.top;
+            if valido {
+                match edge {
+                    0 if pedido.right < r.right && pedido.right > m.left => r.right = pedido.right,
+                    2 if pedido.left > r.left && pedido.left < m.right => r.left = pedido.left,
+                    1 if pedido.bottom < r.bottom && pedido.bottom > m.top => r.bottom = pedido.bottom,
+                    3 if pedido.top > r.top && pedido.top < m.bottom => r.top = pedido.top,
+                    _ => {}
+                }
+            }
             match edge {
                 0 if r.left <= m.left + 2 => want.left = want.left.max(r.right),
                 2 if r.right >= m.right - 2 => want.right = want.right.min(r.left),
