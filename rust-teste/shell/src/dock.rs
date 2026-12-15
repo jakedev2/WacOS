@@ -3063,6 +3063,15 @@ fn hit_test(x: f32, y: f32) -> i32 {
     -1
 }
 // ---- menus de botão direito
+/// issue #313: o Finder lê o pedido com CommandLineToArgvW; uma pasta com espaço no nome, sem aspas, virava vários
+/// argumentos e ele abria outra pasta (Documentos). A barra no fim é dobrada para não escapar a aspa ("C:\\").
+fn entre_aspas(p: &str) -> String {
+    if p.ends_with('\\') {
+        format!("\"{p}\\\"")
+    } else {
+        format!("\"{p}\"")
+    }
+}
 fn open_finder(args: &str) {
     // duplo clique no ícone (ou na pasta, Lixeira, Downloads): o 2º clique chegava antes de a janela nova entrar na
     // lista do app e abria outro Finder. O mesmo pedido em menos de 1 s vale uma vez (o Finder também junta repetidos)
@@ -3217,7 +3226,7 @@ fn context_menu(i: usize) {
             }
             menu.push(mi(&tr("Remover do Dock"), 2));
             match show_menu(i, &menu) {
-                1 => open_finder(&p),
+                1 => open_finder(&entre_aspas(&p)),
                 3 => apps::choose_icon(&nome_ic, ""),
                 4 => apps::restore_icon(&nome_ic, ""),
                 2 => {
@@ -3518,7 +3527,7 @@ fn left_click(i: usize) {
     if it.kind == Kind::Folder {
         // a pasta no Finder
         if let Some(p) = folder_at(&it) {
-            open_finder(&p);
+            open_finder(&entre_aspas(&p));
         }
         return;
     }
