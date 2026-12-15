@@ -1309,3 +1309,4 @@
 { L"Tentar Novamente", L"Try Again" },
 // Personalizar Pasta em painel (Finder)
 { L"Personalizar Pasta…", L"Customize Folder…" },
+{ L"Parar de Rodar em Segundo Plano", L"Stop Running in Background" },

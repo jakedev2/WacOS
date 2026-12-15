@@ -93,6 +93,7 @@ mod liquid;
 mod revelar;
 mod seletor;
 mod sentinela;
+mod segundo_plano; // macOS 27: ponto cinza do app que ficou rodando sem janelas
 mod shell;
 mod sobre;
 mod novidades; // "Novidades do WacOS" depois de atualizar
