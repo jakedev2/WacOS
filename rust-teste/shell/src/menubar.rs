@@ -1895,16 +1895,24 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         }
     }
     {
+        // issue #331: a largura do relógio como se cada algarismo fosse o mais largo (a fonte é proporcional): com os
+        // segundos, o "1" e o "8" mudavam a largura a cada segundo e tudo à esquerda do relógio tremia
+        let reserva = |t: &str| {
+            let com = |d: char| -> String { t.chars().map(|c| if c.is_ascii_digit() { d } else { c }).collect() };
+            ui::text_width(&tf_n, t).max(ui::text_width(&tf_n, &com('0'))).max(ui::text_width(&tf_n, &com('8')))
+        };
         let mut t = clock_text();
-        let mut w_ = ui::text_width(&tf_n, &t) + 2.0 * padd;
+        let mut w_ = reserva(&t) + 2.0 * padd;
         if r - w_ - (18.0 + 2.0 * padd) < lim_d {
             // embaixo com pouco espaço: só a hora, para a Central de Controle caber
             t = shell::hora(&GetLocalTime(), false, true);
-            w_ = ui::text_width(&tf_n, &t) + 2.0 * padd;
+            w_ = reserva(&t) + 2.0 * padd;
         }
         add(rf(r - w_, 0.0, r, hh), Kind::Clock, 0);
         br.SetColor(&fg_or_lit());
-        txt(rt, &t, &tf_n, rf(r - w_ + padd, 0.0, r, hh), &br);
+        // alinhado à direita dentro da reserva (como no Mac): a sobra fica do lado de dentro
+        let tw = ui::text_width(&tf_n, &t);
+        txt(rt, &t, &tf_n, rf(r - padd - tw, 0.0, r, hh), &br);
         r -= w_;
     }
     // #342: a letra da música à esquerda do relógio (a linha que está tocando, cortada se for longa). Sem faixa ou sem
@@ -4417,6 +4425,25 @@ pub fn update_async() {
         }
     }
 }
+/// issue #387: utilitários (ASUS AsHotplugCtrl/AsHDRControl) têm janelas 0x0, WS_EX_TOOLWINDOW, com um menu Win32
+/// próprio; quando uma delas pegava o foco por um instante, a barra mostrava o menu dela ("檔案(F) 說明(H)").
+/// Janela sem tamanho, escondida, cloaked ou de ferramenta sem dono não é o app ativo: fica o anterior.
+unsafe fn janela_invisivel(h: HWND) -> bool {
+    if !IsWindowVisible(h).as_bool() {
+        return true;
+    }
+    let mut r = RECT::default();
+    if GetWindowRect(h, &mut r).is_err() || r.right - r.left <= 0 || r.bottom - r.top <= 0 {
+        return true;
+    }
+    let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+    if ex & WS_EX_TOOLWINDOW.0 != 0 && GetWindow(h, GW_OWNER).unwrap_or_default().0.is_null() {
+        return true;
+    }
+    let mut cloak = 0u32;
+    let _ = comum::windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(h, comum::windows::Win32::Graphics::Dwm::DWMWA_CLOAKED, &mut cloak as *mut u32 as *mut _, 4);
+    cloak != 0
+}
 pub fn update() {
     unsafe {
         // na foto a janela da frente é a mesa (o Finder ativo), sem olhar o PC
@@ -4431,7 +4458,7 @@ pub fn update() {
             if desktop {
                 s().finder_active = true;
                 s().fg = HWND::default();
-            } else if fg != s().fg && !IsIconic(fg).as_bool() {
+            } else if fg != s().fg && !IsIconic(fg).as_bool() && !janela_invisivel(fg) {
                 // uma janela minimizada nunca é o app ativo: o Windows pode dar o foco a uma por um instante
                 // quando uma janela nossa se esconde (Launchpad fecha sem devolver o foco à mesa) e a barra
                 // piscava o nome dela (bug 3)
