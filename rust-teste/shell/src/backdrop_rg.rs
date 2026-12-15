@@ -971,6 +971,10 @@ pub mod rg {
     fn inside(r: &RECT, areas: &[RECT]) -> bool {
         areas.iter().any(|a| inter(r, a) == Some(*r))
     }
+    /// o fundo atrás desta janela já foi montado (e nada novo está pendente)?
+    pub(super) fn pronto(h: HWND) -> bool {
+        !rg().busy && rg().ok && !CAP_DIRTY.load(Ordering::SeqCst) && composed(h)
+    }
     /// a peça está numa parte do fundo que já foi montada?
     fn composed(h: HWND) -> bool {
         let r_ = rg();

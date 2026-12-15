@@ -941,6 +941,25 @@ pub fn set_menu(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_fros
     }
     set_pieces(h, w, hgt, pieces, tint, min_frost);
 }
+/// Issue #335: uma janela de vidro que fica (a Ilha) e abre de novo: na abertura, se o fundo do vidro real ainda não foi
+/// montado (o modo jogo reinicia a captura), fica o fosco em vez de um painel vazio; quando o fundo fica pronto, troca
+/// para o vidro real. `abrindo`: o primeiro quadro desta abertura.
+pub fn set_pieces_abrindo(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_frost: f32, abrindo: bool) {
+    if let Some(e) = entry(h) {
+        if abrindo {
+            let antes = e.menu_frost;
+            // já montado (o caso comum): nada a esperar; senão monta agora e, se não deu, fica o fosco
+            e.menu_frost = liquid() && real() && !rg::pronto(h) && !rg::prepare_menu(h);
+            if antes != e.menu_frost {
+                e.has_set = false; // material novo: monta de novo
+            }
+        } else if e.menu_frost && rg::pronto(h) {
+            e.menu_frost = false;
+            e.has_set = false;
+        }
+    }
+    set_pieces(h, w, hgt, pieces, tint, min_frost);
+}
 /// várias peças de vidro soltas numa janela só (módulos da Central): cada uma com a tinta; o contorno é de quem desenha
 pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_frost: f32) {
     let Some(e) = entry(h) else { return };

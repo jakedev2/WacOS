@@ -9349,6 +9349,7 @@ fn vidro_pinta() {
     let st = s();
     let k = sc();
     let v = vidro();
+    let abrindo = v.peca.is_none();
     if st.vid.x <= 0.001 && st.vid.t == 0.0 {
         // preto de novo: a próxima abertura monta a peça do tamanho dela
         v.peca = None;
@@ -9368,7 +9369,7 @@ fn vidro_pinta() {
     }
     if let Some(r) = v.peca {
         let pc = crate::backdrop::Piece { r, radius: 0.0, ..Default::default() };
-        crate::backdrop::set_pieces(v.back, wmax() * k, hmax() * k, &[pc], vidro_tinta(), 12.0);
+        crate::backdrop::set_pieces_abrindo(v.back, wmax() * k, hmax() * k, &[pc], vidro_tinta(), 12.0, abrindo);
     }
     // o vidro fica inteiro embaixo do preto: quem faz a troca é o preto do corpo da ilha (que anda no mesmo quadro)
     crate::backdrop::fade(v.back, if st.vid.x > 0.001 { st.a.x.clamp(0.0, 1.0) } else { 0.0 }, 1.0, 0.0, 0.0);
