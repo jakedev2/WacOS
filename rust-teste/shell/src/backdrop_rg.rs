@@ -946,12 +946,27 @@ pub mod rg {
             let mg = margin_for(e, &r);
             let r = RECT { left: r.left - mg, top: r.top - mg, right: r.right + mg, bottom: r.bottom + mg };
             let Some(r) = inter(&r, &all) else { continue };
+            let r = com_folga(r, &r_.composed, &all);
             match v.iter_mut().find(|o| inter(o, &r).is_some()) {
                 Some(o) => *o = union(o, &r), // sobrepostas viram uma só
                 None => v.push(r),
             }
         }
         v
+    }
+    /// Peça que cresce a cada quadro (o Dock ampliando, a Central/Spotlight abrindo): sair alguns px da área montada
+    /// remontava o fundo inteiro na thread da interface (10-18 ms) a cada poucos quadros, e o vidro e o Dock davam
+    /// trancos ao passar o mouse e tirar. Ao sair da área, monta com folga em volta; enquanto ela cabe numa área já
+    /// montada não muito maior, fica com essa área (não encolhe e cresce de novo a cada quadro).
+    fn com_folga(r: RECT, composed: &[RECT], all: &RECT) -> RECT {
+        let area = |a: &RECT| ((a.right - a.left).max(0) as i64) * ((a.bottom - a.top).max(0) as i64);
+        if let Some(c) = composed.iter().find(|c| inter(&r, c) == Some(r)) {
+            return if area(c) * 2 <= area(&r) * 5 { *c } else { r };
+        }
+        let hx = ((r.right - r.left) / 4).clamp(16, 256);
+        let hy = ((r.bottom - r.top) / 4).clamp(16, 128);
+        let g = RECT { left: r.left - hx, top: r.top - hy, right: r.right + hx, bottom: r.bottom + hy };
+        inter(&g, all).unwrap_or(r)
     }
     fn inside(r: &RECT, areas: &[RECT]) -> bool {
         areas.iter().any(|a| inter(r, a) == Some(*r))

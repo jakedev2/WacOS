@@ -331,6 +331,8 @@ struct D {
     mouse_x: f32,
     last_mouse_x: f32,
     mag_amt: f32,
+    /// mag_amt do quadro anterior: o fundo (outra janela, um quadro atrás) vai onde os ícones estarão no próximo
+    mag_prev: f32,
     mag_spring: anim::Spring,
     last_frame: f64,
     hover: i32,
@@ -492,6 +494,7 @@ fn new_d() -> D {
         mouse_x: -1.0,
         last_mouse_x: -1.0,
         mag_amt: 0.0,
+        mag_prev: 0.0,
         mag_spring: anim::Spring::at(0.0, 28.0),
         last_frame: 0.0,
         hover: -1,
@@ -1051,26 +1054,38 @@ fn layout() {
     let mut total_cheio = pad_x() * 2.0;
     let mx = if st.mouse_x >= 0.0 { st.mouse_x } else { st.last_mouse_x };
     let mag_on = st.magnify && mx >= 0.0 && st.mag_amt > 0.001 && !st.dragging;
+    // O fundo de vidro vai um quadro à frente dos ícones (a ampliação do próximo quadro), nunca "a ampliação inteira":
+    // antes, com o ponteiro dentro ele pulava para a largura cheia e, ao sair, voltava de uma vez para a largura do
+    // momento; passar o mouse e tirar rápido fazia o vidro saltar entre as duas larguras a cada entrada e saída.
+    let cresce = st.mouse_x >= 0.0 && !st.dragging;
+    let passo = st.mag_amt - st.mag_prev;
+    let a_frente = if cresce { (passo * 1.5).max(0.3) } else { (passo * 1.5).max(0.0) };
+    let mag_prox = (st.mag_amt + a_frente).min(1.0);
+    let mag_on_prox = st.magnify && mx >= 0.0 && mag_prox > 0.001 && !st.dragging;
     for i in 0..st.items.len() {
         let mut s = 1.0;
         let mut s_cheio = 1.0;
         let kind = st.items[i].kind;
-        if mag_on && kind != Kind::Sep {
+        if (mag_on || mag_on_prox) && kind != Kind::Sep {
             let dd = (mx - (left0 + c0[i])).abs() / slot;
             if dd < r {
                 let f = mag_curve(dd / r);
-                s = 1.0 + (m - 1.0) * f * st.mag_amt;
-                s_cheio = 1.0 + (m - 1.0) * f;
+                if mag_on {
+                    s = 1.0 + (m - 1.0) * f * st.mag_amt;
+                }
+                s_cheio = 1.0 + (m - 1.0) * f * if mag_on_prox { mag_prox } else { 0.0 };
             }
         }
         let mut sep_s = 1.0;
         let mut sep_cheio = 1.0;
-        if tahoe() && mag_on && kind == Kind::Sep {
+        if tahoe() && (mag_on || mag_on_prox) && kind == Kind::Sep {
             let dd = (mx - (left0 + c0[i])).abs() / slot;
             if dd < r {
                 let f = mag_curve(dd / r);
-                sep_s = 1.0 + (40.0 / 31.0 - 1.0) * f * st.mag_amt;
-                sep_cheio = 1.0 + (40.0 / 31.0 - 1.0) * f;
+                if mag_on {
+                    sep_s = 1.0 + (40.0 / 31.0 - 1.0) * f * st.mag_amt;
+                }
+                sep_cheio = 1.0 + (40.0 / 31.0 - 1.0) * f * if mag_on_prox { mag_prox } else { 0.0 };
             }
         }
         st.items[i].size = if kind == Kind::Sep { 0.0 } else { st.tile * s };
@@ -1085,8 +1100,8 @@ fn layout() {
     let l = apps::list();
     // App aberto ou recente (depois da divisória) também: levado para cima dos fixos, abre o espaço e, solto ali, fica
     // fixo nesse lugar (como no Mac). Longe dos fixos ele fica onde está.
-    let drag = if st.dragging && st.press >= 0 && (st.press as usize) < st.items.len() && st.items[st.press as usize].kind == Kind::App && !l[st.items[st.press as usize].app as usize].finder { st.press } else { -1 };
-    let drag_fixo = drag >= 0 && l[st.items[drag as usize].app as usize].pinned;
+    let drag = if st.dragging && st.press >= 0 && (st.press as usize) < st.items.len() && st.items[st.press as usize].kind == Kind::App && l.get(st.items[st.press as usize].app as usize).is_some_and(|a| !a.finder) { st.press } else { -1 };
+    let drag_fixo = drag >= 0 && l.get(st.items[drag as usize].app as usize).is_some_and(|a| a.pinned);
     st.drag_to = -1;
     if drag >= 0 {
         let du = drag as usize;
@@ -1099,7 +1114,7 @@ fn layout() {
             for &oi in &order {
                 let it = &st.items[oi];
                 xx += wv[oi];
-                if it.kind == Kind::App && (l[it.app as usize].pinned || l[it.app as usize].finder) {
+                if it.kind == Kind::App && l.get(it.app as usize).is_some_and(|a| a.pinned || a.finder) {
                     fim_fixos = xx;
                 }
             }
@@ -1113,7 +1128,7 @@ fn layout() {
             let (mut p, mut first_pinned, mut last_pinned) = (-1i32, -1i32, -1i32);
             for (k, &oi) in order.iter().enumerate() {
                 let it = &st.items[oi];
-                let pinned = it.kind == Kind::App && l[it.app as usize].pinned && !l[it.app as usize].finder;
+                let pinned = it.kind == Kind::App && l.get(it.app as usize).is_some_and(|a| a.pinned && !a.finder);
                 if pinned {
                     if first_pinned < 0 {
                         first_pinned = k as i32;
@@ -1225,7 +1240,7 @@ fn layout() {
     let h = win_h();
     let hide = (1.0 - anim::ease_in_out(st.reveal)) * (st.tile + pad_top() + pad_bottom() + margin() + 2.0);
     let bottom = h - margin() + hide;
-    let largura = if st.magnify && st.mouse_x >= 0.0 && st.mag_amt < 0.999 && !st.dragging { total.max(total_cheio) } else { total };
+    let largura = if st.magnify && !st.dragging { total.max(total_cheio) } else { total };
     st.bg = rf((w - largura) / 2.0, bottom - (st.tile + pad_top() + pad_bottom()), (w + largura) / 2.0, bottom);
 }
 fn reset_bmps(rt: &ID2D1RenderTarget) {
@@ -3195,7 +3210,8 @@ fn context_menu(i: usize) {
     if it.kind != Kind::App {
         return;
     }
-    let a = apps::list()[it.app as usize].clone();
+    // índice velho (a lista de apps encolheu antes do build_items): nada a fazer em vez de pânico (GitHub #89)
+    let Some(a) = apps::list().get(it.app as usize).cloned() else { return };
     let mut m: Vec<MItem> = a.wins.iter().take(15).enumerate().map(|(k, w)| mi(&w.title, 3000 + k as i32)).collect();
     if !m.is_empty() {
         m.push(MItem::sep());
@@ -3352,7 +3368,7 @@ fn anchor_at(x: f32) -> String {
     let mut a = "*".to_string();
     for it in &d().items {
         if it.kind == Kind::App && it.cx < x {
-            let ap = &apps::list()[it.app as usize];
+            let Some(ap) = apps::list().get(it.app as usize) else { continue };
             if ap.pinned && !ap.finder {
                 a = ap.id.clone();
             }
@@ -3468,7 +3484,7 @@ fn left_click(i: usize) {
                 refresh_all();
             }
             Kind::App => {
-                let a = &mut apps::list()[it.app as usize];
+                let Some(a) = apps::list().get_mut(it.app as usize) else { return };
                 // PR #290: o ícone do Finder também agrupa o Explorador, mas ele não substitui uma janela do Finder
                 if a.finder && !a.wins.iter().any(|w| shell::class_name(w.hwnd) == "ArquivosJanela") {
                     open_finder("");
@@ -3834,7 +3850,7 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let mut c = POINT::default();
                 let _ = GetCursorPos(&mut c);
                 let it = st.items[st.press as usize];
-                if ((c.x - st.press_pt.x).abs() + (c.y - st.press_pt.y).abs()) as f32 > 6.0 * k && it.kind == Kind::App && !apps::list()[it.app as usize].finder {
+                if ((c.x - st.press_pt.x).abs() + (c.y - st.press_pt.y).abs()) as f32 > 6.0 * k && it.kind == Kind::App && apps::list().get(it.app as usize).is_some_and(|a| !a.finder) {
                     st.dragging = true;
                     st.drag_bm = None;
                     ui::frame_clock(st.icons, WM_DOCKFRAME, true);
@@ -4005,7 +4021,7 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             let it = st.items[i as usize];
             match it.kind {
                 Kind::App => {
-                    let a = &mut apps::list()[it.app as usize];
+                    let Some(a) = apps::list().get_mut(it.app as usize) else { return LRESULT(0) };
                     let exe = a.exe.rsplit('\\').next().unwrap_or("").to_lowercase();
                     let chromium = ["chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "thorium.exe"].contains(&exe.as_str());
                     if a.finder {
@@ -4099,6 +4115,7 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             // Stateful critically damped spring for interruptible magnification & autohide reveal
             let target = if st.mouse_x >= 0.0 && !st.dragging { 1.0 } else { 0.0 };
             let springs = anim::springs_on();
+            st.mag_prev = st.mag_amt;
             if springs {
                 st.mag_spring.target = target;
                 st.mag_amt = st.mag_spring.step(dt).clamp(0.0, 1.0);
@@ -4363,6 +4380,7 @@ fn reload_settings_v() {
         st.last_mouse_x = -1.0;
         st.hover = -1;
         st.mag_amt = 0.0;
+        st.mag_prev = 0.0;
         st.mag_spring.snap(0.0);
         if st.resizing || st.dragging || st.press >= 0 {
             st.resizing = false;
@@ -4885,6 +4903,7 @@ pub fn foto(tela: RECT, escala: f32, mouse_no_app: Option<usize>) {
             d().mouse_x = d().items[i].cx;
             d().last_mouse_x = d().mouse_x;
             d().mag_amt = 1.0;
+            d().mag_prev = 1.0;
             d().mag_spring.snap(1.0);
             layout();
         }
