@@ -552,7 +552,8 @@ fn new_d() -> D {
         fullscreen: false,
         hidden: false,
         reveal: 1.0,
-        reveal_spring: anim::Spring::at(1.0, 19.0),
+        // ω 12: entra em ~0,32 s, como o deslize clássico (com 19 eram ~0,2 s, rápido demais)
+        reveal_spring: anim::Spring::at(1.0, 12.0),
         bg: rf(0.0, 0.0, 0.0, 0.0),
         trash_full: false,
         drop_hit: -1,
@@ -1774,17 +1775,9 @@ fn bounce_hop(ms: f64, period: f64) -> f32 {
     if !ms.is_finite() || ms <= 0.0 || period <= 0.0 {
         return 0.0;
     }
-    if comum::liquido::ligado() && !anim::reduce_motion() {
-        // "Animações líquidas": cada pulo é o impulso de uma mola do rust-glass (BOUNCY, amortecimento 0,68): sobe
-        // rápido, desacelera e pousa no fim do pulo (o primeiro zero do seno amortecido cai no fim do período)
-        let u = (ms / period).rem_euclid(1.0) as f32;
-        let z = comum::liquido::Tuning::BOUNCY.damping;
-        let wd = std::f32::consts::PI; // em unidades do período
-        let w = wd / (1.0 - z * z).sqrt();
-        let h = |u: f32| (-z * w * u).exp() * (wd * u).sin();
-        let pico = (wd.atan2(z * w) / wd).clamp(0.0, 1.0); // onde o impulso é máximo
-        return (h(u) / h(pico).max(1e-3)).max(0.0);
-    }
+    // um arco (parábola), também com as "Animações líquidas": sobe e desce na mesma velocidade, como um pulo de
+    // verdade. O impulso de mola do rust-glass (seno amortecido) descia devagar, pousava sem velocidade e disparava
+    // para cima de novo: o pulo ficava estranho e parecia rápido demais
     let u = (ms / period).rem_euclid(1.0) as f32;
     4.0 * u * (1.0 - u)
 }
