@@ -1543,7 +1543,7 @@ fn pack_icon_for(a: &App) -> String {
         return pack.get("finder").cloned().unwrap_or_default();
     }
     const ALIAS: &[(&str, &str)] = &[
-        ("stickies", "stickynotes"), ("passwords", "keys"), ("digitalcolormeter", "colorsync"),
+        ("stickies", "stickynotes"), ("passwords", "keychainaccess"), ("senhas", "keychainaccess"), ("wacospasswords", "keys"), ("digitalcolormeter", "colorsync"),
         ("msedge", "edge"), ("code", "vscode"), ("winword", "word"), ("powerpnt", "powerpoint"), ("chrome", "googlechrome"), ("notepad", "textedit"), ("mspaint", "paint"), ("calculatorapp", "calculator"),
         ("calculadora", "calculator"), ("windowsterminal", "terminal"), ("wt", "terminal"), ("taskmgr", "activitymonitor"), ("monitoratividade", "activitymonitor"), ("monitordeatividade", "activitymonitor"),
         ("notas", "notes"), ("sequoiacalculator", "calculator"), ("sequoiaterminal", "terminal"), ("sequoiaactivitymonitor", "activitymonitor"), ("sequoianotes", "notes"), ("sequoiasettings", "settings"),
