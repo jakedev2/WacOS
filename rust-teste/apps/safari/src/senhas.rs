@@ -83,10 +83,20 @@ pub fn de_json(j: &Value) -> Vec<Senha> {
         .unwrap_or_default()
 }
 
+/// a data do arquivo que o cache leu: o app Senhas grava o mesmo cofre, e uma mudança dele não pode ser desfeita
+/// por um Safari que ficou aberto com a lista antiga
+static CACHE_DATA: Global<Option<std::time::SystemTime>> = Global::new(None);
+fn data_do_arquivo() -> Option<std::time::SystemTime> {
+    std::fs::metadata(arquivo()).and_then(|m| m.modified()).ok()
+}
+
 pub fn todas() -> Vec<Senha> {
     if let Some(v) = CACHE.get().as_ref() {
-        return v.clone();
+        if *CACHE_DATA.get() == data_do_arquivo() {
+            return v.clone();
+        }
     }
+    *CACHE_DATA.get() = data_do_arquivo();
     let v = std::fs::read(arquivo()).ok().and_then(|b| dpapi_abrir(&b)).and_then(|b| serde_json::from_slice::<Value>(&b).ok()).map(|j| de_json(&j)).unwrap_or_default();
     *CACHE.get() = Some(v.clone());
     v
@@ -100,6 +110,7 @@ pub fn gravar(v: &[Senha]) {
         if std::fs::write(&tmp, c).is_ok() {
             let _ = std::fs::rename(&tmp, &p);
         }
+        *CACHE_DATA.get() = data_do_arquivo();
     }
 }
 /// outra janela (ou a sincronização) mudou o arquivo: lê de novo na próxima vez

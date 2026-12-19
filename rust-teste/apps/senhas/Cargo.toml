@@ -1,0 +1,15 @@
+[package]
+name = "wacos-senhas"
+version = "0.1.0"
+edition = "2021"
+description = "Senhas (o app Passwords do Mac; Acesso às Chaves no Leopard)"
+publish = false
+build = "../../recursos/build.rs"
+
+[[bin]]
+name = "WacOSPasswords"
+path = "src/main.rs"
+
+[dependencies]
+comum = { package = "wacos-comum", path = "../../comum" }
+serde_json = "1"
