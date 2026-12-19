@@ -173,8 +173,6 @@ pub mod rg {
         fresh: AtomicBool,
         /// é a mesa (nossa ou a do Windows): o papel de parede
         mesa: bool,
-        /// é uma widget da mesa (a nossa ShellWidget/ShellWidgetFundo): só entra no fundo das peças que não são widgets
-        widget: bool,
         /// mesa: o quadro veio todo preto? (-1 = ainda não conferido)
         preto: AtomicI32,
         /// intervalo mínimo entre quadros pedido à captura, ms
@@ -676,7 +674,6 @@ pub mod rg {
     fn start_cap(h: HWND) -> Option<Arc<WinCap>> {
         let cl = class_of(h);
         let mesa = cl == "SequoiaMesa" || cl == "Progman" || cl == "WorkerW" || crate::papel_din::e_classe(&cl);
-        let widget = e_widget(&cl);
         let wdev = WDEV.lock().unwrap().as_ref()?.0.clone();
         let r = (|| -> Result<Arc<WinCap>> {
             let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
@@ -695,7 +692,6 @@ pub mod rg {
                 relevant: AtomicBool::new(true),
                 fresh: AtomicBool::new(true),
                 mesa,
-                widget,
                 preto: AtomicI32::new(-1),
                 ritmo: AtomicI32::new(0),
                 toque_at: AtomicU64::new(tick64()),
@@ -1081,19 +1077,7 @@ pub mod rg {
         }
         v
     }
-    /// as janelas das widgets da mesa (o conteúdo e o vidro de cada uma)
-    fn e_widget(cl: &str) -> bool {
-        cl == "ShellWidget" || cl == "ShellWidgetFundo"
-    }
-    /// as áreas das peças que não são widgets (a Central de Controle, os menus, o Dock...): só nelas as widgets entram
-    /// no fundo. O vidro de uma widget não pode ler a própria widget (ela se veria atrás de si, desfocada, sem fim)
-    fn areas_sem_widgets(menu: Option<&MenuFrame>) -> Vec<RECT> {
-        glass_areas_de(menu, false)
-    }
     fn glass_areas(menu: Option<&MenuFrame>) -> Vec<RECT> {
-        glass_areas_de(menu, true)
-    }
-    fn glass_areas_de(menu: Option<&MenuFrame>, com_widgets: bool) -> Vec<RECT> {
         let r_ = rg();
         let all = RECT { left: 0, top: 0, right: r_.tex_w as i32, bottom: r_.tex_h as i32 };
         let mut v: Vec<RECT> = menu.into_iter().map(|m| m.area).collect();
@@ -1105,9 +1089,6 @@ pub mod rg {
         }
         for e in st().entries.values() {
             if !e.real || !unsafe { IsWindowVisible(e.hwnd).as_bool() } || covered_by_fullscreen(e.hwnd) {
-                continue;
-            }
-            if !com_widgets && e_widget(&class_of(e.hwnd)) {
                 continue;
             }
             let r = offset(win_rect(e.hwnd), -r_.mon.left, -r_.mon.top);
@@ -1197,8 +1178,6 @@ pub mod rg {
                 tmp: HRGN,
                 after_mesa: bool,
                 areas: Vec<RECT>,
-                /// as áreas das peças que não são widgets (onde as widgets entram no fundo)
-                areas_fora: Vec<RECT>,
                 mon: RECT,
             }
             unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
@@ -1221,17 +1200,8 @@ pub mod rg {
                 }
                 let mut mesa = false;
                 if pid == cx.me {
-                    // do Shell a mesa (papel de parede) e as widgets da mesa; o resto é o próprio vidro
-                    let cl = class_of(h);
-                    if e_widget(&cl) {
-                        // a widget só entra atrás de uma peça que não é widget (a Central de Controle por cima dela)
-                        let b = offset(bounds(h), -cx.mon.left, -cx.mon.top);
-                        if cx.out.len() < 10 && cx.areas_fora.iter().any(|a| inter(&b, a).is_some()) {
-                            cx.out.push(h.0 as isize); // tem cantos transparentes: não cobre as de baixo
-                        }
-                        return TRUE;
-                    }
-                    if cl != "SequoiaMesa" {
+                    // do Shell só a mesa (papel de parede); o resto é o próprio vidro
+                    if class_of(h) != "SequoiaMesa" {
                         return TRUE;
                     }
                     mesa = true;
@@ -1278,7 +1248,7 @@ pub mod rg {
                 BOOL::from(!mesa) // a mesa é a última
             }
             unsafe {
-                let mut cx = Cx { out: Vec::new(), me: GetCurrentProcessId(), covered: CreateRectRgn(0, 0, 0, 0), tmp: CreateRectRgn(0, 0, 0, 0), after_mesa: false, areas: areas_captura(menu.as_deref()), areas_fora: areas_sem_widgets(menu.as_deref()), mon: r.mon };
+                let mut cx = Cx { out: Vec::new(), me: GetCurrentProcessId(), covered: CreateRectRgn(0, 0, 0, 0), tmp: CreateRectRgn(0, 0, 0, 0), after_mesa: false, areas: areas_captura(menu.as_deref()), mon: r.mon };
                 let _ = EnumWindows(Some(cb), LPARAM(&mut cx as *mut _ as isize));
                 let _ = DeleteObject(cx.covered);
                 let _ = DeleteObject(cx.tmp);
@@ -1557,12 +1527,7 @@ pub mod rg {
         if areas.is_empty() {
             return;
         }
-        let fora = areas_sem_widgets(menu.as_deref());
-        // uma widget só conta onde uma peça que não é widget lê o fundo
-        let toca = |c: &WinCap, area: &RECT| {
-            let b = offset(bounds(c.hwnd()), -mon.left, -mon.top);
-            inter(&b, area).is_some() && (!c.widget || fora.iter().any(|f| inter(&b, f).and_then(|x| inter(&x, area)).is_some()))
-        };
+        let toca = |c: &WinCap, area: &RECT| inter(&offset(bounds(c.hwnd()), -mon.left, -mon.top), area).is_some();
         if menu.is_none() && !nova && !ALL_DIRTY.load(Ordering::SeqCst) {
             // só quadros novos de janelas longe das peças: nada a montar
             let any = r.caps.iter().any(|c| c.fresh.load(Ordering::Relaxed) && areas.iter().any(|a| toca(c, a)));
@@ -1638,18 +1603,7 @@ pub mod rg {
                         // o quadro é a janela inteira, ou só a parte visível (sem a borda invisível)
                         let at = if cs.Width != wr.right - wr.left || cs.Height != wr.bottom - wr.top { bounds(c.hwnd()) } else { wr };
                         let (x, y) = ((at.left - mon.left) as f32, (at.top - mon.top) as f32);
-                        let dest = rf(x, y, x + cs.Width as f32, y + cs.Height as f32);
-                        let src = rf(0.0, 0.0, cs.Width as f32, cs.Height as f32);
-                        if c.widget {
-                            // só dentro das peças que não são widgets: o vidro da própria widget não a vê
-                            for f in fora.iter().filter_map(|f| inter(f, area)) {
-                                util.PushAxisAlignedClip(&rf(f.left as f32, f.top as f32, f.right as f32, f.bottom as f32), D2D1_ANTIALIAS_MODE_ALIASED);
-                                util.DrawBitmap(&bmp, Some(&dest), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&src), None);
-                                util.PopAxisAlignedClip();
-                            }
-                        } else {
-                            util.DrawBitmap(&bmp, Some(&dest), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&src), None);
-                        }
+                        util.DrawBitmap(&bmp, Some(&rf(x, y, x + cs.Width as f32, y + cs.Height as f32)), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&rf(0.0, 0.0, cs.Width as f32, cs.Height as f32)), None);
                         if let Some(m) = &mut frame_check {
                             m.layer(offset(at, -mon.left, -mon.top), cs.Width, cs.Height);
                         }
