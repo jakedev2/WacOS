@@ -607,7 +607,11 @@ pub unsafe fn desenhar(dc: &ID2D1DeviceContext, v: &Vidro, mut fundo: Fundo, cha
     if s <= 0.0 {
         return false;
     }
-    let Some(mut inst) = instancia(v, s, V2::ZERO) else { return true };
+    // a forma no mesmo lugar da área que o desenho lê e escreve (`cobre` + `o`): com V2::ZERO ela ficava `o` px para
+    // cima e para a esquerda. Numa superfície da Composição o BeginDraw devolve um lugar do atlas a cada desenho: perto
+    // do canto (o ≈ 1,2) o vidro saía certo; mais para dentro (o = 626) a forma caía fora da área e o vidro sumia.
+    // Cada redesenho (o vidro mexendo ou mudando de forma) sorteava um lugar: o vidro piscava (issue #646)
+    let Some(mut inst) = instancia(v, s, V2 { x: -o.x, y: -o.y }) else { return true };
     let r = ESTADO.with(|e| {
         let mut e = e.borrow_mut();
         if e.gpu.falhou {
