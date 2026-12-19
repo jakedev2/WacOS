@@ -2394,6 +2394,23 @@ pub mod rg {
 
     /// as camadas do rust-glass de uma peça (comum::liquido_gpu): em DIPs da janela, com a escala `px` e a origem
     /// (ox, oy) da superfície; o vidro lê a tela montada (rg.tex) no lugar da janela (wx, wy). false = o shader não deu
+    /// o vidro do rust-glass no estilo escolhido (Ajustes > Liquid Glass): no "Nítido" (o padrão, o Clear do macOS
+    /// 26.1) cada peça fica com a forma, a sombra e a refração dela, mas o desfoque e o tom do material CLEAR. Os
+    /// materiais REGULAR e THICK clareiam o fundo para um cinza leitoso (light_range a partir de 0,62) e desfocam
+    /// 4 a 11 pt: o vidro ficava embaçado. "Tingido" e "Fosco" ficam com o material de cada peça
+    fn no_estilo(v: &comum::liquido::Vidro) -> comum::liquido::Vidro {
+        let s = current();
+        let mut v = *v;
+        if !s.tinted && !s.frosted {
+            let c = comum::liquido::Material::CLEAR;
+            let m = &mut v.material;
+            m.blur = m.blur.min(c.blur);
+            m.light_range = c.light_range;
+            m.dark_range = c.dark_range;
+            m.saturation = m.saturation.min(c.saturation);
+        }
+        v
+    }
     unsafe fn draw_camadas(dc: &ID2D1DeviceContext, p: &Piece, ox: f32, oy: f32, wx: f32, wy: f32, px: f32) -> bool {
         use comum::liquido_gpu::{desenhar, Fundo};
         let Some(tela) = rg().tex.clone() else { return false };
@@ -2404,6 +2421,7 @@ pub mod rg {
         for (i, c) in p.camadas.iter().enumerate() {
             match c {
                 Camada::Vidro(v, chave) => {
+                    let v = &no_estilo(v);
                     let feito = desenhar(dc, v, Fundo::Textura { tex: &tela, desvio: (wx - ox, wy - oy) }, *chave);
                     if !feito && i == 0 {
                         ok = false;
