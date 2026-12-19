@@ -1,0 +1,14 @@
+[package]
+name = "wacos-medidorcor"
+version = "0.1.0"
+edition = "2021"
+description = "Medidor de Cor Digital (Digital Color Meter do Mac)"
+publish = false
+build = "../../recursos/build.rs"
+
+[[bin]]
+name = "WacOSDigitalColorMeter"
+path = "src/main.rs"
+
+[dependencies]
+comum = { package = "wacos-comum", path = "../../comum" }

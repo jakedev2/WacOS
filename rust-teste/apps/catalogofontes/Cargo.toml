@@ -1,0 +1,14 @@
+[package]
+name = "wacos-catalogofontes"
+version = "0.1.0"
+edition = "2021"
+description = "Catálogo de Fontes (Font Book do Mac)"
+publish = false
+build = "../../recursos/build.rs"
+
+[[bin]]
+name = "WacOSFontBook"
+path = "src/main.rs"
+
+[dependencies]
+comum = { package = "wacos-comum", path = "../../comum" }

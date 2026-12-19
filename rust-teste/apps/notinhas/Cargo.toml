@@ -1,0 +1,14 @@
+[package]
+name = "wacos-notinhas"
+version = "0.1.0"
+edition = "2021"
+description = "Stickies (notas autoadesivas na mesa, como no Mac)"
+publish = false
+build = "../../recursos/build.rs"
+
+[[bin]]
+name = "WacOSStickies"
+path = "src/main.rs"
+
+[dependencies]
+comum = { package = "wacos-comum", path = "../../comum" }
