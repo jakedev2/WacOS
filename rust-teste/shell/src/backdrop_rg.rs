@@ -2651,10 +2651,19 @@ pub mod rg {
     /// liga o vidro real numa peça (ou volta ao fosco): a superfície do tamanho da janela vira o fundo
     /// o centro da janela está no monitor da montagem? (o vidro real só monta o fundo do monitor principal)
     fn no_monitor(h: HWND) -> bool {
-        let w = win_rect(h);
         let m = rg().mon;
-        let (cx, cy) = ((w.left + w.right) / 2, (w.top + w.bottom) / 2);
-        m.right <= m.left || (cx >= m.left && cx < m.right && cy >= m.top && cy < m.bottom)
+        if m.right <= m.left {
+            return true;
+        }
+        // o monitor com a maior parte da janela (o mais perto, se ela está toda fora da tela). Antes era o do centro: o
+        // Dock subindo da ocultação, com a janela do vidro mais alta por causa da sombra do rust-glass, tinha o centro
+        // abaixo da tela nos primeiros quadros, caía no fosco (que sai preto numa janela se mexendo) e piscava preto
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !unsafe { GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi) }.as_bool() {
+            return true;
+        }
+        let r = mi.rcMonitor;
+        (r.left, r.top, r.right, r.bottom) == (m.left, m.top, m.right, m.bottom)
     }
     /// a peça mudou de monitor desde a última escolha do material (vidro real no da montagem, fosco nos outros)
     pub(super) fn trocou_monitor(e: &Entry) -> bool {
