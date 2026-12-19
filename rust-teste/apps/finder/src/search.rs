@@ -775,7 +775,8 @@ fn fold(c: u16) -> u16 {
 fn path_of(ix: &Ix, id: u32) -> String {
     let mut chain = Vec::new();
     let mut i = id;
-    while i != u32::MAX && (i as usize) < ix.nodes.len() {
+    // um índice estragado (pai apontando para um filho) não pode prender a busca num laço sem fim
+    while i != u32::MAX && (i as usize) < ix.nodes.len() && chain.len() < 512 {
         chain.push(i);
         i = ix.nodes[i as usize].parent;
     }
@@ -784,10 +785,14 @@ fn path_of(ix: &Ix, id: u32) -> String {
         if !p.is_empty() {
             p.push('\\');
         }
-        let n = ix.nodes[*k as usize];
-        p += &String::from_utf16_lossy(&ix.names[n.name as usize..n.name as usize + n.len as usize]);
+        p += &String::from_utf16_lossy(name_of(ix, &ix.nodes[*k as usize]));
     }
     p
+}
+/// o nome do nó, ou vazio se o deslocamento sair dos nomes (índice estragado: o Finder fechava com pânico)
+fn name_of<'a>(ix: &'a Ix, n: &Node) -> &'a [u16] {
+    let (a, b) = (n.name as usize, n.name as usize + n.len as usize);
+    ix.names.get(a..b).unwrap_or(&[])
 }
 static FOLD: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
 /// o índice do Spotlight do Shell (nomes de tudo, instantâneo); -1 se não houver índice
@@ -814,7 +819,7 @@ pub fn spotlight(q: &str, folder: &str, max: i32, on_path: &mut dyn FnMut(&str) 
         if n.parent == u32::MAX || (n.len as usize) < ql {
             continue;
         }
-        let s = &ix.names[n.name as usize..n.name as usize + n.len as usize];
+        let s = name_of(&ix, n);
         let Some(hit) = s.windows(ql).position(|w| w.iter().zip(&fq).all(|(a, b)| tab[*a as usize] == *b)) else { continue };
         let score = if hit == 0 {
             if n.len as usize == ql {
@@ -880,7 +885,7 @@ pub fn smart(kind: i32, max: i32, on_path: &mut dyn FnMut(&str) -> bool) -> i32 
             1 => n.mtime >= today - day && n.mtime < today,
             2 => n.mtime >= today - 7 * day,
             _ => {
-                let s = String::from_utf16_lossy(&ix.names[n.name as usize..n.name as usize + n.len as usize]);
+                let s = String::from_utf16_lossy(name_of(ix, n));
                 let e = s.rsplit_once('.').map(|x| x.1.to_lowercase()).unwrap_or_default();
                 match kind {
                     3 => IMG.contains(&e.as_str()),
