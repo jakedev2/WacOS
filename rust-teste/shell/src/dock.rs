@@ -2788,8 +2788,8 @@ fn paint_v() {
     unsafe {
         paint_on(&rt, k, lbox);
     }
-    ui::gpu_end(&mut st.gi);
     if st.foto.is_some() {
+        ui::gpu_end(&mut st.gi);
         return;
     }
     unsafe {
@@ -2819,6 +2819,10 @@ fn paint_v() {
             backdrop::set_lentes(st.back, &st.lentes);
         }
     }
+    // os ícones vão para a tela só depois do vidro de trás (o fundo e os ladrilhos de vidro de cada ícone) já
+    // redesenhado: o Present da cadeia sai no próximo quadro, a Composição um pouco depois, e com o Present antes os
+    // ladrilhos chegavam um quadro atrás dos ícones e se arrastavam atrás deles quando o Dock mexia
+    ui::gpu_end(&mut st.gi);
     update_thumbs(st.bg.top + pad_top() + st.tile);
 }
 /// a barrinha da borda com o Dock oculto (ocultar automático ou inteligente): 1/3 da tela, centrada, a 4 pt da borda,
