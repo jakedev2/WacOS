@@ -827,9 +827,60 @@ pub mod rg {
         let k = s.refraction.clamp(0.0, 1.0);
         let dmax = (hh * 0.8).min(60.0 * px) * (0.4 + k);
         let sigma = piece_sigma(s.tint_k, e.piece_frost, px, s.frosted);
-        ((3.0 * sigma + dmax + 4.0).ceil() as i32).clamp(8, COMPOSE_MARGIN)
+        let antes = ((3.0 * sigma + dmax + 4.0).ceil() as i32).clamp(8, COMPOSE_MARGIN);
+        antes.max(margem_liquida(e, r, px))
     }
     const COMPOSE_MARGIN: i32 = 64;
+    /// "Animações líquidas": o shader do rust-glass (comum::liquido_gpu) lê bem além dos 64 px de sempre (a sombra, os
+    /// níveis do desfoque e a dobra da lente: ~140 px numa barra, ~220 num painel, em 100 %). Fora da área montada a
+    /// textura guarda o que sobrou de montagens antigas (o papel de parede, janelas que já mudaram), e o vidro misturava
+    /// isso e piscava a cada vez que a área montada mudava (issue #646). Teto do que uma peça pode pedir.
+    const COMPOSE_MARGIN_LIQ: i32 = 384;
+    fn margem_maxima() -> i32 {
+        if liquido_no_vidro() {
+            COMPOSE_MARGIN_LIQ
+        } else {
+            COMPOSE_MARGIN
+        }
+    }
+    /// o vidro desta janela sai pelo shader do rust-glass (o mesmo teste do vidro_automatico)
+    fn liquido_no_vidro() -> bool {
+        comum::liquido::ligado() && liquid() && !STYLE.get().system1 && !STYLE.get().leopard && !comum::liquido_gpu::falhou()
+    }
+    /// a margem que o shader do rust-glass precisa em volta da janela: o maior alcance entre as peças dela
+    fn margem_liquida(e: &Entry, r: &RECT, px: f32) -> i32 {
+        if !liquido_no_vidro() {
+            return 0;
+        }
+        let alcance = |p: &Piece| -> f32 {
+            let mut m = 0.0f32;
+            for c in &p.camadas {
+                if let Camada::Vidro(v, _) = c {
+                    m = m.max(comum::liquido_gpu::alcance(v, px)); // a Lente lê o alvo, não a tela montada
+                }
+            }
+            m
+        };
+        let mut m = 0.0f32;
+        if e.pieces.is_empty() {
+            let (w, h) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
+            let (w, h) = if e.w >= 1.0 && e.h >= 1.0 { (e.w, e.h) } else { (w, h) };
+            if let Some(p) = vidro_automatico(rf(0.0, 0.0, w, h), e.radius, px) {
+                m = alcance(&p);
+            }
+        } else {
+            for p in &e.pieces {
+                if !p.camadas.is_empty() {
+                    m = m.max(alcance(p));
+                } else if !p.goo {
+                    if let Some(a) = vidro_automatico(p.r, p.radius, px) {
+                        m = m.max(alcance(&a));
+                    }
+                }
+            }
+        }
+        (m.ceil() as i32 + 2).clamp(0, COMPOSE_MARGIN_LIQ)
+    }
     /// Peça escondida atrás de um app em tela cheia (YouTube/F11/jogo): cada quadro do vídeo remontava o vidro dela
     fn covered_by_fullscreen(piece: HWND) -> bool {
         static C: Global<(u32, isize, isize, bool)> = Global::new((0, 0, 0, false));
@@ -886,7 +937,7 @@ pub mod rg {
     impl MenuFrame {
         fn new(wr: RECT, screen: RECT) -> Option<Self> {
             // A peça ainda não existe: reserva também a margem máxima do desfoque e da refração.
-            let m = COMPOSE_MARGIN;
+            let m = margem_maxima();
             let padded = RECT { left: wr.left - m, top: wr.top - m, right: wr.right + m, bottom: wr.bottom + m };
             Some(Self { area: inter(&padded, &screen)?, missing: false, has_base: false, ready: false })
         }
@@ -1461,7 +1512,11 @@ pub mod rg {
         let r = rg();
         let (Some(target), Some(util)) = (r.target.clone(), r.util.clone()) else { return };
         let areas = glass_areas(menu.as_deref());
-        r.composed = areas.clone();
+        // área que não estava montada (peça que acabou de aparecer, o Dock voltando da ocultação): monta mesmo sem
+        // quadro novo. Antes ela já entrava em `composed` e era pulada até alguma janela atrás mandar um quadro: o vidro
+        // lia o fundo nunca montado ali (preto) por uns quadros ao aparecer
+        let nova = areas.iter().any(|a| !inside(a, &r.composed));
+        let antes = std::mem::replace(&mut r.composed, areas.clone());
         *AREAS_SNAP.lock().unwrap() = areas.clone();
         let mon = r.mon;
         for c in &r.caps {
@@ -1473,7 +1528,7 @@ pub mod rg {
             return;
         }
         let toca = |c: &WinCap, area: &RECT| inter(&offset(bounds(c.hwnd()), -mon.left, -mon.top), area).is_some();
-        if menu.is_none() && !ALL_DIRTY.load(Ordering::SeqCst) {
+        if menu.is_none() && !nova && !ALL_DIRTY.load(Ordering::SeqCst) {
             // só quadros novos de janelas longe das peças: nada a montar
             let any = r.caps.iter().any(|c| c.fresh.load(Ordering::Relaxed) && areas.iter().any(|a| toca(c, a)));
             if !any {
@@ -1496,7 +1551,7 @@ pub mod rg {
             util.SetTransform(&mat::ident());
             for area in &areas {
                 let mut frame_check = menu.as_deref_mut().filter(|m| inside(&m.area, &[*area]));
-                if !all && frame_check.is_none() && !caps.iter().any(|c| c.fresh.load(Ordering::Relaxed) && toca(c, area)) {
+                if !all && frame_check.is_none() && inside(area, &antes) && !caps.iter().any(|c| c.fresh.load(Ordering::Relaxed) && toca(c, area)) {
                     continue; // só quadro novo: esta área só se alguma janela atrás dela mudou
                 }
                 r.last_dirty.push(*area);
@@ -2458,8 +2513,15 @@ pub mod rg {
         if !r.busy && unsafe { IsWindowVisible(e.hwnd).as_bool() } && !composed(e.hwnd) {
             CAP_DIRTY.store(true, Ordering::SeqCst);
             ALL_DIRTY.store(true, Ordering::SeqCst);
+            let antes = MONTAGEM.load(Ordering::SeqCst);
             poll(true);
-            return;
+            // a montagem redesenha as peças que ela acha; se esta não foi (a janela acabou de aparecer: o Dock voltando
+            // da ocultação), desenha agora. Antes voltava sem desenhar e a superfície ainda vazia aparecia preta por
+            // uns quadros, a janela inteira do vidro, até o próximo redesenho
+            let r = rg();
+            if e.rg_gen == MONTAGEM.load(Ordering::SeqCst) || MONTAGEM.load(Ordering::SeqCst) == antes || r.busy || !composed(e.hwnd) {
+                return;
+            }
         }
         if r.cromatico < 0 {
             r.cromatico = (shell::setting("vidro_cromatico", "1") != "0") as i32;
@@ -2602,6 +2664,18 @@ pub mod rg {
         let dentro = no_monitor(e.hwnd);
         (e.real && !dentro) || (e.real_fora && dentro)
     }
+    /// superfície nova ou que cresceu: transparente já, antes de ir para a tela (o conteúdo dela é indefinido até o
+    /// primeiro desenho, e aparecia preto quando o primeiro desenho atrasava)
+    fn limpar_superficie(e: &Entry) {
+        let Some(si) = e.surf.as_ref().and_then(|s| s.cast::<ICompositionDrawingSurfaceInterop>().ok()) else { return };
+        let mut off = POINT::default();
+        if let Ok(dc) = unsafe { si.BeginDraw::<ID2D1DeviceContext>(None, &mut off) } {
+            unsafe {
+                dc.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
+                let _ = si.EndDraw();
+            }
+        }
+    }
     pub(super) fn use_(e: &mut Entry, want: bool) {
         let r = rg();
         let want = want && r.ok && r.active;
@@ -2623,6 +2697,7 @@ pub mod rg {
                     e.surf_brush = Some(b);
                     e.surf_w = ww;
                     e.surf_h = hh;
+                    limpar_superficie(e);
                 } else if ww > e.surf_w || hh > e.surf_h {
                     // só cresce: recriar a superfície a cada quadro de uma animação de tamanho travava a animação
                     let (nw, nh) = (ww.max(e.surf_w), hh.max(e.surf_h));
@@ -2630,6 +2705,7 @@ pub mod rg {
                     unsafe { si.Resize(SIZE { cx: nw, cy: nh })? };
                     e.surf_w = nw;
                     e.surf_h = nh;
+                    limpar_superficie(e);
                 }
                 e.blur.SetBrush(e.surf_brush.as_ref().unwrap())?;
                 Ok(())
