@@ -286,6 +286,12 @@ pub fn our_name(exe: &str) -> String {
         ("wacosquicktime.exe", "QuickTime Player", "QuickTime Player"),
         ("wacosforcequit.exe", "Forçar Encerrar Aplicativos", "Force Quit Applications"),
         ("wacosarchiveutility.exe", "Utilitário de Arquivamento", "Archive Utility"),
+        ("wacosstickies.exe", "Notas Autoadesivas", "Stickies"),
+        ("wacosfontbook.exe", "Catálogo de Fontes", "Font Book"),
+        ("wacosdictionary.exe", "Dicionário", "Dictionary"),
+        ("wacosvoicememos.exe", "Gravador", "Voice Memos"),
+        ("wacospasswords.exe", "Senhas", "Passwords"),
+        ("wacosdigitalcolormeter.exe", "Medidor de Cor Digital", "Digital Color Meter"),
     ];
     NAMES.iter().find(|n| n.0 == f).map(|n| tr_pick(n.1, n.2)).unwrap_or_default()
 }
@@ -298,6 +304,8 @@ pub fn our_name_label(nome: &str) -> String {
         ("Archive Utility", "WacOSArchiveUtility.exe"), ("Calendar", "WacOSCalendar.exe"), ("Clock", "WacOSClock.exe"), ("Weather", "WacOSWeather.exe"),
         ("Maps", "WacOSMaps.exe"), ("Contacts", "WacOSContacts.exe"), ("Photos", "WacOSPhotos.exe"), ("Music", "WacOSMusic.exe"),
         ("Force Quit Applications", "WacOSForceQuit.exe"),
+        ("Stickies", "WacOSStickies.exe"), ("Font Book", "WacOSFontBook.exe"), ("Dictionary", "WacOSDictionary.exe"),
+        ("Voice Memos", "WacOSVoiceMemos.exe"), ("Passwords", "WacOSPasswords.exe"), ("Digital Color Meter", "WacOSDigitalColorMeter.exe"),
     ];
     EXES.iter().find(|e| e.0.eq_ignore_ascii_case(nome.trim())).map(|e| our_name(e.1)).unwrap_or_default()
 }
@@ -1535,6 +1543,7 @@ fn pack_icon_for(a: &App) -> String {
         return pack.get("finder").cloned().unwrap_or_default();
     }
     const ALIAS: &[(&str, &str)] = &[
+        ("stickies", "stickynotes"), ("passwords", "keys"), ("digitalcolormeter", "colorsync"),
         ("msedge", "edge"), ("code", "vscode"), ("winword", "word"), ("powerpnt", "powerpoint"), ("chrome", "googlechrome"), ("notepad", "textedit"), ("mspaint", "paint"), ("calculatorapp", "calculator"),
         ("calculadora", "calculator"), ("windowsterminal", "terminal"), ("wt", "terminal"), ("taskmgr", "activitymonitor"), ("monitoratividade", "activitymonitor"), ("monitordeatividade", "activitymonitor"),
         ("notas", "notes"), ("sequoiacalculator", "calculator"), ("sequoiaterminal", "terminal"), ("sequoiaactivitymonitor", "activitymonitor"), ("sequoianotes", "notes"), ("sequoiasettings", "settings"),

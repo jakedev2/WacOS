@@ -489,7 +489,7 @@ struct AppInfo {
     name: &'static str,
     on: bool,
 }
-const APP_LIST: [(&str, &str); 23] = [
+const APP_LIST: [(&str, &str); 29] = [
     ("WacOSFinder", "Finder"),
     ("WacOSSettings", "System Settings"),
     ("WacOSActivityMonitor", "Activity Monitor"),
@@ -513,6 +513,12 @@ const APP_LIST: [(&str, &str); 23] = [
     ("WacOSMusic", "Music"),
     ("WacOSQuickTime", "QuickTime Player"),
     ("WacOSForceQuit", "Force Quit Applications"),
+    ("WacOSStickies", "Stickies"),
+    ("WacOSFontBook", "Font Book"),
+    ("WacOSDictionary", "Dictionary"),
+    ("WacOSVoiceMemos", "Voice Memos"),
+    ("WacOSPasswords", "Passwords"),
+    ("WacOSDigitalColorMeter", "Digital Color Meter"),
 ];
 fn app_required(mode: Mode, exe: &str) -> bool {
     mode == Mode::Full && exe.eq_ignore_ascii_case("WacOSSettings")
@@ -561,9 +567,10 @@ fn is_excluded_bin_path(path: &str, excluded: &[String]) -> bool {
     let name = leaf(path).to_lowercase();
     excluded.iter().any(|e| e == &name)
 }
-const OUR_PROCS: [&str; 24] = [
+const OUR_PROCS: [&str; 30] = [
     "WacOSFinder.exe", "WacOSSettings.exe", "WacOSActivityMonitor.exe", "WacOSTerminal.exe", "WacOSCalculator.exe", "WacOSNotes.exe", "WacOSScreenshot.exe", "WacOSWindow32Host.exe", "WacOSPreview.exe", "WacOSArchiveUtility.exe", "WacOSReminders.exe", "WacOSCalendar.exe", "WacOSTextEdit.exe", "WacOSClock.exe",
     "WacOSWeather.exe", "WacOSMaps.exe", "WacOSAppStore.exe", "WacOSSafari.exe", "WacOSContacts.exe", "WacOSPhotos.exe", "WacOSTimeMachine.exe", "WacOSMusic.exe", "WacOSQuickTime.exe", "WacOSForceQuit.exe",
+    "WacOSStickies.exe", "WacOSFontBook.exe", "WacOSDictionary.exe", "WacOSVoiceMemos.exe", "WacOSPasswords.exe", "WacOSDigitalColorMeter.exe",
 ];
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {

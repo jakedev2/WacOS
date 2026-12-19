@@ -985,6 +985,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wacos-catalogofontes"
+version = "0.1.0"
+dependencies = [
+ "wacos-comum",
+]
+
+[[package]]
 name = "wacos-clima"
 version = "0.1.0"
 dependencies = [
@@ -1012,6 +1019,13 @@ version = "0.1.0"
 dependencies = [
  "wacos-comum",
  "windows-core",
+]
+
+[[package]]
+name = "wacos-dicionario"
+version = "0.1.0"
+dependencies = [
+ "wacos-comum",
 ]
 
 [[package]]
@@ -1053,6 +1067,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wacos-gravador"
+version = "0.1.0"
+dependencies = [
+ "wacos-comum",
+]
+
+[[package]]
 name = "wacos-janelas"
 version = "0.1.0"
 dependencies = [
@@ -1083,6 +1104,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wacos-medidorcor"
+version = "0.1.0"
+dependencies = [
+ "wacos-comum",
+]
+
+[[package]]
 name = "wacos-monitor"
 version = "0.1.0"
 dependencies = [
@@ -1098,6 +1126,13 @@ dependencies = [
 
 [[package]]
 name = "wacos-notas"
+version = "0.1.0"
+dependencies = [
+ "wacos-comum",
+]
+
+[[package]]
+name = "wacos-notinhas"
 version = "0.1.0"
 dependencies = [
  "wacos-comum",
@@ -1134,6 +1169,14 @@ dependencies = [
  "wacos-comum",
  "webview2-com",
  "zip",
+]
+
+[[package]]
+name = "wacos-senhas"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "wacos-comum",
 ]
 
 [[package]]

@@ -446,7 +446,7 @@ fn loader() {
     // Launchpad. Os que faltam entram pelo exe da pasta do Shell.
     {
         let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default();
-        const NOSSOS: [(&str, &str); 22] = [
+        const NOSSOS: [(&str, &str); 28] = [
             ("WacOSFinder", "Finder"), ("WacOSSettings", "System Settings"), ("WacOSActivityMonitor", "Activity Monitor"),
             ("WacOSTerminal", "Terminal"), ("WacOSCalculator", "Calculator"), ("WacOSNotes", "Notes"),
             ("WacOSScreenshot", "Screenshot"), ("WacOSPreview", "Preview"), ("WacOSReminders", "Reminders"),
@@ -454,6 +454,8 @@ fn loader() {
             ("WacOSCalendar", "Calendar"), ("WacOSTextEdit", "TextEdit"), ("WacOSClock", "Clock"),
             ("WacOSWeather", "Weather"), ("WacOSMaps", "Maps"), ("WacOSAppStore", "App Store"), ("WacOSSafari", "Safari"), ("WacOSContacts", "Contacts"), ("WacOSPhotos", "Photos"),
             ("WacOSTimeMachine", "Time Machine"), ("WacOSMusic", "Music"), ("WacOSQuickTime", "QuickTime Player"),
+            ("WacOSStickies", "Stickies"), ("WacOSFontBook", "Font Book"), ("WacOSDictionary", "Dictionary"),
+            ("WacOSVoiceMemos", "Voice Memos"), ("WacOSPasswords", "Passwords"), ("WacOSDigitalColorMeter", "Digital Color Meter"),
         ];
         for (exe, nome) in NOSSOS {
             let caminho = dir.join(format!("{exe}.exe"));

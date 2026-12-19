@@ -298,6 +298,12 @@ pub fn nome_app(path: &str) -> String {
         "wacostimemachine.exe" => Some(crate::tr("Time Machine")),
         "wacosmusic.exe" => Some(crate::tr("Música")),
         "wacosquicktime.exe" => Some(crate::tr("QuickTime Player")),
+        "wacosstickies.exe" => Some(crate::tr_pick("Notas Autoadesivas", "Stickies")),
+        "wacosfontbook.exe" => Some(crate::tr_pick("Catálogo de Fontes", "Font Book")),
+        "wacosdictionary.exe" => Some(crate::tr_pick("Dicionário", "Dictionary")),
+        "wacosvoicememos.exe" => Some(crate::tr_pick("Gravador", "Voice Memos")),
+        "wacospasswords.exe" => Some(crate::tr_pick("Senhas", "Passwords")),
+        "wacosdigitalcolormeter.exe" => Some(crate::tr_pick("Medidor de Cor Digital", "Digital Color Meter")),
         _ => None,
     };
     nosso.unwrap_or_else(|| {
