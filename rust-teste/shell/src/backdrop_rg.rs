@@ -2393,18 +2393,21 @@ pub mod rg {
     }
 
     /// o vidro do rust-glass no estilo escolhido (Ajustes > Liquid Glass): no "Nítido" (o padrão, o Clear do macOS
-    /// 26.1) cada peça fica com a forma, a sombra e a refração dela, o tom do material CLEAR e no máximo o desfoque do
-    /// REGULAR. O tom do REGULAR e do THICK clareia o fundo para um cinza leitoso (light_range a partir de 0,62) e o
+    /// 26.1) cada peça fica com a forma, a sombra e a refração dela, o tom do material CLEAR e um desfoque médio
+    /// (5,5 a 7 pt). O tom do REGULAR e do THICK clareia o fundo para um cinza leitoso (light_range a partir de 0,62) e o
     /// THICK desfoca 11 pt: o vidro ficava embaçado. "Tingido" e "Fosco" ficam com o material de cada peça
     fn no_estilo(v: &comum::liquido::Vidro) -> comum::liquido::Vidro {
         let s = current();
         let mut v = *v;
         if !s.tinted && !s.frosted {
-            // o tom do CLEAR (sem o cinza leitoso) com o desfoque do REGULAR: o do CLEAR (0,5 pt) deixava o vidro sem
-            // desfoque nenhum, e o do THICK (11 pt) embaçava os painéis
+            // o tom do CLEAR (sem o cinza leitoso) com um desfoque médio, 5,5 a 7 pt: o do CLEAR (0,5 pt) deixava o
+            // vidro sem desfoque nenhum, o do REGULAR (4,2 pt) ainda pouco, e o do THICK (11 pt) embaçava os painéis.
+            // Uma lente sem desfoque (blur 0) continua sem
             let (c, r) = (comum::liquido::Material::CLEAR, comum::liquido::Material::REGULAR);
             let m = &mut v.material;
-            m.blur = m.blur.min(r.blur);
+            if m.blur > 0.0 {
+                m.blur = (m.blur * 0.6).clamp(5.5, 7.0);
+            }
             m.light_range = c.light_range;
             m.dark_range = c.dark_range;
             m.saturation = m.saturation.min(r.saturation);
