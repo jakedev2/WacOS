@@ -599,6 +599,24 @@ unsafe fn escala(dc: &ID2D1DeviceContext) -> (f32, V2) {
     (m.M11 * k, V2 { x: m.M31 * k, y: m.M32 * k })
 }
 
+/// o que o vidro lê além da própria cobertura (rust-glass glass_reach), em px: os níveis do desfoque, a lente e a dobra
+fn alcance_inst(inst: &Inst, s: f32) -> f32 {
+    let bend = (inst.lente[2] + inst.lente[0] + 1.6 * inst.pinch[0]) * (1.0 + inst.disp[0].abs());
+    let lod = (1.0f32 + inst.disp[1].max(14.0 * s) * 0.75).log2().ceil().clamp(0.0, (MIPS - 1) as f32);
+    4.0 * (1u32 << lod as u32) as f32 + inst.lente[1] * 0.8 + bend + 6.0 * s
+}
+
+/// Até onde (px, na escala `s`) o vidro `v` lê o fundo fora do próprio retângulo: a cobertura (sombra) mais o alcance
+/// do desfoque e da lente, a mesma conta do `desenhar`. Com o fundo numa textura (o vidro real do Shell), essa faixa em
+/// volta da peça tem de estar montada: senão o vidro mistura o que sobrou lá de montagens antigas (o papel de parede,
+/// janelas que já saíram) e pisca quando a área montada muda.
+pub fn alcance(v: &Vidro, s: f32) -> f32 {
+    let Some(inst) = instancia(v, s, V2::ZERO) else { return 0.0 };
+    let (b, c) = (v.bounds(), v.cobertura());
+    let fora = (b.left - c.left).max(c.right - b.right).max(b.top - c.top).max(c.bottom - b.bottom).max(0.0);
+    fora * s + alcance_inst(&inst, s)
+}
+
 /// Desenha o vidro `v` (em DIPs, nas coordenadas atuais do `dc`). `chave` != 0 mede o fundo para o claro/escuro
 /// adaptável (a medida sai em `medida(chave)` um quadro ou dois depois). `false` = não deu (quem chamou desenha o
 /// vidro do jeito de antes).
@@ -653,9 +671,7 @@ unsafe fn desenhar_em(e: &mut Estado, dc: &ID2D1DeviceContext, inst: &mut Inst, 
     let px = |x: f32, y: f32| (x * s + o.x, y * s + o.y);
     let (c0x, c0y) = px(cobre.left, cobre.top);
     let (c1x, c1y) = px(cobre.right, cobre.bottom);
-    let bend = (inst.lente[2] + inst.lente[0] + 1.6 * inst.pinch[0]) * (1.0 + inst.disp[0].abs());
-    let lod = (1.0f32 + inst.disp[1].max(14.0 * s) * 0.75).log2().ceil().clamp(0.0, (MIPS - 1) as f32);
-    let reach = 4.0 * (1u32 << lod as u32) as f32 + inst.lente[1] * 0.8 + bend + 6.0 * s;
+    let reach = alcance_inst(inst, s);
     let (tw, th) = (ad.Width as f32, ad.Height as f32);
     let x0 = (c0x - reach).floor().clamp(0.0, tw);
     let y0 = (c0y - reach).floor().clamp(0.0, th);
@@ -1130,4 +1146,26 @@ unsafe fn desenhar_sem_d3d_cru(rt: &ID2D1RenderTarget, v: &Vidro, fundo: &mut dy
         })
     })();
     r.is_ok()
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+    use crate::liquido::{Corner, Material};
+
+    fn r(w: f32, h: f32) -> windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+        windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h }
+    }
+
+    #[test]
+    fn o_vidro_le_alem_da_margem_antiga_do_vidro_real() {
+        // a montagem do vidro real guardava 64 px em volta da peça; o shader lê bem mais que isso (issue #646)
+        let barra = alcance(&Vidro::new(r(600.0, 60.0), Corner::Radius(18.0), Material::REGULAR), 1.0);
+        let painel = alcance(&Vidro::new(r(360.0, 420.0), Corner::Radius(24.0), Material::THICK), 1.0);
+        assert!(barra > 64.0, "barra {barra}");
+        assert!(painel > barra, "painel {painel} barra {barra}");
+        // e cresce com a escala da tela
+        let barra2 = alcance(&Vidro::new(r(600.0, 60.0), Corner::Radius(18.0), Material::REGULAR), 2.0);
+        assert!(barra2 > barra * 1.5, "200 % {barra2} 100 % {barra}");
+    }
 }
