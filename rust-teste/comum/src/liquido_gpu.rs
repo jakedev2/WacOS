@@ -1038,7 +1038,8 @@ unsafe fn desenhar_sem_d3d_em(rt: &ID2D1RenderTarget, v: &Vidro, fundo: &mut dyn
         }
         GUARDAR.with(|g| g.set(Some(chave)));
     }
-    let ok = desenhar_sem_d3d_cru(rt, v, fundo);
+    // com um fundo próprio (desenhar_sem_d3d), quem chama já desenhou esse fundo no alvo: só a forma do vidro volta
+    let ok = desenhar_sem_d3d_cru(rt, v, fundo, !guardar);
     GUARDAR.with(|g| g.set(None));
     ok
 }
@@ -1046,7 +1047,32 @@ thread_local! {
     /// a chave em que o próximo resultado fica guardado (desenhar_sem_d3d_parado)
     static GUARDAR: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
-unsafe fn desenhar_sem_d3d_cru(rt: &ID2D1RenderTarget, v: &Vidro, fundo: &mut dyn FnMut(&ID2D1DeviceContext)) -> bool {
+/// A forma do vidro (as formas juntas, 1 pt maior para cobrir os cantos de superelipse e a borda) como máscara, nas
+/// coordenadas de quem chama
+unsafe fn mascara_do_vidro(rt: &ID2D1RenderTarget, v: &Vidro) -> Option<D2D1_LAYER_PARAMETERS> {
+    let f = rt.GetFactory().ok()?;
+    let mut gs: Vec<Option<ID2D1Geometry>> = Vec::new();
+    for fo in v.formas.iter().take(v.n.max(1)) {
+        let r = fo.rect;
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        if w <= 0.0 || h <= 0.0 {
+            continue;
+        }
+        let (raio, _) = fo.corner.resolve(crate::liquido::v2(w, h));
+        let rr = D2D1_ROUNDED_RECT { rect: RectF { left: r.left - 1.0, top: r.top - 1.0, right: r.right + 1.0, bottom: r.bottom + 1.0 }, radiusX: raio.x + 1.0, radiusY: raio.y + 1.0 };
+        gs.push(Some(f.CreateRoundedRectangleGeometry(&rr).ok()?.cast().ok()?));
+    }
+    if gs.is_empty() {
+        return None;
+    }
+    let g: ID2D1Geometry = f.CreateGeometryGroup(D2D1_FILL_MODE_WINDING, &gs).ok()?.cast().ok()?;
+    Some(D2D1_LAYER_PARAMETERS { contentBounds: RectF { left: -1e7, top: -1e7, right: 1e7, bottom: 1e7 }, geometricMask: std::mem::ManuallyDrop::new(Some(g)), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: windows::Foundation::Numerics::Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 }, opacity: 1.0, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS_NONE })
+}
+/// `recortar`: só a forma do vidro volta para o alvo. O palco tem o fundo desenhado à parte (a trilha e os rótulos
+/// dos segmentos, os botões da barra do Finder) e quem chama já desenhou esse fundo no alvo: o retângulo inteiro do
+/// palco por cima dobrava o que era translúcido (a trilha de 10% de branco virava 20%, um retângulo mais claro em
+/// volta do botão). Dentro da forma o palco é opaco (o fundo vai sobre a cor de `base`) e troca o que estava lá
+unsafe fn desenhar_sem_d3d_cru(rt: &ID2D1RenderTarget, v: &Vidro, fundo: &mut dyn FnMut(&ID2D1DeviceContext), recortar: bool) -> bool {
     let r = (|| -> Result<()> {
         let mut m = windows::Foundation::Numerics::Matrix3x2::default();
         rt.GetTransform(&mut m);
@@ -1138,10 +1164,19 @@ unsafe fn desenhar_sem_d3d_cru(rt: &ID2D1RenderTarget, v: &Vidro, fundo: &mut dy
             };
             let mut old = windows::Foundation::Numerics::Matrix3x2::default();
             rt.GetTransform(&mut old);
+            // a máscara entra com a transformação de quem chama (as formas estão nas coordenadas dele)
+            let mascara = if recortar { mascara_do_vidro(rt, v) } else { None };
+            if let Some(lp) = &mascara {
+                rt.PushLayer(lp, None);
+            }
             rt.SetTransform(&windows::Foundation::Numerics::Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 });
             let kk = 1.0 / k;
             rt.DrawBitmap(&b, Some(&RectF { left: x0 * kk, top: y0 * kk, right: x1 * kk, bottom: y1 * kk }), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
             rt.SetTransform(&old);
+            if let Some(lp) = mascara {
+                rt.PopLayer();
+                let _ = std::mem::ManuallyDrop::into_inner(lp.geometricMask);
+            }
             Ok(())
         })
     })();
