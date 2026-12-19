@@ -1,0 +1,14 @@
+[package]
+name = "wacos-dicionario"
+version = "0.1.0"
+edition = "2021"
+description = "Dicionário (Dictionary do Mac)"
+publish = false
+build = "../../recursos/build.rs"
+
+[[bin]]
+name = "WacOSDictionary"
+path = "src/main.rs"
+
+[dependencies]
+comum = { package = "wacos-comum", path = "../../comum" }

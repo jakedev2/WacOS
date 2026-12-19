@@ -880,6 +880,7 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_SIZE => on_size(l),
             WM_DPICHANGED => on_dpi(w_, l),
             WM_SETTINGCHANGE => invalidate(),
+            m_ if m_ == WM_APP + 77 => field_close(), // a busca perdeu o foco
             WM_FONTCHANGE => {
                 recarregar();
                 invalidate();
