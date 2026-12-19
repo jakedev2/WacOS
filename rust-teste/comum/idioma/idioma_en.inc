@@ -1370,3 +1370,8 @@
 { L"Só vale para o app que já está na frente. Desligado, o clique não faz nada, como no Mac.", L"Only for the app that is already in front. When off, the click does nothing, like on the Mac." },
 { L"Fechar o app com o botão do meio", L"Quit the app with the middle button" },
 { L"Desligado, o botão do meio abre uma janela nova do app.", L"When off, the middle button opens a new window of the app." },
+// macOS 27: apps rodando em segundo plano (Dock)
+{ L"Parar de Rodar em Segundo Plano", L"Stop Running in Background" },
+{ L"“{}” ainda está rodando em segundo plano.", L"“{}” is still running in the background." },
+{ L"Forçar o encerramento pode fazer você perder alterações que não foram salvas.", L"Forcing it to quit may lose changes that haven’t been saved." },
+{ L"Forçar Encerramento", L"Force Quit" },

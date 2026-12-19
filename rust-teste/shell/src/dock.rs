@@ -2866,7 +2866,12 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             rt.SetTransform(&dock_t);
         }
         // ponto de app aberto; o Finder, como no Mac, está sempre aberto
-        if it.kind == Kind::App && (!l[it.app as usize].wins.is_empty() || l[it.app as usize].finder) && shell::setting("indicadores", "1") == "1" {
+        // macOS 27: o app sem janelas que continua rodando (na bandeja) fica com o ponto cinza-claro
+        let so_fundo = it.kind == Kind::App && liquid::golden() && !leo && {
+            let a_ = &l[it.app as usize];
+            a_.wins.is_empty() && !a_.finder && crate::segundo_plano::rodando(&a_.exe)
+        };
+        if it.kind == Kind::App && (!l[it.app as usize].wins.is_empty() || l[it.app as usize].finder || so_fundo) && shell::setting("indicadores", "1") == "1" {
             if leo {
                 // Leopard: a luz azul do app aberto, acesa no tampo junto da borda da frente
                 let lc = pt(it.cx, bg.bottom - tile * 0.13);
@@ -2890,6 +2895,9 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
                 } else {
                     col(0.0, 0.0, 0.0, 0.55)
                 });
+                if so_fundo {
+                    br.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.32) } else { col(0.0, 0.0, 0.0, 0.22) });
+                }
                 // issue #444: "Grande" (dock_indicador_tamanho) para quem não enxerga o ponto do Mac
                 let grande = if st.indicador_grande { 1.7 } else { 1.0 };
                 // como no Mac: o ponto um pouco maior e um pouco mais alto, longe da borda de baixo do Dock (48 pt: ~4 pt de diâmetro)
@@ -3307,6 +3315,9 @@ fn context_menu(i: usize) {
         }
     } else {
         m.push(mi(&tr("Abrir"), 16));
+        if !a.finder && liquid::golden() && !leo() && crate::segundo_plano::rodando(&a.exe) {
+            m.push(mi(&tr("Parar de Rodar em Segundo Plano"), 25)); // macOS 27
+        }
     }
     let id = show_menu(i, &m);
     let Some(ap) = apps::find_by_id(&a.id) else { return };
@@ -3340,6 +3351,7 @@ fn context_menu(i: usize) {
         13 => missioncontrol::toggle_app(&apps::expose_id_of(&ap.id, &ap.exe), &ap.name), // como no Mac: o Exposé do app
         14 => apps::hide(ap),
         15 => apps::quit(ap),
+        25 => crate::segundo_plano::parar(&ap.exe, &ap.name),
         16 => {
             apps::launch(ap, "");
             update();
@@ -4075,6 +4087,18 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         }
         WM_DOCKSTACK => {
             paint();
+            return LRESULT(0);
+        }
+        crate::segundo_plano::WM_DOCK_FUNDO => {
+            if w.0 == 1 {
+                // o app não fechou com WM_CLOSE: só encerra à força se o usuário confirmar (pode perder dados)
+                let t = *Box::from_raw(l.0 as *mut crate::segundo_plano::Teimoso);
+                let titulo = tr("“{}” ainda está rodando em segundo plano.").replace("{}", &t.nome);
+                let exe = t.exe.clone();
+                alertas::confirm(&titulo, &tr("Forçar o encerramento pode fazer você perder alterações que não foram salvas."), &tr("Forçar Encerramento"), Box::new(move || crate::segundo_plano::forcar(t)), &exe);
+            } else {
+                update(); // o ponto cinza de algum app apareceu ou sumiu
+            }
             return LRESULT(0);
         }
         WM_TIMER if w.0 == TIMER_DISPLAYS => {
