@@ -1005,7 +1005,10 @@ fn load_apps() {
             continue;
         }
         let le = exe.to_lowercase();
-        let nm = tr(name);
+        // o nome do app na língua escolhida pela mesma tabela do Dock e da barra de menus (apps::our_name); o tr()
+        // só acha os nomes que estão nas tabelas de idioma, e os apps novos (Notas Autoadesivas, Dicionário...)
+        // ficavam em português no inglês
+        let nm = Some(apps::our_name(&exe)).filter(|n| !n.is_empty()).unwrap_or_else(|| tr(name));
         // o app do Windows com o mesmo nome (Relógio, Terminal) sai: ficava duas vezes no Apps (Discord, Saar)
         let ln = fold(&nm);
         found.retain(|a| a.parsing.to_lowercase() != le && a.lower != ln);
