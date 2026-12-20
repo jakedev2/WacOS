@@ -61,6 +61,7 @@ pub(super) fn create(title: &str) -> Option<HWND> {
         )
         .ok()?;
         ui::s().wnd = h;
+        comum::ampliacao::maximizar_animado_na_thread(); // maximizar/restaurar animado pelo Shell
         apply(h);
         let _ = SetWindowPos(
             h,

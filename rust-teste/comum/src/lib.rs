@@ -30,11 +30,16 @@ pub mod dica; // a dica dos controles dos apps, mostrada pelo Shell (a do rust-g
 pub mod modernos; // comandos do menu moderno do Windows 11 (issue #559)
 pub mod liquido; // as interações e os materiais do rust-glass (molas, lente, toque, surgir)
 pub mod liquido_gpu; // o vidro do rust-glass pela GPU (glass.wgsl em HLSL)
+/// atalho: a mola do rust-glass de 0 a 1 (`liquido::mola_de_0_a_1`)
+pub fn liquido_mola(t: f32, response: f32, damping: f32) -> f32 {
+    liquido::mola_de_0_a_1(t, response, damping)
+}
 pub mod movimento; // molas analíticas (duracao/bounce) no modelo do liquid-rust / SwiftUI
 pub mod gpu;
 pub mod icones_online;
 pub mod kit; // botão, interruptor, caixa, progresso e segmentos que todos os apps usam
 pub mod idioma;
+pub mod impressao; // a folha Imprimir do Mac: impressoras, escolhas e o DC (sem o PrintDlgEx do Windows)
 pub mod leopard;
 pub mod nomes;
 pub mod palavras; // atalhos de palavra-chave do Spotlight
@@ -44,6 +49,8 @@ pub mod pressao;
 pub mod rede;
 pub mod semaforo;
 pub mod simbolo;
+pub mod simbolo_vetor; // o desenho próprio de cada símbolo (sem a SF Pro no PC)
+pub mod sf_simbolos; // SF Symbols da SF-Pro.ttf que o usuário baixou da Apple (com os .svg de reserva)
 pub mod siri;
 pub mod whisper;
 pub mod squircle;

@@ -699,7 +699,7 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 let d = wheel_delta(w_) / 120.0 * 60.0;
                 if bar() > 0.0 && p.x as f32 / s_ >= gside() {
                     let mx = (a().detail_h - size().height).max(0.0);
-                    a().dscroll = (a().dscroll - d).clamp(0.0, mx);
+                    comum::liquido::rolar_campo(&mut a().dscroll, -d, mx, h); // rolagem com mola e elástico (Animações líquidas)
                     invalidate();
                 } else if (p.x as f32 / s_) < (if bar() > 0.0 { gside() } else { SB }) {
                     a().scroll = (a().scroll - d).max(0.0);

@@ -6,8 +6,8 @@
 //! bytes do deslocamento da instrução para ler dali. Nada roda dentro do DWM (sem DLL, sem gancho); desfazer é devolver
 //! os 4 bytes, e um DWM reiniciado volta limpo. Se o padrão não bater (outra versão do Windows), não mexe em nada.
 //!
-//!   --vigiar     a tarefa "WacOS Cantos" (no login, elevada): aplica o raio do tema, segue as trocas de tema, devolve 8
-//!                com o WacOS fechado ou o ajuste desligado, e reaplica se o DWM reiniciar
+//!   --vigiar     a tarefa "WacOS Cantos" (no login e aberta pelo Shell, elevada): aplica o raio do tema, segue as trocas
+//!                de tema e reaplica se o DWM reiniciar; sai devolvendo 8 junto com o Shell ou pelo evento de parada
 //!   --instalar   (pelo UAC, a partir do Shell/Ajustes) copia este programa para Arquivos de Programas\WacOS e cria a tarefa
 //!   --remover    apaga a tarefa e a pasta e devolve o raio do Windows
 #![windows_subsystem = "windows"]
@@ -328,6 +328,65 @@ fn wacos_instalado() -> bool {
     std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("Programs\\WacOS\\bin\\WacOSShell.exe").exists()).unwrap_or(true)
 }
 
+/// o evento que o Shell (ao sair) e o instalador sinalizam para o vigia parar (comum::cantos_dwm::EVENTO_PARAR). Este
+/// processo é elevado: sem esta DACL (e o rótulo de integridade média) os processos normais do usuário não abririam o
+/// evento. Só sinalizar e esperar (EVENT_MODIFY_STATE | SYNCHRONIZE) para os usuários autenticados.
+fn criar_evento_parar() -> Option<HANDLE> {
+    use comum::windows::Win32::Security::Authorization::*;
+    unsafe {
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let sddl = w!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x100002;;;AU)S:(ML;;NW;;;ME)");
+        let ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &mut sd, None).is_ok();
+        let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0, bInheritHandle: false.into() };
+        let nome = wz(cantos_dwm::EVENTO_PARAR);
+        let h = CreateEventW(if ok { Some(&sa) } else { None }, true, false, pc(&nome));
+        if ok {
+            let _ = LocalFree(HLOCAL(sd.0));
+        }
+        match h {
+            Ok(h) => {
+                let _ = ResetEvent(h); // um pedido antigo, de antes deste vigia, não conta
+                Some(h)
+            }
+            Err(e) => {
+                log(&format!("evento de parada não criado ({e}): só a saída do Shell encerra o vigia"));
+                None
+            }
+        }
+    }
+}
+
+/// o processo do Shell (dono da janela ShellMensagens), aberto só para esperar ele terminar
+fn abrir_shell() -> Option<(HANDLE, u32)> {
+    let w = find_window("ShellMensagens")?;
+    let mut pid = 0u32;
+    unsafe {
+        comum::windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(w, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok().map(|h| (h, pid))
+    }
+}
+
+/// devolve o raio e o canto das maximizadas do Windows antes de sair
+fn devolver(alvo: &mut Option<Alvo>) {
+    if let Some(a) = alvo.as_mut() {
+        if !morto(a) {
+            aplicar(a, 8.0);
+            aplicar_maxi(a, false);
+        }
+    }
+}
+
+/// sem Shell ao começar: espera até isto pela janela dele (a tarefa roda no login, às vezes antes do Shell subir)
+const ESPERA_SHELL_INICIO: Duration = Duration::from_secs(45);
+/// o Shell terminou: espera até isto por um Shell novo (ShellReiniciar abre outro e só então sai) antes de sair
+const ESPERA_SHELL_NOVO: Duration = Duration::from_secs(20);
+
+/// 18/12: o vigia vive só enquanto o Shell vive. Sai (devolvendo o raio do Windows) quando o Shell termina por qualquer
+/// motivo e nenhum outro sobe em 20 s, quando o evento de parada é sinalizado (o Shell saindo, o instalador) ou quando o
+/// WacOS é desinstalado. O Shell abre o vigia de novo pela tarefa ao subir (comum::cantos_dwm::iniciar).
 fn vigiar() {
     unsafe {
         let _m = CreateMutexW(None, true, w!("Local\\WacOSCantos"));
@@ -336,14 +395,29 @@ fn vigiar() {
         }
     }
     privilegio_depuracao();
+    let parar = criar_evento_parar();
     log("vigia começou");
     let mut alvo: Option<Alvo> = None;
     let mut tentou_em: Option<Instant> = None;
     let mut ajustes_mod = None;
     let mut ajustes = std::collections::BTreeMap::new();
-    let mut sem_shell_desde: Option<Instant> = None;
+    let mut shell: Option<(HANDLE, u32)> = None;
+    let mut sem_shell_desde = Instant::now();
+    let mut ja_teve_shell = false;
     let mut conferiu_wacos = Instant::now();
-    loop {
+    let motivo: String = loop {
+        // o Shell: ao começar, ou um novo depois que o anterior saiu
+        if shell.is_none() {
+            if let Some((h, pid)) = abrir_shell() {
+                log(&format!("seguindo o Shell (pid {pid})"));
+                shell = Some((h, pid));
+                ja_teve_shell = true;
+            } else if !ja_teve_shell && sem_shell_desde.elapsed() > ESPERA_SHELL_INICIO {
+                break "nenhum Shell aberto: o vigia não fica rodando sozinho".into();
+            } else if ja_teve_shell && sem_shell_desde.elapsed() > ESPERA_SHELL_NOVO {
+                break "o Shell terminou e nenhum outro abriu".into();
+            }
+        }
         // o ajustes.txt só quando muda
         if let Some(p) = comum::ajustes::caminho_padrao() {
             let m = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
@@ -356,15 +430,8 @@ fn vigiar() {
                 }
             }
         }
-        // WacOS fechado (ou caído) há 20 s: os cantos do Windows de volta
-        if find_window("ShellMensagens").is_some() {
-            sem_shell_desde = None;
-        } else if sem_shell_desde.is_none() {
-            sem_shell_desde = Some(Instant::now());
-        }
-        let sem_shell = sem_shell_desde.is_some_and(|t| t.elapsed() > Duration::from_secs(20));
-        let raio = if sem_shell { 8.0 } else { cantos_dwm::raio_do_tema(&ajustes) };
-        let maxi = !sem_shell && cantos_dwm::maximizada(&ajustes);
+        let raio = cantos_dwm::raio_do_tema(&ajustes);
+        let maxi = cantos_dwm::maximizada(&ajustes);
         if alvo.as_ref().is_some_and(morto) {
             log("o DWM reiniciou");
             alvo = None;
@@ -383,15 +450,49 @@ fn vigiar() {
             conferiu_wacos = Instant::now();
             if !wacos_instalado() {
                 log("WacOS desinstalado: o vigia sai e se remove");
-                if let Some(a) = alvo.as_mut() {
-                    aplicar(a, 8.0);
-                    aplicar_maxi(a, false);
-                }
+                devolver(&mut alvo);
                 remover_tarefa_e_pasta();
                 return;
             }
         }
-        std::thread::sleep(Duration::from_millis(1000));
+        // espera 1 s, acordando na hora com o pedido de parada ou com a saída do Shell
+        let mut hs: Vec<HANDLE> = Vec::new();
+        if let Some(e) = parar {
+            hs.push(e);
+        }
+        if let Some((h, _)) = shell {
+            hs.push(h);
+        }
+        let r = if hs.is_empty() {
+            std::thread::sleep(Duration::from_millis(1000));
+            WAIT_TIMEOUT
+        } else {
+            unsafe { WaitForMultipleObjects(&hs, false, 1000) }
+        };
+        if r.0 < WAIT_OBJECT_0.0 + hs.len() as u32 {
+            let h = hs[(r.0 - WAIT_OBJECT_0.0) as usize];
+            if parar == Some(h) {
+                break "pedido de parada (o Shell saindo ou o instalador)".into();
+            }
+            if let Some((hp, pid)) = shell.take() {
+                let mut code = 0u32;
+                unsafe {
+                    let _ = GetExitCodeProcess(hp, &mut code);
+                    let _ = CloseHandle(hp);
+                }
+                log(&format!("o Shell (pid {pid}) terminou (código {code:#x}); esperando um novo até {} s", ESPERA_SHELL_NOVO.as_secs()));
+                sem_shell_desde = Instant::now();
+            }
+        } else if r == WAIT_FAILED {
+            std::thread::sleep(Duration::from_millis(1000));
+        }
+    };
+    devolver(&mut alvo);
+    log(&format!("vigia saiu: {motivo}"));
+    if let Some((h, _)) = shell {
+        unsafe {
+            let _ = CloseHandle(h);
+        }
     }
 }
 
@@ -411,8 +512,11 @@ fn schtasks(args: &[&str]) -> bool {
 fn xml_esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
-/// encerra os vigias rodando (menos este processo)
+/// encerra os vigias rodando (menos este processo): primeiro pelo evento (devolvem o raio), depois à força
 fn parar_vigias() {
+    if !cantos_dwm::pedir_parada(3000) {
+        log("o vigia não atendeu o pedido de parada: encerrado à força");
+    }
     let eu = unsafe { GetCurrentProcessId() };
     for (pid, _) in processos("WacOSCantos.exe") {
         if pid != eu {

@@ -373,6 +373,7 @@ pub fn info_subclass(h: HWND) -> Option<&'static mut Info> {
 pub fn zoom_show(h: HWND) {
     unsafe {
         let _ = KillTimer(h, ZOOM_TIMER);
+        let _ = RemovePropW(h, PROP_MAX_ANIM);
         let mut i = info_subclass(h);
         // a barra (pintada por nós) pode não ter sido pintada enquanto a janela estava escondida: pinta antes e depois
         if let Some(i) = i.as_mut() {
@@ -434,6 +435,98 @@ unsafe extern "system" fn zoom_photo(w_: HWND, _: u32, id: usize, _: u32) {
 pub fn qt_window(h: HWND) -> bool {
     let c = class_name(h);
     c.starts_with("Qt") && c.contains("QWindow")
+}
+/// a janela está no maximizar/restaurar animado pedido pelo gancho do HCBT_MINMAX (maximizar_animado)
+pub const PROP_MAX_ANIM: PCWSTR = w!("MacJanelaMaxAnim");
+/// Maximizar/restaurar de verdade (ShowWindow, SC_MAXIMIZE, Win+↑) de qualquer janela comum: os apps do WacOS (Finder,
+/// Calendário, Fotos... que maximizam com ShowWindow) e os do Windows. Antes só tinham animação os do Chromium (modo
+/// leve), quem chama ampliacao::alternar (Ajustes, Notas, Terminal, Monitor) e o "ampliar" com cantos; os outros
+/// maximizavam secos (o Windows também não anima: o gênio desliga o MinAnimate). Chamado no HCBT_MINMAX, antes de o
+/// Windows mudar o tamanho: a foto de agora vai para o Shell, a janela fica escondida (cloak) e o resto é o caminho de
+/// sempre (ShellAmpliarFoto em 40 ms, MacJanelaMostrar no fim, segurança de 1,5 s)
+pub fn maximizar_animado(h: HWND, maximiza: bool) {
+    unsafe {
+        if G_FORA.load(Ordering::SeqCst)
+            || !visible(h)
+            || iconic(h)
+            || zoomed(h) == maximiza
+            || GetAncestor(h, GA_ROOT) != h
+            || get_style(h) as u32 & WS_THICKFRAME.0 == 0
+            || get_ex(h) as u32 & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0
+            || !GetPropW(h, PROP_LEVE).0.is_null() // Chromium/Electron: o modo leve anima (espera o layout novo)
+            || !GetPropW(h, PROP_MAX_ANIM).0.is_null()
+            || !GetPropW(h, w!("MacJanelaAbrindo")).0.is_null()
+        {
+            return;
+        }
+        let mut cloaked = 0i32;
+        if DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4).is_ok() && cloaked != 0 {
+            return; // já escondida: ampliacao::alternar (que já pediu a animação) ou outra área de trabalho
+        }
+        // arrastando (Snap do Windows maximiza/restaura no meio do arrasto): sem animação, senão a foto fica parada
+        let mut gi = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        if GetGUIThreadInfo(GetCurrentThreadId(), &mut gi).is_ok() && gi.flags.0 & GUI_INMOVESIZE.0 != 0 {
+            return;
+        }
+        let mut from = RECT::default();
+        if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut from as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32).is_err() {
+            from = win_rect(h);
+        }
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi);
+        let mon = mi.rcMonitor;
+        if from.right - from.left < 120 || from.bottom - from.top < 80 || (from.left <= mon.left && from.top <= mon.top && from.right >= mon.right && from.bottom >= mon.bottom) {
+            return; // tela cheia (F11, vídeo, jogo) não entra
+        }
+        let Some(sh) = find_window("ShellMensagens") else { return };
+        // com a nossa barra (camada à parte, fora da foto): o Shell desenha os botões e o título nas fotos
+        let mut inf = info_subclass(h).filter(|i| i.owner == h && !i.transit);
+        let (flags, cap) = match inf.as_ref() {
+            Some(i) if !i.custom => {
+                let cap = if i.cap == CLR_INVALID {
+                    if i.dark {
+                        rgb(0x2D, 0x2D, 0x2F)
+                    } else {
+                        rgb(0xE9, 0xE9, 0xEA)
+                    }
+                } else {
+                    i.cap
+                };
+                (4 | 16 | if i.tool { 3 } else { 1 }, cap)
+            }
+            _ => (4 | 16, 0),
+        };
+        #[repr(C)]
+        struct Msg {
+            hwnd: u64,
+            from: RECT,
+            to: RECT,
+            flags: i32,
+            cap: u32,
+        }
+        // to = from: o Shell lê o retângulo novo quando a foto nova é pedida
+        let msg = Msg { hwnd: h.0 as usize as u64, from, to: from, flags, cap };
+        let cd = COPYDATASTRUCT { dwData: 0x414D504C, cbData: std::mem::size_of::<Msg>() as u32, lpData: &msg as *const _ as *mut _ };
+        let mut ok = 0usize;
+        if SendMessageTimeoutW(sh, WM_COPYDATA, WPARAM(h.0 as usize), LPARAM(&cd as *const _ as isize), SMTO_ABORTIFHUNG, 400, Some(&mut ok)).0 == 0 || ok == 0 {
+            return; // Reduzir Movimento, app nas exceções, sem foto: muda na hora, como o Windows
+        }
+        let _ = SetPropW(h, PROP_MAX_ANIM, HANDLE(1 as *mut _));
+        let on: i32 = 1;
+        let _ = DwmSetWindowAttribute(h, DWMWA_CLOAK, &on as *const _ as *const _, 4);
+        if let Some(i) = inf.as_mut() {
+            // a barra, a sombra e os cantos esperam junto (zoom_show os devolve)
+            i.transit = true;
+            for x in [i.overlay, i.minis, i.shadow.wnd] {
+                if !x.0.is_null() {
+                    let _ = ShowWindow(x, SW_HIDE);
+                }
+            }
+            hide_corners(i);
+        }
+        SetTimer(h, ZOOM_TIMER, 1500, Some(zoom_safety));
+        SetTimer(h, ZOOM_TIMER + 1, 40, Some(zoom_photo));
+    }
 }
 pub fn move_animated(i: &mut Info, z: RECT) {
     let h = i.owner;

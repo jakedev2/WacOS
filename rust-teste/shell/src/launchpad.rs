@@ -67,11 +67,7 @@ const SPRING_MS: f64 = 650.0;
 const PAGE_ANIM_MS_BASE: f64 = 450.0;
 /// a troca de página dura até a mola assentar (com as animações líquidas, a SMOOTH do rust-glass leva ~0,7 s)
 fn page_anim_ms() -> f64 {
-    if comum::liquido::ligado() {
-        750.0
-    } else {
-        PAGE_ANIM_MS_BASE
-    }
+    (if comum::liquido::em_tudo() { 750.0 } else { PAGE_ANIM_MS_BASE }) / crate::anim::rapidez() as f64 // a velocidade das animações
 }
 const T_LP_CLOSE: usize = 9;
 // ---- compositor
@@ -294,7 +290,7 @@ thread_local! {
 }
 fn page_now() -> f32 {
     let st = s();
-    if comum::liquido::ligado() && !anim::reduce_motion() {
+    if comum::liquido::em_tudo() && !anim::reduce_motion() {
         let alvo = st.page as f32;
         return PAGINA.with(|p| {
             let mut p = p.borrow_mut();
@@ -322,11 +318,11 @@ fn page_now() -> f32 {
         return st.page as f32;
     }
     // "Animações líquidas": a página assenta na mola SMOOTH do rust-glass (0,38 s, 0,86)
-    let (r, z) = if comum::liquido::ligado() { (comum::liquido::Tuning::SMOOTH.response, comum::liquido::Tuning::SMOOTH.damping) } else { (0.32, 0.9) };
+    let (r, z) = if comum::liquido::em_tudo() { (comum::liquido::Tuning::SMOOTH.response, comum::liquido::Tuning::SMOOTH.damping) } else { (0.32, 0.9) };
     st.page_from + (st.page as f32 - st.page_from) * anim::spring(t, r, z)
 }
 fn sliding() -> bool {
-    if comum::liquido::ligado() && !anim::reduce_motion() {
+    if comum::liquido::em_tudo() && !anim::reduce_motion() {
         let _ = page_now(); // a mola anda e zera page_at quando assenta
         return s().page_at > 0.0;
     }
@@ -446,14 +442,14 @@ fn loader() {
     // Launchpad. Os que faltam entram pelo exe da pasta do Shell.
     {
         let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default();
-        const NOSSOS: [(&str, &str); 28] = [
+        const NOSSOS: [(&str, &str); 29] = [
             ("WacOSFinder", "Finder"), ("WacOSSettings", "System Settings"), ("WacOSActivityMonitor", "Activity Monitor"),
             ("WacOSTerminal", "Terminal"), ("WacOSCalculator", "Calculator"), ("WacOSNotes", "Notes"),
             ("WacOSScreenshot", "Screenshot"), ("WacOSPreview", "Preview"), ("WacOSReminders", "Reminders"),
             ("WacOSArchiveUtility", "Archive Utility"),
             ("WacOSCalendar", "Calendar"), ("WacOSTextEdit", "TextEdit"), ("WacOSClock", "Clock"),
             ("WacOSWeather", "Weather"), ("WacOSMaps", "Maps"), ("WacOSAppStore", "App Store"), ("WacOSSafari", "Safari"), ("WacOSContacts", "Contacts"), ("WacOSPhotos", "Photos"),
-            ("WacOSTimeMachine", "Time Machine"), ("WacOSMusic", "Music"), ("WacOSQuickTime", "QuickTime Player"),
+            ("WacOSPhotoBooth", "Photo Booth"), ("WacOSTimeMachine", "Time Machine"), ("WacOSMusic", "Music"), ("WacOSQuickTime", "QuickTime Player"),
             ("WacOSStickies", "Stickies"), ("WacOSFontBook", "Font Book"), ("WacOSDictionary", "Dictionary"),
             ("WacOSVoiceMemos", "Voice Memos"), ("WacOSPasswords", "Passwords"), ("WacOSDigitalColorMeter", "Digital Color Meter"),
         ];
@@ -1794,6 +1790,10 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, g: &Geo) {
     };
     let txt = |t: &str, tf: &IDWriteTextFormat, r: RectF, c: Cor| {
         br.SetColor(&c);
+        // a lupa e os outros glifos da Segoe viram o SF Symbol do macOS (ou o desenho próprio)
+        if comum::simbolo::texto_icone(&dc.cast().unwrap(), t, tf, r, &br.cast().unwrap()) {
+            return;
+        }
         dc.DrawText(&w(t), tf, &r, &br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
     };
     let pe = painel_e(now);
@@ -2002,13 +2002,13 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, g: &Geo) {
                     let tt = ((now - if st.jiggle { st.jiggle_at } else { st.novos_at }) / 1000.0) as f32;
                     let amp = if st.jiggle { 2.0 } else { 2.0 * ((5.0 - tt) / 0.5).clamp(0.0, 1.0) };
                     // "Animações líquidas": o tremor entra numa mola BOUNCY do rust-glass (0,48 / 0,68), passando um pouco
-                    let amp = if st.jiggle && comum::liquido::ligado() { amp * anim::spring(tt, 0.48, 0.68) } else { amp };
+                    let amp = if st.jiggle && comum::liquido::em_tudo() { amp * anim::spring(tt, 0.48, 0.68) } else { amp };
                     let ang = amp * (tt * 6.2832 * 3.4 + k as f32 * 1.7).sin();
                     dc.SetTransform(&mat::mul(&mat::rot(ang, c.x, c.y), &zb));
                 }
                 // "Animações líquidas": o ícone apertado incha e estica para o dedo (PressEffect do rust-glass)
                 let mut volta_t = None;
-                if comum::liquido::ligado() && !st.jiggle && pg == st.page {
+                if comum::liquido::em_tudo() && !st.jiggle && pg == st.page {
                     if let Some((gl, _)) = comum::kit::aperto_em_vidro(&rt, dr) {
                         if (gl.right - gl.left - art).abs() > 0.05 || (gl.left - dr.left).abs() > 0.05 {
                             let mut zz = mat::ident();

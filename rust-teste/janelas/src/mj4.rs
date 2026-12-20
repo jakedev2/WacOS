@@ -221,7 +221,8 @@ fn medir_desenho(i: &mut Info, px: &[u32], ww: i32, hh: i32, at: &dyn Fn(i32, i3
     }
     let mudou_coluna = coluna_antes != i.coluna_pt;
     if mudou_coluna {
-        i.cores_ok = [false; 2];
+        i.cores_ok = [false; 4];
+        i.cores_titulo.clear();
     }
     // abas verticais (Chrome/Edge com o gancho): o conteúdo (Chrome_RenderWidgetHostHWND) começa depois da barra
     // lateral e logo abaixo da linha das ferramentas; nas abas horizontais ele começa na borda esquerda do quadro.
@@ -836,7 +837,7 @@ struct GanchoChromium {
     func: u32,
     sig: [u8; 16],
 }
-const G_GANCHOS: [GanchoChromium; 16] = [
+const G_GANCHOS: [GanchoChromium; 17] = [
     // Helium 0.23.3.1 (Chromium 159.0.8154.107, x64): a mesma assinatura e o mesmo slot da 0.23.1.1.
     GanchoChromium { dll: "chrome.dll", vt: 0x1013d150, slot: 123, func: 0x34e4530, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
     // Helium 0.23.1.1 (Chromium 159.0.8154.58), informado no PR #347.
@@ -869,6 +870,10 @@ const G_GANCHOS: [GanchoChromium; 16] = [
     // 16 bytes (0x376a880) e um único ponteiro para ela (0x108871c8), precedido de 123 ponteiros de código: slot 123
     // da tabela de 144 entradas que começa em 0x10886df0
     GanchoChromium { dll: "chrome.dll", vt: 0x10886df0, slot: 123, func: 0x376a880, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
+    // Chrome 159.0.8154.112 (18/12/2026, o do PC: sem a linha os botões do Mac e o ˅ da busca de abas cobriam o grupo da
+    // 1ª aba), medido como a 159.0.8154.58 no arquivo do disco: uma única função com os 16 bytes (0x36e8340) e um único
+    // ponteiro para ela (0x108ad200), precedido de 123 ponteiros de código: slot 123 da tabela de 144 entradas em 0x108ace28
+    GanchoChromium { dll: "chrome.dll", vt: 0x108ace28, slot: 123, func: 0x36e8340, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
     // Edge 159.0.4402.55 (14/12/2026): o msedge.dll não tem a função com os 16 bytes do Chrome (0 ocorrências). A
     // família do BrowserFrameView tem várias tabelas de ~183 entradas quase iguais (206/219 iguais entre a primeira
     // e a segunda abaixo); na ranhura 159 de todas fica uma função que zera os parâmetros. Na primeira (a derivada,

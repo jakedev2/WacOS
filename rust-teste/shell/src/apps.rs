@@ -207,7 +207,38 @@ fn steam_de_helper(exe: &str) -> Option<String> {
     }
     None
 }
+/// O AUMID da janela. Com um valor guardado que venceu (3 s), devolve o guardado e relê numa thread: a leitura
+/// (SHGetPropertyStoreForWindow, outro processo) a cada 3 s por janela pesava na varredura dos apps na thread da
+/// interface ("tique: changed (apps)" 20-50 ms). A primeira leitura de uma janela continua na hora (o ícone certo)
+/// mede até sair do escopo (anim::lento)
+struct Medida(&'static str, f64);
+impl Drop for Medida {
+    fn drop(&mut self) {
+        crate::anim::lento(self.0, self.1);
+    }
+}
 fn aumid_of_window(h: HWND) -> String {
+    let d = guardado(h);
+    let agora = unsafe { GetTickCount64() };
+    if d.aumid_em != 0 && agora.saturating_sub(d.aumid_em) >= 3000 {
+        static RELENDO: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+        let k = h.0 as isize;
+        let mut r = RELENDO.lock().unwrap_or_else(|e| e.into_inner());
+        if !r.contains(&k) {
+            r.push(k);
+            std::thread::spawn(move || {
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                }
+                let _ = aumid_of_window_cru(HWND(k as *mut c_void));
+                RELENDO.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| *x != k);
+            });
+        }
+        return if !d.aumid.is_empty() { d.aumid } else { d.aumid_proc };
+    }
+    aumid_of_window_cru(h)
+}
+fn aumid_of_window_cru(h: HWND) -> String {
     let d = guardado(h);
     // vale por 3 s: o LibreOffice usa a mesma janela da Central Inicial para o Writer, o Calc ou o Impress e troca
     // o AUMID dela; guardado para sempre, o Impress ficava no ícone do Writer (#421)
@@ -281,6 +312,7 @@ pub fn our_name(exe: &str) -> String {
         ("wacossafari.exe", "Safari", "Safari"),
         ("wacoscontacts.exe", "Contatos", "Contacts"),
         ("wacosphotos.exe", "Fotos", "Photos"),
+        ("wacosphotobooth.exe", "Photo Booth", "Photo Booth"),
         ("wacostimemachine.exe", "Time Machine", "Time Machine"),
         ("wacosmusic.exe", "Música", "Music"),
         ("wacosquicktime.exe", "QuickTime Player", "QuickTime Player"),
@@ -302,7 +334,7 @@ pub fn our_name_label(nome: &str) -> String {
         ("System Settings", "WacOSSettings.exe"), ("Activity Monitor", "WacOSActivityMonitor.exe"), ("Calculator", "WacOSCalculator.exe"),
         ("Notes", "WacOSNotes.exe"), ("Screenshot", "WacOSScreenshot.exe"), ("Preview", "WacOSPreview.exe"), ("Reminders", "WacOSReminders.exe"),
         ("Archive Utility", "WacOSArchiveUtility.exe"), ("Calendar", "WacOSCalendar.exe"), ("Clock", "WacOSClock.exe"), ("Weather", "WacOSWeather.exe"),
-        ("Maps", "WacOSMaps.exe"), ("Contacts", "WacOSContacts.exe"), ("Photos", "WacOSPhotos.exe"), ("Music", "WacOSMusic.exe"),
+        ("Maps", "WacOSMaps.exe"), ("Contacts", "WacOSContacts.exe"), ("Photos", "WacOSPhotos.exe"), ("Photo Booth", "WacOSPhotoBooth.exe"), ("Music", "WacOSMusic.exe"),
         ("Force Quit Applications", "WacOSForceQuit.exe"),
         ("Stickies", "WacOSStickies.exe"), ("Font Book", "WacOSFontBook.exe"), ("Dictionary", "WacOSDictionary.exe"),
         ("Voice Memos", "WacOSVoiceMemos.exe"), ("Passwords", "WacOSPasswords.exe"), ("Digital Color Meter", "WacOSDigitalColorMeter.exe"),
@@ -681,6 +713,27 @@ pub fn load(finder_exe: &str) {
     let l = list();
     l.clear();
     l.push(App { id: lower(finder_exe), exe: lower(finder_exe), launch: finder_exe.into(), name: "Finder".into(), pinned: true, finder: true, ..Default::default() });
+    // foto --exemplo: um Dock de exemplo só com apps do Mac (os nossos e os ícones do tema pelo nome), nunca o dock.txt
+    // da pessoa, para prints públicos sem os apps dela
+    if crate::foto::exemplo() {
+        const EXEMPLO: &[(&str, &str)] = &[
+            (nomes::EXE_SAFARI, ""), ("", "Messages"), ("", "Mail"), (nomes::EXE_MAPS, ""), (nomes::EXE_PHOTOS, ""), ("", "FaceTime"),
+            (nomes::EXE_CALENDAR, ""), (nomes::EXE_CONTACTS, ""), (nomes::EXE_REMINDERS, ""), (nomes::EXE_NOTES, ""), (nomes::EXE_WEATHER, ""),
+            (nomes::EXE_MUSIC, ""), ("", "Podcasts"), ("", "News"), ("", "Keynote"), (nomes::EXE_PREVIEW, ""), (nomes::EXE_APPSTORE, ""),
+            (nomes::EXE_SETTINGS, ""),
+        ];
+        let dir = shell::dir();
+        for (exe, nome) in EXEMPLO {
+            let x = if exe.is_empty() {
+                App { id: format!("exemplo:{}", lower(nome)), name: (*nome).into(), pinned: true, ..Default::default() }
+            } else {
+                let p = format!("{dir}\\{exe}");
+                App { id: lower(&p), exe: lower(&p), launch: p.clone(), name: our_name(exe), pinned: true, ..Default::default() }
+            };
+            l.push(x);
+        }
+        return;
+    }
     if let Some(t) = ler_texto(&(data_dir() + "\\dock.txt")) {
         for line in t.lines() {
             let p: Vec<&str> = line.trim_end_matches(['\r', '\n']).split('\t').collect();
@@ -872,9 +925,11 @@ pub fn refresh() -> bool {
         (*(l.0 as *mut Vec<HWND>)).push(h);
         TRUE
     }
+    let t_var = crate::anim::now();
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut hs as *mut _ as isize));
     }
+    let _medir_varredura = Medida("apps: varredura das janelas", t_var);
     for h in hs {
         if !is_taskbar_window(h) {
             continue;
@@ -934,6 +989,8 @@ pub fn refresh() -> bool {
         found.entry(id.clone()).or_default().push(AppWin { hwnd: h, title: shell::window_text(h), minimized: unsafe { IsIconic(h).as_bool() } });
         exe_of.insert(id, exe);
     }
+    drop(_medir_varredura);
+    let _medir_resto = Medida("apps: aplicar a lista", crate::anim::now());
     let before = assinatura();
     let mut dirty_icons: Vec<String> = Vec::new();
     let mut salvar_perfis = false;
@@ -1468,6 +1525,7 @@ pub fn restore_icon(name: &str, exe: &str) {
 }
 /// o ícone mudou: todo mundo relê
 pub fn reload_icons() {
+    ICONES_TENTADOS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     for a in list().iter_mut() {
         a.icon.clear();
         a.iw = 0;
@@ -1631,10 +1689,94 @@ pub(crate) fn launcher_icon_path(name: &str, legacy_exe: &str, icon_exe: &str) -
     }
     pack_icon_by_name(name, legacy_exe)
 }
+/// os ícones sendo lidos numa thread e os que já foram tentados (por id|px): sem achar nada, não tenta de novo a
+/// cada quadro até os ícones serem recarregados
+static ICONES_LENDO: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static ICONES_TENTADOS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// O ícone do app com pelo menos `px`. A leitura (PNG do pacote, recurso do .exe por LoadLibraryEx/SHDefExtractIcon,
+/// IShellItemImageFactory, a propriedade da janela) roda numa thread: com o disco do app ocupado ela levava segundos e
+/// segurava a thread da interface (18/12: 2 s numa abertura, com uma cópia grande no F:). Enquanto isso fica o ícone
+/// de antes (ou o quadrado vazio); quando o novo chega, o Dock, o Launchpad, o Alt+Tab e o resto se redesenham
 pub fn ensure_icon(a: &mut App, px: i32) {
     if !a.icon.is_empty() && (a.mac || a.iw.max(a.ih) as i32 >= px) {
         return;
     }
+    if shell::foto() {
+        ensure_icon_agora(a, px); // a foto é desenhada de uma vez, sem esperar
+        return;
+    }
+    // o ícone do tema (PNG do pacote, na pasta do WacOS) na hora, como antes: é rápido e é o dos apps do próprio
+    // WacOS (o Ajustes do Sistema ficava vazio no Dock, 19/12)
+    if !chrome_browser(&a.id, &a.exe) || !custom_icon(&a.name, &a.exe).is_empty() {
+        let png = pack_icon_for(a);
+        if !png.is_empty() {
+            if let Some(mut i) = ui::load_png(&png) {
+                if is_custom_icon_path(&png) {
+                    ui::normalize_mac_icon(&mut i);
+                }
+                (a.iw, a.ih, a.icon, a.mac) = (i.w, i.h, i.px, true);
+                return;
+            }
+        }
+    }
+    // os tamanhos em degraus (32, 64, 128, 256, 512): ampliando, o Dock pedia um tamanho novo a cada quadro, cada um
+    // com a sua leitura e a sua troca de bitmap (o ícone piscava)
+    let px = (px.max(32) as u32).next_power_of_two().min(512) as i32;
+    if !a.icon.is_empty() && a.iw.max(a.ih) as i32 >= px {
+        return;
+    }
+    let chave = format!("{}|{px}", a.id);
+    if ICONES_TENTADOS.lock().unwrap_or_else(|e| e.into_inner()).contains(&chave) {
+        return;
+    }
+    {
+        let mut l = ICONES_LENDO.lock().unwrap_or_else(|e| e.into_inner());
+        if l.contains(&chave) {
+            return;
+        }
+        l.push(chave.clone());
+    }
+    let mut copia = a.clone();
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        ensure_icon_agora(&mut copia, px);
+        shell::na_interface(Box::new(move || {
+            ICONES_LENDO.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| *k != chave);
+            ICONES_TENTADOS.lock().unwrap_or_else(|e| e.into_inner()).push(chave);
+            if copia.icon.is_empty() {
+                // a thread não achou: tenta uma vez aqui, como antes (alguns ícones só saem na thread da interface:
+                // a propriedade da janela, o ícone do app da Store)
+                if let Some(x) = list().iter_mut().find(|x| x.id == copia.id && x.icon.is_empty()) {
+                    ensure_icon_agora(x, px);
+                    if !x.icon.is_empty() {
+                        let id = x.id.clone();
+                        crate::dock::icone_chegou(&id);
+                        seletor::icons_changed();
+                        launchpad::icons_changed();
+                        notificacoes::icons_changed();
+                    }
+                }
+                return;
+            }
+            let mut mudou = false;
+            for x in list().iter_mut().filter(|x| x.id == copia.id) {
+                if x.icon.is_empty() || copia.mac || copia.iw.max(copia.ih) > x.iw.max(x.ih) {
+                    (x.iw, x.ih, x.icon, x.mac) = (copia.iw, copia.ih, copia.icon.clone(), copia.mac);
+                    mudou = true;
+                }
+            }
+            if mudou {
+                crate::dock::icone_chegou(&copia.id);
+                seletor::icons_changed();
+                launchpad::icons_changed();
+                notificacoes::icons_changed();
+            }
+        }));
+    });
+}
+fn ensure_icon_agora(a: &mut App, px: i32) {
     if chrome_browser(&a.id, &a.exe) && custom_icon(&a.name, &a.exe).is_empty() {
         // PR #355: o ícone do perfil do Chrome (com a foto ou a letra da pessoa)
         let icon = chrome_profile_icon(a);

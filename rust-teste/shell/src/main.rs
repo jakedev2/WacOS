@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 mod abrir;
+mod sf_baixar; // a SF-Pro.ttf (SF Symbols) para quem atualizou, baixada da Apple em segundo plano
 mod bolha; // a dica e o aviso rápido do rust-glass em vidro (Animações líquidas)
 mod previa; // prévia das janelas no Dock (issue #467)
 mod ampliar;
@@ -18,6 +19,7 @@ mod alertas;
 mod desligar; // o Desligar do Windows (Alt+F4 na área de trabalho) no alerta do Mac (desligar_mac=1)
 mod propriedades; // Propriedades do Windows -> Obter Informações do Finder (propriedades_mac=1)
 mod paineis; // Cor e Fonte do Windows -> Painel de Cores e de Fontes do Mac (cores_mac=1, fontes_mac=1)
+mod espelhar; // o Espelhamento de Tela da Central (no lugar do Win+K do Windows)
 mod projetar; // Win+P -> projetar no menu do Mac (projetar_mac=1)
 mod winx; // Win+X -> o menu do Mac com os mesmos itens (winx_mac=1)
 mod executar; // a Executar (Win+R) do Windows no visual do Mac (executar_mac=1)
@@ -121,6 +123,15 @@ mod ui;
 mod vidro;
 mod voz;
 mod widgets;
+mod semwin; // "chega de Windows": o gancho que passa as janelas do Windows ainda sem troca para os painéis do Mac
+mod folha; // a folha do Mac genérica (controles e botões) dessas trocas
+mod conflito_windows; // o conflito de nomes ao copiar/mover na pergunta do Finder
+mod imprimir; // as janelas Imprimir do Windows na folha Imprimir do Mac (e --folha-imprimir para os nossos apps)
+mod emoji; // o Visualizador de Caracteres do Mac (emojis e símbolos): crate::emoji::abrir()
+mod emoji_dados;
+mod menus_uia; // menus WinUI/XAML (o do Explorador do Windows 11) no menu do Mac
+mod toast_resposta; // a resposta do banner entregue pelo toast do Windows (fora da tela)
+mod abrir_com; // o "Abrir com" do Windows (OpenWith.exe) na folha Escolher Aplicativo
 
 /// Pânico: com `panic = "abort"` o Shell some com 0xc0000409 e nada no log (#440). Antes de encerrar, grava a mensagem,
 /// o lugar e a pilha em bin\panico.log (direto no disco: o shell.log é gravado por outra thread e não daria tempo).
@@ -151,8 +162,21 @@ fn instala_panico() {
 
 fn main() {
     instala_panico();
+    comum::sf_simbolos::set_log(|s| shell::log_linha(s));
+    if let Some(p) = std::env::args().find_map(|a| a.strip_prefix("--folha-simbolos=").map(|s| s.to_string())) {
+        std::process::exit(if comum::simbolo_vetor::folha(&p).is_ok() { 0 } else { 1 });
+    }
+    // só no PC de quem desenvolve: as impressões dos SF Symbols tiradas dos .svg locais (sf_impressoes.rs)
+    if let Some(p) = std::env::args().find_map(|a| a.strip_prefix("--gerar-impressoes-sf=").map(|s| s.to_string())) {
+        let (pasta, saida) = p.split_once('|').unwrap_or((&p, "sf_impressoes.rs"));
+        let _ = std::fs::write(saida, comum::sf_simbolos::gerar_impressoes(std::path::Path::new(pasta)));
+        std::process::exit(0);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(r) = ajudante::rodar(&args) {
+        std::process::exit(r);
+    }
+    if let Some(r) = imprimir::ajudante(&args) {
         std::process::exit(r);
     }
     if let Some(q) = args.iter().find_map(|a| a.strip_prefix("--teste-indice=")) {
@@ -189,13 +213,22 @@ fn main() {
         std::process::exit(papel_din::teste(arq, &saida));
     }
     if let Some(out) = args.iter().find_map(|a| a.strip_prefix("--foto=")) {
-        std::process::exit(match foto::rodar(out, &args) {
+        let codigo = match foto::rodar(out, &args) {
             Ok(()) => 0,
             Err(e) => {
                 let _ = std::fs::write(format!("{out}.erro.txt"), format!("{e:?}"));
                 1
             }
-        });
+        };
+        // 18/12/2026: o modo foto caía na saída (ntdll, 0xc000000d, sempre depois do PNG gravado; visto também em
+        // builds sem o Espelhamento de Tela) e o WacOS de verdade mostrava "WacOSShell quit unexpectedly". O PNG já
+        // está no disco: sai sem o desmonte das DLLs (D2D/DirectWrite/WinRT e as threads de fontes ainda vivas), onde
+        // a falha acontece
+        unsafe {
+            use comum::windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            let _ = TerminateProcess(GetCurrentProcess(), codigo);
+        }
+        std::process::exit(codigo as i32);
     }
     if args.iter().any(|a| a == "--previa-bloqueio") {
         // a tela de bloqueio ao vivo, sem bloquear nem sair da sessão (Esc fecha); roda ao lado do Shell aberto
@@ -219,6 +252,8 @@ fn main() {
     }
     // o Shell de verdade (barras, ganchos, janelas); os módulos que faltam portar estão em pendente.rs (sem efeito)
     tempo_tela::iniciar();
+    semwin::agendar();
+    sf_baixar::iniciar();
     std::process::exit(principal::rodar(&args));
 }
 

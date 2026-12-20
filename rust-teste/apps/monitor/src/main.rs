@@ -1962,7 +1962,9 @@ unsafe fn render_into(rt: &ID2D1RenderTarget) {
         rt.Clear(Some(&pal.bg));
     }
     let Ok(br) = rt.CreateSolidColorBrush(&pal.bg, None) else { return };
-    a().scroll = a().scroll.clamp(0.0, max_scroll());
+    if !comum::liquido::rolando(&a().scroll) {
+        a().scroll = a().scroll.clamp(0.0, max_scroll()); // (a mola com elástico cuida enquanto anda)
+    }
     draw_rows(rt, &br, &pal);
     draw_header(rt, &br, &pal);
     draw_panel(rt, &br, &pal);
@@ -2349,7 +2351,8 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             },
             WM_MOUSEWHEEL => {
                 if a().sheet == Sheet::None {
-                    a().scroll -= wheel_delta(w_) / 120.0 * ROW_H * 3.0;
+                    // rolagem com mola (Animações líquidas); o limite continua no desenho
+                    comum::liquido::rolar_campo(&mut a().scroll, -wheel_delta(w_) / 120.0 * ROW_H * 3.0, max_scroll(), h);
                     invalidate();
                 }
             }

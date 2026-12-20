@@ -281,6 +281,36 @@ fn request_close_pids(pids: &[u32]) {
         let _ = EnumWindows(Some(close_pid_window), LPARAM(&ids as *const Vec<u32> as isize));
     }
 }
+unsafe extern "system" fn janela_visivel_do_pid(hwnd: HWND, l: LPARAM) -> BOOL {
+    let alvo = &mut *(l.0 as *mut (u32, bool));
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == alvo.0 && IsWindowVisible(hwnd).as_bool() {
+        alvo.1 = true;
+        return BOOL(0);
+    }
+    BOOL(1)
+}
+/// encerra os processos do WacOS que não têm janela visível (nada por salvar neles)
+fn encerrar_sem_janela() {
+    for exe in OUR_PROCS.iter() {
+        for pid in pids(exe) {
+            let mut alvo = (pid, false);
+            unsafe {
+                let _ = EnumWindows(Some(janela_visivel_do_pid), LPARAM(&mut alvo as *mut (u32, bool) as isize));
+                if alvo.1 {
+                    continue;
+                }
+                if let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, FALSE, pid) {
+                    let _ = TerminateProcess(h, 0);
+                    WaitForSingleObject(h, 3000);
+                    let _ = CloseHandle(h);
+                }
+            }
+            anota(&format!("{exe} ({pid}) sem janela visível: encerrado para atualizar"));
+        }
+    }
+}
 fn wait_our_apps_gone(ms: u32) -> bool {
     let mut waited = 0;
     while waited < ms {
@@ -489,7 +519,7 @@ struct AppInfo {
     name: &'static str,
     on: bool,
 }
-const APP_LIST: [(&str, &str); 29] = [
+const APP_LIST: [(&str, &str); 30] = [
     ("WacOSFinder", "Finder"),
     ("WacOSSettings", "System Settings"),
     ("WacOSActivityMonitor", "Activity Monitor"),
@@ -509,6 +539,7 @@ const APP_LIST: [(&str, &str); 29] = [
     ("WacOSSafari", "Safari"),
     ("WacOSContacts", "Contacts"),
     ("WacOSPhotos", "Photos"),
+    ("WacOSPhotoBooth", "Photo Booth"),
     ("WacOSTimeMachine", "Time Machine"),
     ("WacOSMusic", "Music"),
     ("WacOSQuickTime", "QuickTime Player"),
@@ -567,9 +598,9 @@ fn is_excluded_bin_path(path: &str, excluded: &[String]) -> bool {
     let name = leaf(path).to_lowercase();
     excluded.iter().any(|e| e == &name)
 }
-const OUR_PROCS: [&str; 30] = [
+const OUR_PROCS: [&str; 31] = [
     "WacOSFinder.exe", "WacOSSettings.exe", "WacOSActivityMonitor.exe", "WacOSTerminal.exe", "WacOSCalculator.exe", "WacOSNotes.exe", "WacOSScreenshot.exe", "WacOSWindow32Host.exe", "WacOSPreview.exe", "WacOSArchiveUtility.exe", "WacOSReminders.exe", "WacOSCalendar.exe", "WacOSTextEdit.exe", "WacOSClock.exe",
-    "WacOSWeather.exe", "WacOSMaps.exe", "WacOSAppStore.exe", "WacOSSafari.exe", "WacOSContacts.exe", "WacOSPhotos.exe", "WacOSTimeMachine.exe", "WacOSMusic.exe", "WacOSQuickTime.exe", "WacOSForceQuit.exe",
+    "WacOSWeather.exe", "WacOSMaps.exe", "WacOSAppStore.exe", "WacOSSafari.exe", "WacOSContacts.exe", "WacOSPhotos.exe", "WacOSPhotoBooth.exe", "WacOSTimeMachine.exe", "WacOSMusic.exe", "WacOSQuickTime.exe", "WacOSForceQuit.exe",
     "WacOSStickies.exe", "WacOSFontBook.exe", "WacOSDictionary.exe", "WacOSVoiceMemos.exe", "WacOSPasswords.exe", "WacOSDigitalColorMeter.exe",
 ];
 #[derive(Clone, Copy, PartialEq)]
@@ -929,8 +960,15 @@ fn close_everything() -> bool {
             }
         }
     }
+    // o WacOSCantos (elevado: não dá para encerrá-lo daqui) sai junto com o Shell; pede pelo evento e espera ele
+    // devolver o raio do Windows ao DWM
+    let _ = comum::cantos_dwm::pedir_parada(5000);
     let app_pids: Vec<u32> = OUR_PROCS.iter().flat_map(|exe| pids(exe)).collect();
     request_close_pids(&app_pids);
+    // os processos sem nenhuma janela visível (a Captura de Tela residente, o Finder reserva, ajudantes) não guardam
+    // trabalho por salvar e não respondem ao WM_CLOSE: depois de uma folga, saem à força para não barrar a atualização
+    let _ = wait_our_apps_gone(3000);
+    encerrar_sem_janela();
     // A janela pode estar aguardando "Salvar", ou o usuário pode ter cancelado.
     // Um timeout nunca autoriza descartar o documento (inclusive ao desinstalar).
     if !wait_our_apps_gone(20000) {

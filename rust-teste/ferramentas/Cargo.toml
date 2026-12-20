@@ -18,6 +18,17 @@ path = "src/bin/bandeja_teste.rs"
 name = "MenuTeste"
 path = "src/bin/menu_teste.rs"
 
+# controles do Windows no visual do Mac (janelas/src/controles*.rs): abre um diálogo e uma janela com todos os controles,
+# carrega a WacOSWindow.dll e grava fotos (PrintWindow) por tema. O nome começa com WacOS: o Shell não injeta a DLL nele
+[[bin]]
+name = "WacOSControlesTeste"
+path = "src/bin/controles_teste.rs"
+
+# vidro do rust-glass sem tela: o caminho do vidro real (superfície da composição + tela montada) num BMP
+[[bin]]
+name = "WacOSLiquidoTeste"
+path = "src/bin/liquido_teste.rs"
+
 [[bin]]
 name = "perfil"
 path = "src/bin/perfil.rs"

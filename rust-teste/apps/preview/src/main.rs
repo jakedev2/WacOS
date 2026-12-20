@@ -1100,6 +1100,12 @@ fn txt(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, s: &str, tf: &IDWriteT
     unsafe { rt.DrawText(&w(s), tf, &r, br, if clip { D2D1_DRAW_TEXT_OPTIONS_CLIP } else { D2D1_DRAW_TEXT_OPTIONS_NONE }, DWRITE_MEASURING_MODE_NATURAL) }
 }
 fn glyph(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, g: u16, r: RectF) {
+    // o SF Symbol do macOS quando a SF Pro está no PC; senão o glifo da Segoe
+    unsafe {
+        if comum::simbolo::segoe(rt, g, ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0), a().tf_icon.GetFontSize(), &br.cast().unwrap()) {
+            return;
+        }
+    }
     unsafe { rt.DrawText(&[g], &a().tf_icon, &r, br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL) }
 }
 fn c2(dark: bool, d: Cor, l: Cor) -> Cor {
@@ -1707,9 +1713,10 @@ fn imprime_pagina(dc: HDC, mut px: Vec<u8>, w_: u32, h: u32) {
         StretchDIBits(dc, (pw - dw) / 2, (ph - dh) / 2, dw, dh, 0, 0, w_ as i32, h as i32, Some(px.as_ptr() as *const c_void), &bi, DIB_RGB_COLORS, SRCCOPY);
     }
 }
+/// Imprimir: a folha Imprimir do Mac (o Shell a mostra num processo à parte, --folha-imprimir) no lugar do
+/// PrintDlgEx do Windows; as escolhas voltam numa linha (comum::impressao) e o DC sai com elas no DEVMODE
 fn imprimir() {
     use comum::windows::Win32::Storage::Xps::*;
-    use comum::windows::Win32::UI::Controls::Dialogs::*;
     let app = a();
     if !app.pdf && app.img_px.is_empty() {
         let p = wz(&app.path);
@@ -1723,52 +1730,29 @@ fn imprimir() {
     }
     let app = a();
     let total = app.pages.len().max(1) as u32;
-    let mut faixas = [PRINTPAGERANGE::default(); 16];
-    let mut pd = PRINTDLGEXW::default();
-    pd.lStructSize = std::mem::size_of::<PRINTDLGEXW>() as u32;
-    pd.hwndOwner = app.hwnd;
-    pd.Flags = PD_RETURNDC | PD_NOSELECTION | PD_NOCURRENTPAGE | if app.pdf { PRINTDLGEX_FLAGS(0) } else { PD_NOPAGENUMS };
-    pd.nStartPage = START_PAGE_GENERAL;
-    pd.nCopies = 1;
-    pd.nMinPage = 1;
-    pd.nMaxPage = total;
-    pd.nMaxPageRanges = 16;
-    pd.lpPageRanges = faixas.as_mut_ptr();
-    let ok = unsafe { PrintDlgExW(&mut pd) }.is_ok() && pd.dwResultAction == PD_RESULT_PRINT && !pd.hDC.is_invalid();
-    unsafe {
-        if !pd.hDevMode.is_invalid() {
-            let _ = comum::windows::Win32::Foundation::GlobalFree(pd.hDevMode);
-        }
-        if !pd.hDevNames.is_invalid() {
-            let _ = comum::windows::Win32::Foundation::GlobalFree(pd.hDevNames);
-        }
-    }
-    if !ok {
-        if !pd.hDC.is_invalid() {
-            unsafe {
-                let _ = DeleteDC(pd.hDC);
-            }
-        }
-        return;
-    }
-    let mut paginas: Vec<u32> = Vec::new();
-    if app.pdf && (pd.Flags & PD_PAGENUMS).0 != 0 {
-        for f in &faixas[..pd.nPageRanges as usize] {
-            for n in f.nFromPage.max(1)..=f.nToPage.min(total) {
-                paginas.push(n - 1);
-            }
-        }
-    } else {
-        paginas = (0..total).collect();
-    }
-    let dc = pd.hDC.0 as isize;
     let path = app.path.clone();
     let nome = path.rsplit(['\\', '/']).next().unwrap_or("").to_string();
     let pdf = app.pdf;
     let img = if pdf { Vec::new() } else { app.img_px.clone() };
     let (iw, ih) = (app.img_w, app.img_h);
     std::thread::spawn(move || {
-        let dc = HDC(dc as *mut c_void);
+        let saida = std::env::temp_dir().join(format!("wacos-imprimir-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&saida);
+        let shell = std::env::current_exe().map(|e| e.with_file_name(comum::nomes::EXE_SHELL)).unwrap_or_default();
+        let st = std::process::Command::new(&shell)
+            .arg(format!("--folha-imprimir={}", saida.display()))
+            .arg(format!("--paginas={}", if pdf { total } else { 1 }))
+            .arg(format!("--nome={nome}"))
+            .status();
+        let linha = std::fs::read_to_string(&saida).unwrap_or_default();
+        let _ = std::fs::remove_file(&saida);
+        if !st.as_ref().is_ok_and(|s| s.success()) {
+            eprintln!("imprimir: a folha do Shell não abriu ({st:?})");
+            return;
+        }
+        let Some(o) = comum::impressao::Opcoes::de_linha(&linha) else { return }; // Cancelar
+        let Some(dc) = comum::impressao::cria_dc(&o) else { return };
+        let paginas = if pdf { comum::impressao::paginas(&o.paginas, total) } else { vec![0] };
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let wn = wz(&nome);
@@ -1929,7 +1913,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 let keys = loword(w_.0) as u32;
                 let p = screen_to_client(h, l);
                 if a().ocr && m == WM_MOUSEWHEEL {
-                    a().ocr_scroll = (a().ocr_scroll - d * 36.0).clamp(0.0, ocr_max_scroll());
+                    comum::liquido::rolar_campo(&mut a().ocr_scroll, -d * 36.0, ocr_max_scroll(), h); // rolagem com mola e elástico (Animações líquidas)
                     invalidate();
                     return LRESULT(0);
                 }
@@ -1937,7 +1921,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     set_zoom(zoom() * 1.15f32.powf(d), Some(p));
                 } else if (p.x as f32 / sc()) < side_w() {
                     // a coluna rola sozinha
-                    a().thumb_scroll = (a().thumb_scroll - d * 80.0).clamp(0.0, (a().thumb_total - view_size().1).max(0.0));
+                    comum::liquido::rolar_campo(&mut a().thumb_scroll, -d * 80.0, (a().thumb_total - view_size().1).max(0.0), h); // rolagem com mola e elástico (Animações líquidas)
                     invalidate();
                 } else if m == WM_MOUSEHWHEEL || keys & 0x0004 != 0 {
                     scroll(if m == WM_MOUSEHWHEEL { d * 60.0 } else { -d * 60.0 }, 0.0);
@@ -2419,6 +2403,7 @@ fn main() {
         };
         a().hwnd = h;
         app2d::s().wnd = h;
+        comum::ampliacao::maximizar_animado_na_thread(); // sem a WacOSWindow.dll (o gancho dela já anima)
         JANELA.store(h.0 as isize, Ordering::SeqCst);
         let dk = BOOL::from(dark());
         let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(20), &dk as *const _ as *const c_void, 4);

@@ -445,6 +445,27 @@ fn set_liquid_visible(e: &Entry, on: bool) -> Result<()> {
     }
     Ok(())
 }
+/// A peça como o fosco a desenha. Com o vidro do rust-glass (Camada::Vidro), o lugar e o canto são os da forma do vidro,
+/// não o retângulo da peça: o menu com as "Animações líquidas" põe o vidro numa janela de trás bem maior que o menu (85
+/// pt de folga em volta, para a origem e a sombra). Sem o vidro real (desligado, ou a montagem não ficou pronta na
+/// abertura do menu: menu_frost), o fosco cobria essa janela inteira e o menu do sistema aparecia como um painel enorme
+/// com os itens num canto (Discord/usuário, 18/12). O vidro real já fazia isso no fallback dele (backdrop_rg).
+fn no_lugar_do_vidro(p: &Piece, px: f32) -> Piece {
+    let Some(Camada::Vidro(v, _)) = p.camadas.first() else { return p.clone() };
+    if v.n == 0 {
+        return p.clone();
+    }
+    let f = v.formas[0];
+    let r = rf(f.rect.left * px, f.rect.top * px, f.rect.right * px, f.rect.bottom * px);
+    let meio = ((r.right - r.left).min(r.bottom - r.top) * 0.5).max(0.0);
+    let radius = match f.corner {
+        comum::liquido::Corner::Radius(k) | comum::liquido::Corner::Circular(k) => k * px,
+        comum::liquido::Corner::Capsule => meio,
+        _ => p.radius,
+    }
+    .clamp(0.0, meio);
+    Piece { r, radius, ..p.clone() }
+}
 /// sem o vidro real e com várias peças: cada peça ganha o seu fosco e a sua tinta, recortados nos cantos dela
 fn pecas_sem_real(e: &mut Entry, ativo: bool) -> Result<()> {
     if !ativo {
@@ -466,13 +487,14 @@ fn pecas_sem_real(e: &mut Entry, ativo: bool) -> Result<()> {
         e.pecas_fosco.push(v);
     }
     let pt0 = adjust_tint(e.piece_tint);
+    let px = (unsafe { GetDpiForWindow(e.hwnd) } as f32 / 96.0).max(0.5);
     for (i, v) in e.pecas_fosco.iter().enumerate() {
         let k = i / 2;
         if k >= e.pieces.len() {
             v.SetIsVisible(false)?;
             continue;
         }
-        let pc = &e.pieces[k];
+        let pc = &no_lugar_do_vidro(&e.pieces[k], px);
         let pt_ = Cor { a: pt0.a.max(pc.piso.min(1.0)), ..pt0 };
         let (pw, ph) = (pc.r.right - pc.r.left, pc.r.bottom - pc.r.top);
         v.SetOffset(Vector3 { X: pc.r.left, Y: pc.r.top, Z: 0.0 })?;
@@ -535,7 +557,8 @@ fn apply(e: &mut Entry) -> Result<()> {
         e.geo.SetCornerRadius(v2(0.0, 0.0))?;
         // uma peça só do tamanho da janela (alertas, progresso): o fosco ganha os cantos e a tinta da peça
         if !e.real && e.pieces.len() == 1 && !e.pieces[0].goo {
-            let p = e.pieces[0].clone();
+            let px = (unsafe { GetDpiForWindow(e.hwnd) } as f32 / 96.0).max(0.5);
+            let p = no_lugar_do_vidro(&e.pieces[0], px);
             if p.r.left <= 1.0 && p.r.top <= 1.0 && p.r.right >= e.w - 1.0 && p.r.bottom >= e.h - 1.0 {
                 e.geo.SetCornerRadius(v2(p.radius, p.radius))?;
                 let mut pt_ = adjust_tint(e.piece_tint);
@@ -663,6 +686,7 @@ pub fn reload() {
     s.tint_k = set("vidro_tinta", "0.5").parse::<f32>().unwrap_or(0.5).clamp(0.0, 1.0);
     s.frosted = set("vidro_fosco", "0") == "1";
     comum::liquido::recarregar(); // vidro_animacoes, reduzir movimento/transparência, aumentar contraste, vidro_tinta
+    comum::liquido::ritmo_fino(); // timers de 16 ms em 16 ms, não em 31 (o tique de 15,6 ms do Windows)
     comum::vidro::set_contorno(&set("vidro_contorno", "100")); // o aro do Liquid Glass (GitHub #3); os apply abaixo refazem
     let pedido = s.liquid && !s.reduce && set("vidro_real", "1") == "1";
     s.real = pedido && !rg::sem_captura(); // aparece nas gravações (montado pelas janelas)
@@ -1073,6 +1097,24 @@ pub fn set_pieces_abrindo(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor
     }
     set_pieces(h, w, hgt, pieces, tint, min_frost);
 }
+/// Os alertas (alertas.rs): o 1º quadro nunca espera a montagem do vidro real nem sai vazio. `abrindo`: sem o fundo
+/// montado atrás do alerta, fica o fosco com a tinta do piso (Piece::piso), já opaco; `montar`: o quadro seguinte monta
+/// o fundo e troca para o vidro real (ou continua no fosco, se a montagem não der).
+#[allow(clippy::too_many_arguments)]
+pub fn set_pieces_alerta(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_frost: f32, abrindo: bool, montar: bool) {
+    if let Some(e) = entry(h) {
+        let antes = e.menu_frost;
+        if abrindo {
+            e.menu_frost = liquid() && real() && !rg::pronto(h);
+        } else if e.menu_frost && (rg::pronto(h) || (montar && rg::prepare_menu(h))) {
+            e.menu_frost = false;
+        }
+        if antes != e.menu_frost {
+            e.has_set = false; // material novo: monta de novo
+        }
+    }
+    set_pieces(h, w, hgt, pieces, tint, min_frost);
+}
 /// várias peças de vidro soltas numa janela só (módulos da Central): cada uma com a tinta; o contorno é de quem desenha
 pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_frost: f32) {
     // System 1: as peças de vidro viram caixas brancas opacas de canto reto
@@ -1123,6 +1165,27 @@ pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_fr
         }
         return;
     }
+    // só o tamanho da janela mudou (o Dock ampliando com o vidro do rust-glass, a cada quadro): a superfície cresce e
+    // o vidro é redesenhado neste quadro, sem refazer o material inteiro (apply ligava e desligava reflexo, contorno,
+    // peças foscas e o pincel do fundo a cada quadro)
+    let so_tamanho = e.has_set
+        && e.real
+        && e.pieces.len() == pieces.len()
+        && e.piece_tint.r == tint.r
+        && e.piece_tint.a == tint.a
+        && e.piece_frost == min_frost
+        && pieces.iter().all(|p| !p.camadas.is_empty())
+        && !rg::trocou_monitor(e);
+    if so_tamanho {
+        TROCAS_TAMANHO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        e.w = w;
+        e.h = hgt;
+        e.pieces = pieces.to_vec();
+        let _ = e.geo.SetSize(v2(w, hgt));
+        rg::use_(e, true);
+        return;
+    }
+    APLICADOS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     e.w = w;
     e.h = hgt;
     e.radius = 0.0;
@@ -1133,6 +1196,9 @@ pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_fr
     e.piece_frost = min_frost;
     let _ = apply(e);
 }
+/// diagnóstico (o resumo de 10 s do vidro real): material refeito inteiro / só o tamanho trocado
+pub static APLICADOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static TROCAS_TAMANHO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// o vidro pela GPU (shader do Direct3D 11) está desenhando agora (ligado e sem falha)
 pub fn vidro_gpu() -> bool {
     rg::gpu::ligado()

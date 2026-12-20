@@ -165,8 +165,8 @@ fn projeto_lively(pasta: &str, v: &serde_json::Value) -> std::result::Result<Fon
     let tipo = v["Type"].as_i64().or_else(|| v["type"].as_i64()).unwrap_or(-1);
     let file = campo("FileName");
     let titulo = Some(campo("Title")).filter(|t| !t.is_empty()).unwrap_or_else(|| nome(pasta));
-    let previa = [campo("Preview"), campo("Thumbnail")].into_iter().filter(|f| !f.is_empty()).map(|f| junta(pasta, &f)).find(|f| std::path::Path::new(f).exists()).unwrap_or_default();
-    let arq = junta(pasta, &file);
+    let previa = lively_previa(pasta, &campo("Preview"), &campo("Thumbnail"));
+    let arq = if file.starts_with("http") { file.clone() } else { lively_arquivo(pasta, &file) };
     let existe = !file.is_empty() && std::path::Path::new(&arq).exists();
     match tipo {
         7 | 10 if existe => Ok(Fonte { tipo: Tipo::Video, arquivo: arq, titulo, previa, args: String::new() }),
@@ -177,6 +177,44 @@ fn projeto_lively(pasta: &str, v: &serde_json::Value) -> std::result::Result<Fon
         3 if file.starts_with("http") => Ok(Fonte { tipo: Tipo::Web, arquivo: file, titulo, previa, args: String::new() }),
         _ => so_previa(pasta, &previa, titulo, &format!("tipo {tipo} do Lively não suportado")),
     }
+}
+
+/// um arquivo citado no LivelyInfo.json: relativo à pasta do papel ou um caminho inteiro. Caminho inteiro que não existe
+/// mais (a biblioteca do Lively mudou de lugar, a versão da Loja) vale o mesmo nome dentro da pasta do papel
+pub fn lively_arquivo(pasta: &str, f: &str) -> String {
+    let a = junta(pasta, f);
+    if f.is_empty() || std::path::Path::new(&a).exists() {
+        return a;
+    }
+    match std::path::Path::new(&f.replace('/', "\\")).file_name() {
+        Some(n) => {
+            let b = format!("{}\\{}", pasta.trim_end_matches(['\\', '/']), n.to_string_lossy());
+            if std::path::Path::new(&b).exists() { b } else { a }
+        }
+        None => a,
+    }
+}
+/// a miniatura de um papel do Lively: a do LivelyInfo.json (Thumbnail, senão Preview) ou a que o Lively grava na pasta
+/// (lively_t.jpg, a miniatura; lively_p.gif/.mp4 é a prévia animada)
+pub fn lively_previa(pasta: &str, preview: &str, thumb: &str) -> String {
+    for f in [thumb, preview] {
+        let a = lively_arquivo(pasta, f);
+        if !f.is_empty() && std::path::Path::new(&a).exists() && IMAGEM.iter().chain(["gif"].iter()).any(|e| *e == ext(&a)) {
+            return a;
+        }
+    }
+    for n in ["lively_t.jpg", "lively_t.png", "thumbnail.jpg", "thumbnail.png", "lively_p.gif", "preview.gif", "preview.jpg", "preview.png"] {
+        let a = format!("{}\\{n}", pasta.trim_end_matches(['\\', '/']));
+        if std::path::Path::new(&a).exists() {
+            return a;
+        }
+    }
+    String::new()
+}
+/// o papel do Lively toca aqui? (vídeo, GIF, página web, endereço e programa; o BizHawk e o vídeo da internet não)
+pub fn lively_toca(pasta: &str) -> bool {
+    // a prévia no lugar do papel (tipo não suportado) e a foto parada não contam
+    resolver(pasta).is_ok_and(|f| f.tipo != Tipo::Imagem && !f.previa.eq_ignore_ascii_case(&f.arquivo))
 }
 
 /// a lista para o Ajustes: projetos do Wallpaper Engine (Workshop) e do Lively achados no PC (pasta, título, prévia)
@@ -222,8 +260,7 @@ pub fn projetos_instalados() -> Vec<(String, String, String)> {
             pastas.extend(rd.filter_map(|e| e.ok()).map(|e| e.path().to_string_lossy().into_owned()));
         }
     }
-    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    for lv in [format!("{local}\\Lively Wallpaper\\Library\\wallpapers"), format!("{local}\\Packages\\12030rocksdanister.LivelyWallpaper_97hta09mmv6hy\\LocalCache\\Local\\Lively Wallpaper\\Library\\wallpapers")] {
+    for lv in comum::pastas_lively() {
         if let Ok(rd) = std::fs::read_dir(&lv) {
             pastas.extend(rd.filter_map(|e| e.ok()).map(|e| e.path().to_string_lossy().into_owned()));
         }
@@ -236,8 +273,11 @@ pub fn projetos_instalados() -> Vec<(String, String, String)> {
         let (titulo, previa) = if let Some(v) = ler_json(&format!("{p}\\project.json")) {
             (v["title"].as_str().unwrap_or("").to_string(), v["preview"].as_str().map(|f| junta(&p, f)).unwrap_or_default())
         } else if let Some(v) = ler_json(&format!("{p}\\LivelyInfo.json")) {
+            if !lively_toca(&p) {
+                continue;
+            }
             let c = |k: &str| v[k].as_str().unwrap_or("").to_string();
-            (c("Title"), [c("Thumbnail"), c("Preview")].into_iter().filter(|f| !f.is_empty()).map(|f| junta(&p, &f)).find(|f| std::path::Path::new(f).exists()).unwrap_or_default())
+            (c("Title"), lively_previa(&p, &c("Preview"), &c("Thumbnail")))
         } else {
             continue;
         };

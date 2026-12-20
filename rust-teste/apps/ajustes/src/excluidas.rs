@@ -56,9 +56,13 @@ fn tirar(item: &str) {
     gravar(&l);
 }
 /// os .exe dos apps com janela aberta agora (para escolher sem procurar o arquivo)
-fn apps_abertos() -> Vec<String> {
+pub fn apps_abertos() -> Vec<String> {
+    apps_abertos_com(false)
+}
+/// `wacos`: inclui os apps do WacOS (a lista das animações líquidas)
+pub fn apps_abertos_com(wacos: bool) -> Vec<String> {
     unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
-        let v = &mut *(l.0 as *mut Vec<String>);
+        let (v, wacos) = &mut *(l.0 as *mut (Vec<String>, bool));
         let sty = WINDOW_STYLE(GetWindowLongW(h, GWL_STYLE) as u32);
         let ex = WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32);
         if !IsWindowVisible(h).as_bool() || GetWindowTextLengthW(h) == 0 || ex.contains(WS_EX_TOOLWINDOW) || sty.contains(WS_CHILD) || !GetWindow(h, GW_OWNER).unwrap_or_default().0.is_null() {
@@ -73,7 +77,7 @@ fn apps_abertos() -> Vec<String> {
                 let full = String::from_utf16_lossy(&b[..n as usize]).to_lowercase();
                 let exe = full.rsplit('\\').next().unwrap_or("").to_string();
                 // os apps do WacOS e o Explorer nunca recebem a DLL: não adianta listar
-                if !exe.is_empty() && !exe.contains("wacos") && exe != "explorer.exe" && exe != "applicationframehost.exe" && !v.contains(&exe) {
+                if !exe.is_empty() && (*wacos || !exe.contains("wacos")) && exe != "wacosshell.exe" && exe != "explorer.exe" && exe != "applicationframehost.exe" && !v.contains(&exe) {
                     v.push(exe);
                 }
             }
@@ -81,12 +85,12 @@ fn apps_abertos() -> Vec<String> {
         }
         TRUE
     }
-    let mut v: Vec<String> = Vec::new();
+    let mut v: (Vec<String>, bool) = (Vec::new(), wacos);
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut v as *mut _ as isize));
     }
-    v.sort();
-    v
+    v.0.sort();
+    v.0
 }
 fn escolher_exe() -> Option<String> {
     unsafe {
@@ -160,7 +164,11 @@ fn rules(key: &str) -> Vec<String> {
 
 pub fn compatibility() -> Page {
     let mut p = Page::default();
-    for (key, label) in [("native_animation_apps", "Usar animações nativas"), ("native_menu_apps", "Usar menus nativos sem o vidro do WacOS")] {
+    for (key, label) in [
+        ("native_animation_apps", "Usar animações nativas"),
+        ("native_menu_apps", "Usar menus nativos sem o vidro do WacOS"),
+        ("native_controls_apps", "Usar os controles do Windows dentro do app"),
+    ] {
         let mut gr = g(vec![], label, "As exceções valem para todos os programas com o mesmo nome de arquivo. Os botões do Mac têm uma lista separada.");
         for exe in rules(key) {
             let item = exe.clone();

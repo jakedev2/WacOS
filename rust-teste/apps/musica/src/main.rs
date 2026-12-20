@@ -457,7 +457,7 @@ fn paint_bar_golden(sz: (f32, f32), dark: bool, text_c: Cor, gray: Cor, head: &s
     // semaforos_direita=1: os botões da janela vão para o canto direito da barra (84 pt): o campo de busca e o botão ao
     // lado dele recuam essa faixa
     let d = recuo_dir();
-    let f = rf(sz.0 - 8.0 - 141.0 - d, 8.0, sz.0 - 8.0 - d, 44.0);
+    let f = rf(sz.0 - CAMPO_BARRA_DIR - 141.0 - d, 8.0, sz.0 - CAMPO_BARRA_DIR - d, 44.0);
     glass_field(f, dark);
     icon_search(pt(f.left + 18.0, 26.0), gray, 0.85);
     let ph = match a().view {
@@ -548,6 +548,10 @@ fn paint_player_golden(sz: (f32, f32), dark: bool, text_c: Cor, gray: Cor, pink:
     hit(7, 0, rf(vol.left - 4.0, cy - 10.0, vol.right + 4.0, cy + 10.0));
 }
 
+thread_local! {
+    /// o fim da rolagem medido no último desenho
+    static ROLAGEM_MAX: std::cell::Cell<f32> = const { std::cell::Cell::new(f32::MAX / 4.0) };
+}
 fn paint() {
     if !begin_paint() {
         return;
@@ -672,6 +676,8 @@ fn paint() {
             text(&if a().scanning { tr("Lendo a biblioteca…") } else { tr("Nenhuma música na pasta Música.") }, tf("row"), rf(sb, tb + 80.0, sz.width, tb + 160.0), gray);
         }
     }
+    // a altura do conteúdo (o fim da rolagem): a roda usa para o elástico do fim
+    ROLAGEM_MAX.with(|m| m.set((y + a().scroll - sz.height + 20.0).max(0.0)));
     pop_clip();
     if gg {
         paint_side_golden(sz2, dark, text_c, gray, pink);
@@ -827,7 +833,8 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 return LRESULT(1);
             }
             WM_MOUSEWHEEL => {
-                a().scroll = (a().scroll - wheel_delta(w_) / 120.0 * 80.0).max(0.0);
+                // rolagem com mola e elástico em cima (Animações líquidas); o fim é limitado no desenho
+                comum::liquido::rolar_campo(&mut a().scroll, -wheel_delta(w_) / 120.0 * 80.0, ROLAGEM_MAX.with(|m| m.get()), h);
                 invalidate();
                 return LRESULT(0);
             }

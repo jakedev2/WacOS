@@ -4,3 +4,5 @@ O Shell e o Finder procuram aqui; sem a pasta, usam os icones do Windows e os de
 Icones do tema macOS Tahoe (usados com Ajustes > Aparencia > Tema = macOS Tahoe; o que faltar vem de sequoia\).
 tahoe\            tema MacTahoe (vinceliuice, GPL-3.0) convertido por tools\icones-mactahoe.ps1
 tahoe-macosicons\ baixados do macOSicons.com por tools\baixar-icones.ps1 (a chave da API nao fica no projeto)
+simbolos\ saiu (18/12/2026): os SF Symbols vem da SF-Pro.ttf que o usuario baixa da Apple (comum\sf_simbolos)
+          ou dos desenhos proprios do WacOS (comum\simbolo_vetor); nenhum .svg da Apple fica no projeto.

@@ -1153,7 +1153,7 @@ fn paint_barra_golden(sz: (f32, f32)) {
         hit(K::Voltar, "", b);
     }
     let rd = recuo_dir();
-    let f = rf(sz.0 - 8.0 - 200.0 - rd, 8.0, sz.0 - 8.0 - rd, 44.0);
+    let f = rf(sz.0 - CAMPO_BARRA_DIR - 200.0 - rd, 8.0, sz.0 - CAMPO_BARRA_DIR - rd, 44.0);
     glass_field(f, d);
     icon_search(pt(f.left + 18.0, 26.0), c.cinza, 0.85);
     let s = a().busca.clone();
@@ -1350,7 +1350,8 @@ fn menu_produto(id: &str, r: RectF) {
 }
 fn abrir_busca(r: RectF) {
     let s0 = a().busca.clone();
-    field_open(rf(r.left + 28.0, r.top + 4.0, r.right - 8.0, r.bottom - 4.0), &s0, 12.0, false, |q, key| {
+    let x0 = if visual() == Visual::Golden { 30.0 } else { 28.0 };
+    field_open(rf(r.left + x0, r.top + 4.0, r.right - (x0 - 20.0), r.bottom - 4.0), &s0, 12.0, false, |q, key| {
         if key == VK_RETURN.0 as i32 {
             buscar(&q);
         } else if key == VK_ESCAPE.0 as i32 {
@@ -1689,7 +1690,7 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_MOUSEWHEEL => {
                 let dlt = wheel_delta(w_);
-                a().scroll = (a().scroll - dlt / 120.0 * 90.0).clamp(0.0, a().max_scroll);
+                comum::liquido::rolar_campo(&mut a().scroll, -dlt / 120.0 * 90.0, a().max_scroll, h); // rolagem com mola e elástico (Animações líquidas)
                 invalidate();
                 return LRESULT(0);
             }

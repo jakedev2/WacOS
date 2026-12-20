@@ -47,7 +47,9 @@ pub mod rg {
     // Agora só vale com um papel de parede animado de verdade (a mesa transparente, ou quadros da mesa do Explorador).
     static ST_DESK_EXPLORER: AtomicBool = AtomicBool::new(false);
     fn papel_vivo() -> bool {
-        crate::mesa::papel_animado() || ST_DESK_EXPLORER.load(Ordering::Relaxed)
+        // o papel de parede dinâmico do próprio WacOS (papel_din: um vídeo a 60 quadros/s atrás da mesa) também: o vidro
+        // segue o vídeo no ritmo que se ajusta (até 30/s), não a cada quadro dele na thread da interface
+        crate::mesa::papel_animado() || ST_DESK_EXPLORER.load(Ordering::Relaxed) || crate::papel_din::mostrando()
     }
     fn papel_gap() -> f64 {
         if papel_vivo() { *PAPEL_GAP.get() } else { 33.0 }
@@ -474,7 +476,14 @@ pub mod rg {
     fn class_of(h: HWND) -> String {
         shell::class_name(h)
     }
+    /// o atraso do vidro: do quadro novo de uma janela de trás (aviso da captura) até o fundo montado e as peças
+    /// redesenhadas (ms; o compositor ainda leva o quadro seguinte para mostrar)
+    static QUADRO_EM: AtomicU64 = AtomicU64::new(0);
+    static ATRASO_SOMA_US: AtomicU64 = AtomicU64::new(0);
+    static ATRASO_N: AtomicU64 = AtomicU64::new(0);
+    static ATRASO_MAX_US: AtomicU64 = AtomicU64::new(0);
     fn post_frame(w: usize) {
+        let _ = QUADRO_EM.compare_exchange(0, crate::anim::now().to_bits(), Ordering::SeqCst, Ordering::Relaxed);
         let mw = MSG_WND.load(Ordering::Relaxed);
         if mw != 0 && !POSTED.swap(true, Ordering::SeqCst) {
             unsafe {
@@ -610,6 +619,32 @@ pub mod rg {
                 let (gn, gus) = (gpu::N.swap(0, Ordering::Relaxed), gpu::US.swap(0, Ordering::Relaxed));
                 if gn > 0 {
                     log!("vidro GPU: 10 s: {gn} peças pelo shader (média {:.2} ms de CPU cada)", gus as f64 / 1000.0 / gn as f64);
+                }
+                let an = ATRASO_N.swap(0, Ordering::Relaxed);
+                if an > 0 {
+                    log!(
+                        "vidro real: 10 s: atraso do quadro da janela de trás até o vidro pronto: média {:.1} ms, máx {:.1} ms (+1 quadro do compositor)",
+                        ATRASO_SOMA_US.swap(0, Ordering::Relaxed) as f64 / 1000.0 / an as f64,
+                        ATRASO_MAX_US.swap(0, Ordering::Relaxed) as f64 / 1000.0
+                    );
+                }
+                let (dt_, ap, tt) = (crate::dock::VIDRO_TROCAS.swap(0, Ordering::Relaxed), super::APLICADOS.swap(0, Ordering::Relaxed), super::TROCAS_TAMANHO.swap(0, Ordering::Relaxed));
+                if dt_ + ap + tt > 0 {
+                    log!("vidro real: 10 s: janela do vidro do Dock mudou {dt_} vezes; material refeito {ap} vezes, só o tamanho {tt}");
+                }
+                let rit = comum::liquido::ritmo();
+                if !rit.is_empty() {
+                    let lista: Vec<String> = rit.iter().take(6).map(|(nome, n, fps, pior)| format!("{nome} ×{n} {fps:.0} q/s (pior {pior:.1} ms)")).collect();
+                    log!("liquido: 10 s: molas por animação, as mais lentas primeiro: {}", lista.join("; "));
+                }
+                let (ln, lf, lus) = (LIQ_N.swap(0, Ordering::Relaxed), LIQ_FALHA.swap(0, Ordering::Relaxed), LIQ_US.swap(0, Ordering::Relaxed));
+                if ln + lf > 0 {
+                    let motivo = comum::liquido_gpu::erro();
+                    log!(
+                        "liquido: 10 s: {ln} peças pelo shader do rust-glass (média {:.2} ms de CPU), {lf} no vidro de sempre{}",
+                        if ln > 0 { lus as f64 / 1000.0 / ln as f64 } else { 0.0 },
+                        if lf > 0 { format!(" (motivo: {})", if motivo.is_empty() { "sem a tela montada".to_string() } else { motivo }) } else { String::new() }
+                    );
                 }
                 if r.tick % 240 == 0 {
                     let (n, mb) = capturas_mb();
@@ -1218,6 +1253,12 @@ pub mod rg {
                 if r.right - r.left < 2 || r.bottom - r.top < 2 || inter(&r, &cx.mon).is_none() {
                     return TRUE;
                 }
+                // menu nativo (#32768): o que trocamos pelo do Mac fica invisível (alfa 0) ou fora da tela, e o Windows
+                // recusa a captura dele. Entrava na lista atrás do nosso menu, a captura recusada marcava app_recusada e
+                // a montagem da abertura não ficava pronta: o menu caía no fosco (o painel enorme, 18/12)
+                if !mesa && class_of(h) == "#32768" {
+                    return TRUE;
+                }
                 if !mesa && cx.out.len() >= SEMPRE {
                     // além das de cima: só se alguma parte dela aparece atrás de uma peça
                     let b = offset(r, -cx.mon.left, -cx.mon.top);
@@ -1810,6 +1851,13 @@ pub mod rg {
             }
             r.ms_soma += ms_;
             r.ms_max = r.ms_max.max(ms_);
+            let q = QUADRO_EM.swap(0, Ordering::SeqCst);
+            if q != 0 {
+                let us = ((crate::anim::now() - f64::from_bits(q)).max(0.0) * 1000.0) as u64;
+                ATRASO_SOMA_US.fetch_add(us, Ordering::Relaxed);
+                ATRASO_N.fetch_add(1, Ordering::Relaxed);
+                ATRASO_MAX_US.fetch_max(us, Ordering::Relaxed);
+            }
             static SLOW: Global<i32> = Global::new(0);
             if ms_ > 12.0 && *SLOW.get() < 20 {
                 *SLOW.get() += 1;
@@ -2416,7 +2464,34 @@ pub mod rg {
     }
     /// as camadas do rust-glass de uma peça (comum::liquido_gpu): em DIPs da janela, com a escala `px` e a origem
     /// (ox, oy) da superfície; o vidro lê a tela montada (rg.tex) no lugar da janela (wx, wy). false = o shader não deu
+    /// o diagnóstico do vidro do rust-glass (o resumo de 10 s no log)
+    static LIQ_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LIQ_FALHA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LIQ_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LIQ_AVISOU: AtomicBool = AtomicBool::new(false);
+    static LIQ_AVISOU_FALHA: AtomicBool = AtomicBool::new(false);
     unsafe fn draw_camadas(dc: &ID2D1DeviceContext, p: &Piece, ox: f32, oy: f32, wx: f32, wy: f32, px: f32) -> bool {
+        let t0 = std::time::Instant::now();
+        let ok = draw_camadas_cru(dc, p, ox, oy, wx, wy, px);
+        if ok {
+            LIQ_N.fetch_add(1, Ordering::Relaxed);
+            LIQ_US.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+            if !LIQ_AVISOU.swap(true, Ordering::Relaxed) {
+                log!(
+                    "liquido: o vidro das peças sai pelo shader do rust-glass (D3D11 compartilhado, estado próprio; shaders compilados na abertura {})",
+                    comum::liquido_gpu::aquecido_ms().map(|m| format!("em {m} ms")).unwrap_or_else(|| "ainda não".into())
+                );
+            }
+        } else {
+            LIQ_FALHA.fetch_add(1, Ordering::Relaxed);
+            if !LIQ_AVISOU_FALHA.swap(true, Ordering::Relaxed) {
+                let m = comum::liquido_gpu::erro();
+                log!("liquido: o shader do rust-glass não deu ({}); a peça volta ao vidro de sempre", if m.is_empty() { "sem a tela montada".to_string() } else { m });
+            }
+        }
+        ok
+    }
+    unsafe fn draw_camadas_cru(dc: &ID2D1DeviceContext, p: &Piece, ox: f32, oy: f32, wx: f32, wy: f32, px: f32) -> bool {
         use comum::liquido_gpu::{desenhar, Fundo};
         let Some(tela) = rg().tex.clone() else { return false };
         let mut old = comum::windows::Foundation::Numerics::Matrix3x2::default();
@@ -2624,11 +2699,21 @@ pub mod rg {
                 }
             } else if let Ok(f) = dc.GetFactory() {
                 let liquido = comum::liquido::ligado();
-                for p in &e.pieces {
+                for p0 in &e.pieces {
                     // "Animações líquidas": a peça pelo shader do rust-glass (vidro, trilho e lente); se não der, a de sempre
-                    if liquido && !p.camadas.is_empty() && draw_camadas(&dc, p, ox, oy, wx, wy, px) {
+                    if liquido && !p0.camadas.is_empty() && draw_camadas(&dc, p0, ox, oy, wx, wy, px) {
                         continue;
                     }
+                    // a de sempre no lugar do vidro dela (não na janela inteira: a do Dock tem a margem da sombra em volta)
+                    let no_lugar;
+                    let p = match p0.camadas.first() {
+                        Some(Camada::Vidro(v, _)) => {
+                            let f = v.formas[0].rect;
+                            no_lugar = Piece { r: rf(f.left * px, f.top * px, f.right * px, f.bottom * px), ..p0.clone() };
+                            &no_lugar
+                        }
+                        _ => p0,
+                    };
                     if p.camadas.is_empty() && !p.goo {
                         if let Some(a) = vidro_automatico(p.r, p.radius, px) {
                             if draw_camadas(&dc, &a, ox, oy, wx, wy, px) {

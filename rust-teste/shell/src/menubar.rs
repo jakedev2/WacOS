@@ -119,7 +119,7 @@ fn pad() -> f32 {
 fn tema_seq() -> bool {
     !liquid::on() && !liquid::leopard()
 }
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
     Logo,
     App,
@@ -1187,7 +1187,7 @@ fn layout_name(hkl: isize) -> String {
 }
 fn clock_text() -> String {
     unsafe {
-        let st = GetLocalTime();
+        let st = comum::util::agora_local();
         let loc = wz(idioma::locale());
         let fmt = |p: &str| {
             let pw = wz(p);
@@ -1948,7 +1948,7 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             }
             return;
         }
-        if liquid::on() && comum::liquido::ligado() {
+        if liquid::on() && comum::liquido::em_tudo() {
             // "Animações líquidas": o item aberto é um botão de vidro do rust-glass (com o toque: incha, estica e acende)
             let rad = (hh - 4.0) / 2.0;
             if unsafe { comum::kit::vidro_liquido(rt, rf(r.left + 1.0, 2.0, r.right - 1.0, hh - 2.0), rad, dark, comum::liquido::Material::REGULAR, true) } {
@@ -2012,8 +2012,12 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             rt.FillRectangle(&rf(qx, qy, qx + sq, qy + sq), &br);
         }
     } else if s1 {
-        // System 1: o logo do WacOS (quatro quadradinhos, desenho próprio) em preto chapado, nunca a maçã
-        draw_logo(rt, &br, x + logo_w / 2.0, hh / 2.0);
+        // System 1: a maçã preta chapada do Mac de 1984 (o símbolo da SF Pro, como nos outros temas); sem a fonte,
+        // o logo do WacOS (quatro quadradinhos)
+        let r1 = rf(x + logo_w / 2.0 - 7.0, hh / 2.0 - 7.5, x + logo_w / 2.0 + 7.0, hh / 2.0 + 6.5);
+        if !simbolo::draw(rt, "apple.logo", r1, &br.cast().unwrap()) {
+            draw_logo(rt, &br, x + logo_w / 2.0, hh / 2.0);
+        }
     } else if leo && !lit_now.get() {
         // Leopard: a maçã grafite brilhante do 10.5
         let ok = gradient(rt, &[(0.0, col(0.62, 0.62, 0.63, 1.0)), (0.45, col(0.36, 0.36, 0.37, 1.0)), (1.0, col(0.16, 0.16, 0.17, 1.0))], pt(0.0, hh / 2.0 - 7.5), pt(0.0, hh / 2.0 + 6.5)).map(|lb| simbolo::draw(rt, "apple.logo", maca, &lb.cast().unwrap())).unwrap_or(false);
@@ -2064,7 +2068,10 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     let tf_icon = s().tf_icon.clone().unwrap();
     let glyph = |g: u16, bx: RectF| {
         let gg = [g];
-        rt.DrawText(&gg, &tf_icon, &bx, &br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        // o SF Symbol do macOS (ou o desenho próprio) no lugar do glifo da Segoe
+        if !simbolo::texto_icone(rt, &String::from_utf16_lossy(&gg), &tf_icon, bx, &bb) {
+            rt.DrawText(&gg, &tf_icon, &bx, &br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        }
     };
     // Leopard (captura do 10.5): a lupa do Spotlight é o último item, na ponta direita
     if leo && shell::setting("barra_spotlight", "1") == "1" {
@@ -2084,7 +2091,7 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         let mut w_ = reserva(&t) + 2.0 * padd;
         if r - w_ - (18.0 + 2.0 * padd) < lim_d {
             // embaixo com pouco espaço: só a hora, para a Central de Controle caber
-            t = shell::hora(&GetLocalTime(), false, true);
+            t = shell::hora(&comum::util::agora_local(), false, true);
             w_ = reserva(&t) + 2.0 * padd;
         }
         add(rf(r - w_, 0.0, r, hh), Kind::Clock, 0);
@@ -3532,6 +3539,13 @@ pub fn render_all() {
     s().cur = keep;
 }
 /// redesenha só quando algo visível mudou
+/// a bandeja mudou (um ícone, a dica, um app entrou ou saiu): só os ícones contam. Antes era o update() inteiro (o app
+/// da frente, os títulos do menu dele) e um redesenho a cada aviso, na thread da interface
+pub fn bandeja_mudou() {
+    if s().open < 0 && s().foto.is_none() {
+        render_if_changed();
+    }
+}
 fn render_if_changed() {
     let st = &s().st;
     let mut sig = format!("{}|{}|{}|{}|{:?}", s().app_name, clock_text(), ui::dark() as i32, s().titles.join(""), barra_cor_fixa());
@@ -3823,7 +3837,14 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                 }
             }
             ABRIU_MENU.store(false, Ordering::SeqCst);
+            // o que foi clicado, para o log quando o clique segura a interface (as travadas de 18/12 vieram de um
+            // clique na barra: SendMessageTimeoutW e SystemParametersInfoW esperando outro processo)
+            let qual = s().state.get(&(h.0 as isize)).and_then(|b| b.hits.iter().find(|t| p.x >= t.r.left && p.x < t.r.right).map(|t| t.kind));
+            let t_clique = crate::anim::now();
             click(p, m == WM_RBUTTONUP);
+            if crate::anim::now() - t_clique > 250.0 && !ABRIU_MENU.load(Ordering::SeqCst) {
+                log!("barra de menus: o clique em {:?} levou {:.0} ms", qual, crate::anim::now() - t_clique);
+            }
             if !LENDO_MENU.load(Ordering::SeqCst) && !ABRIU_MENU.swap(false, Ordering::SeqCst) {
                 fim_da_troca(); // lendo o menu do app, quem decide é a WM_BARMENU
             }
@@ -4035,13 +4056,21 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                 log!("barra de menus: os monitores mudaram sem aviso; refazendo");
                 displays();
             }
+            let t = crate::anim::now();
             refresh_status();
+            crate::anim::lento("barra: refresh_status", t);
+            let t = crate::anim::now();
             assenta();
+            crate::anim::lento("barra: assenta", t);
+            let t = crate::anim::now();
             update();
+            crate::anim::lento("barra: update", t);
+            let t = crate::anim::now();
             sync_vidro(s().bar);
             for b in s().extras.clone() {
                 sync_vidro(b);
             }
+            crate::anim::lento("barra: sync_vidro", t);
             if shell::setting("relogio_segundos", "0") == "1" {
                 // com segundos: o tique cai logo depois da virada do segundo
                 let agora = GetLocalTime();
@@ -4727,7 +4756,9 @@ pub fn update() {
                 s().finder_active = apps::of_window(fg).is_some_and(|a| a.finder);
             }
         }
+        let t_app = crate::anim::now();
         let a = active_app();
+        crate::anim::lento("barra: update: app ativo", t_app);
         s().app_name = match &a {
             Some(a) if a.finder => a.name.clone(),
             Some(a) => apps::nome_visivel(&a.name, if a.exe.is_empty() { &a.id } else { &a.exe }),
@@ -4741,8 +4772,26 @@ pub fn update() {
         if s().hmenu.0.is_null() && !fg.0.is_null() && !s().finder_active {
             s().hmenu = HMENU(GetPropW(fg, w!("MacJanelaMenu")).0); // tirada da janela pela MacJanela.dll
         }
-        s().titles.clear();
+        // os títulos do menu do app: relidos quando a janela ou o menu mudam, ou a cada 5 s (os apps que trocam o menu sem
+        // trocar o HMENU); antes eram relidos a cada segundo
         let hm = s().hmenu;
+        static ULTIMO_MENU: std::sync::Mutex<(isize, isize, u64)> = std::sync::Mutex::new((0, 0, 0));
+        let agora_ms = GetTickCount64();
+        let mesmo = {
+            let u = ULTIMO_MENU.lock().unwrap_or_else(|e| e.into_inner());
+            u.0 == fg.0 as isize && u.1 == hm.0 as isize && agora_ms.saturating_sub(u.2) < 5000 && !s().titles.is_empty()
+        };
+        if mesmo {
+            if s().open < 0 && s().foto.is_none() {
+                let t = crate::anim::now();
+                render_if_changed();
+                crate::anim::lento("barra: update: render_if_changed", t);
+            }
+            sync_timer_letra();
+            return;
+        }
+        *ULTIMO_MENU.lock().unwrap_or_else(|e| e.into_inner()) = (fg.0 as isize, hm.0 as isize, agora_ms);
+        s().titles.clear();
         // menu desenhado pelo próprio app (owner-draw, sem texto: Adobe Acrobat, issue #486): os títulos saíam todos "?";
         // fica o menu genérico e o do app continua na janela dele
         let mut sem_texto = false;
@@ -4767,7 +4816,9 @@ pub fn update() {
         }
     }
     if s().open < 0 && s().foto.is_none() {
+        let t = crate::anim::now();
         render_if_changed();
+        crate::anim::lento("barra: update: render_if_changed", t);
     }
     sync_timer_letra();
 }

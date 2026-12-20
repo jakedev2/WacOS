@@ -7,7 +7,8 @@
 //!  2. Numa thread: a aba Geral mostra o nome e o "Local:" (a pasta). Com os dois, e o item existindo no disco, o
 //!     Finder abre o Obter Informações dele (--info-arquivo, só essa janela) no lugar da folha, que fecha.
 //!  3. Unidade ("Drive C:" ao lado da pizza): o Obter Informações do volume. Atalho: a folha abre na aba Atalho, então
-//!     a aba Geral é pedida (PSM_SETCURSEL) antes de ler. Sem caminho (vários itens, impressora, rede...): a folha do
+//!     a aba Geral é pedida (PSM_SETCURSEL) antes de ler. Vários itens ("3 Files, 1 Folder", "All in C:\x"): a seleção do Explorador de onde veio
+//!     abre um Obter Informações por item (até 10, --info-arquivos). Sem caminho (impressora, rede...): a folha do
 //!     Windows volta para onde estava.
 //! Porte de e1d28e4 (branch nativo, testado na VM). Nada disto roda na thread da interface.
 use std::collections::HashSet;
@@ -94,6 +95,24 @@ struct Lido {
     tipo: String,
     /// folha de uma unidade: a letra do "Drive C:" / "Unidade C:" ao lado do gráfico de pizza
     unidade: Option<char>,
+    /// folha de vários itens ("3 Files, 1 Folder" / "3 arquivos, 1 pasta"): quantos
+    varios: usize,
+}
+/// "3 Files, 1 Folder", "2 arquivos, 1 pasta", "5 Elemente"...: a soma dos números (0 se não for um texto assim)
+pub fn quantos_itens(t: &str) -> usize {
+    let l = t.to_lowercase();
+    let palavras = ["file", "folder", "item", "arquivo", "pasta", "archivo", "carpeta", "fichier", "dossier", "datei", "ordner", "element", "elemento", "cartella"];
+    if !palavras.iter().any(|p| l.contains(p)) || l.contains('\\') {
+        return 0;
+    }
+    l.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse::<usize>().ok()).sum()
+}
+/// "All in C:\x" / "Tudo em C:\x" / "Alle in C:\x": a pasta
+pub fn pasta_de_todos(t: &str) -> Option<String> {
+    let i = t.find(":\\").or_else(|| t.find("\\\\"))?;
+    let ini = if t[..i].ends_with(|c: char| c.is_ascii_alphabetic()) && t[..i].chars().count() >= 1 { i - 1 } else { i };
+    let p = t[ini..].trim().to_string();
+    (ini > 0).then_some(p)
 }
 /// "Drive C:", "Unidade C:", "Laufwerk C:"… (o rótulo da pizza da folha de uma unidade): a letra, sem depender do idioma
 pub fn letra_de_unidade(t: &str) -> Option<char> {
@@ -117,6 +136,7 @@ fn ler(h: HWND) -> Lido {
             match t.trim_start_matches('&') {
                 "Location:" | "Local:" => b.local = valor_ao_lado(&todas, r),
                 "Type of file:" | "Tipo de arquivo:" => b.tipo = valor_ao_lado(&todas, r),
+                outro if quantos_itens(outro) > 1 && b.varios == 0 => b.varios = quantos_itens(outro),
                 outro => {
                     if b.unidade.is_none() {
                         b.unidade = letra_de_unidade(outro);
@@ -169,7 +189,7 @@ fn trocar(h: isize, onde: RECT) {
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
         b = ler(hw);
-        if (!b.local.is_empty() && !b.nome.is_empty()) || b.unidade.is_some() {
+        if (!b.local.is_empty() && !b.nome.is_empty()) || b.unidade.is_some() || (b.varios > 1 && !b.local.is_empty()) {
             break;
         }
         if i == 3 {
@@ -186,6 +206,25 @@ fn trocar(h: isize, onde: RECT) {
         b.nome.clear();
     }
     let existe = |p: &str| std::path::Path::new(p).exists();
+    if b.varios > 1 {
+        // vários itens: um Obter Informações por item, como o Cmd+I do Finder (a seleção vem do Explorador de onde veio)
+        let pasta = pasta_de_todos(&b.local);
+        unsafe {
+            let _ = comum::windows::Win32::System::Com::CoInitializeEx(None, comum::windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        let sel = crate::semwin::selecao_provavel(|e| e.sel.len() == b.varios && pasta.as_ref().map_or(true, |p| e.sel.iter().all(|x| x.to_lowercase().starts_with(&p.to_lowercase()))));
+        if let Some(e) = sel {
+            let lista: Vec<String> = e.sel.into_iter().take(10).collect();
+            let finder = format!("{}\\{}", shell::dir(), nomes::EXE_FINDER);
+            shell::abrir(Some("open"), &finder, &format!("--info-arquivos \"{}\" {} {}", lista.join("|"), onde.left, onde.top), "", SW_SHOWNORMAL);
+            unsafe {
+                let _ = PostMessageW(hw, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            log!("propriedades: {} itens -> Obter Informações do Finder", lista.len());
+            return;
+        }
+        log!("propriedades: {} itens, mas a seleção não foi achada", b.varios);
+    }
     let Some(caminho) = caminho_de(&b.local, &b.nome, &b.tipo, existe) else {
         // não é um item só no disco: a do Windows volta
         unsafe {
@@ -277,5 +316,13 @@ mod testes {
         assert_eq!(caminho_de("C:\\Users\\x\\", "a.txt", "Text Document (.txt)", existe), Some("C:\\Users\\x\\a.txt".into()));
         assert_eq!(caminho_de("", "a.txt", "", existe), None);
         assert_eq!(caminho_de("C:\\", "nada", "", existe), None);
+    }
+    #[test]
+    fn varios_itens() {
+        assert_eq!(quantos_itens("3 Files, 1 Folder"), 4);
+        assert_eq!(quantos_itens("2 arquivos, 1 pasta"), 3);
+        assert_eq!(quantos_itens("Drive C:"), 0);
+        assert_eq!(pasta_de_todos("All in C:\\Users\\x\\Desktop"), Some("C:\\Users\\x\\Desktop".into()));
+        assert_eq!(pasta_de_todos("Tudo em D:\\"), Some("D:\\".into()));
     }
 }

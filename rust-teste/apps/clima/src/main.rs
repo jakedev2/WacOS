@@ -1102,7 +1102,7 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_MOUSEWHEEL => {
                 if bar() > 0.0 {
                     let mx = (a().g_total - size().height).max(0.0);
-                    a().g_scroll = (a().g_scroll - wheel_delta(w_) / 120.0 * 60.0).clamp(0.0, mx);
+                    comum::liquido::rolar_campo(&mut a().g_scroll, -wheel_delta(w_) / 120.0 * 60.0, mx, h); // rolagem com mola e elástico (Animações líquidas)
                     invalidate();
                 }
                 return LRESULT(0);

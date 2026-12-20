@@ -194,7 +194,7 @@ fn visual_wacos() -> Vec<Row> {
         f.literal_value = true;
     }
 
-    let wall_path = if !fundo.is_empty() { fundo.clone() } else { crate::sistema::wallpaper() };
+    let wall_path = if !fundo.is_empty() { fundo.clone() } else { crate::sistema::wallpaper_rapido() };
     let preview_card = on_click_at(custom(118.0, move |c: &Ctx, rr: RectF| unsafe {
         let card_w = 178.0f32.min(((rr.right - rr.left) - 36.0) * 0.48).max(120.0);
         let card_h = 98.0f32;

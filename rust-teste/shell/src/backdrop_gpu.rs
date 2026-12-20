@@ -154,8 +154,7 @@ float4 ps_vidro(V i) : SV_Target {
         }
         col = soma / pesos;
         // a luz das redondezas escorre para a beirada (light_spill)
-        float esc = h.w * exp(-dd / max(a.w * 0.8, 1));
-        if (esc > 0.008) col = lerp(col, vibra(fundo(base + n * (a.w * 0.8 + 6 * e.x)), 1.5), esc);
+        // (desligado, 19/12: o vidro do WacOS fica sem a luz embaixo; era o light_spill)
     }
     // cor do material do Dock (dockLight: saturação 1,8, +0,08, curva de luma 0,30..0,77 a 50 %): o vidro nunca fica
     // preto nem estourado, como no Mac
@@ -169,14 +168,16 @@ float4 ps_vidro(V i) : SV_Target {
     float px = e.x;
     float2 L = normalize(f.xy);
     float an = dot(n, L);
-    float luz = 0.10 + 0.90 * pow(max(an, 0), 2) + 0.50 * pow(max(-an, 0), 2);
+    // o fio igual em volta toda (19/12: "remover essa luz embaixo de tudo"); antes a luz de preenchimento acendia o
+    // lado de baixo (0,10 + 0,90 perto² + 0,50 longe²)
+    float luz = 0.55 + 0.0 * an;
     float fio = exp(-dd / (0.5 * px));
     if (h.x > 0.5) {
         // perto da luz uma sombra leve, do outro lado a luz que a lente concentrou (inner_shadow / inner_glow)
         float corpo = max(min(meio * 0.95, 34 * e.x), 1);
         float ee = 1 - smoothstep(0, corpo, dd);
         col *= 1 - 0.05 * ee * ee * perto;
-        col = lerp(col, float3(1, 1, 1), h.y * ee * ee * longe);
+        // (sem a luz que a lente concentrava do outro lado: era a borda de baixo acesa)
         // a linha escura logo dentro do contorno leva a cor do corpo inteiro (é onde os raios mais viram)
         float lin = exp(-pow(max(dd - 0.18 * e.x, 0) / max(0.40 * e.x, 0.7), 2));
         if (lin > 0.01 && h.z > 0) {

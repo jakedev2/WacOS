@@ -230,9 +230,9 @@ fn wmax() -> f32 {
     } else {
         WMAX0
     };
-    // "Animações líquidas": folga para o estique do rust-glass (até ~16 % mais larga) e para a gota da 2ª atividade
+    // "Animações líquidas": folga para a gota da 2ª atividade (a ilha não estica mais: é um objeto preto, não vidro)
     if comum::liquido::ligado() {
-        w * (1.0 + comum::liquido::ThumbFlex::THUMB.amount) + 2.0 * (PILL_H + 10.0)
+        w + 2.0 * (PILL_H + 10.0)
     } else {
         w
     }
@@ -276,7 +276,7 @@ impl Spr {
         }
         let wn = 6.283_185_3 / response;
         let (k, c) = (wn * wn, 4.0 * std::f32::consts::PI * damping / response);
-        let mut left = dt_ms / 1000.0;
+        let mut left = dt_ms / 1000.0 * crate::anim::rapidez(); // a velocidade das animações
         while left > 0.0 {
             let h = left.min(0.002);
             self.v += (-k * (self.x - self.t) - c * self.v) * h;
@@ -485,11 +485,19 @@ struct S {
     prev: Mode,
     mode_at: f64,
     frame_at: f64,
-    spring_kind: i32,
     w: Spr,
-    /// "Animações líquidas": a aceleração da largura suavizada (ThumbFlex do rust-glass): a ilha estica ao acelerar
-    /// e encolhe na altura, mantendo a área
-    estica: comum::liquido::Spring,
+    /// 18/12/2026 ("a animação na ilha precisa ser refeita"): como a Dynamic Island do iPhone, UMA mola (resposta
+    /// 0,5 s, amortecimento 0,8) leva a forma inteira (largura, altura e cantos juntos) de `de` até o alvo (w/h/rt/rb.t);
+    /// `mola` é o progresso 0..1 (passa um pouco de 1 no quique). w/h/rt/rb.x saem dela a cada quadro
+    mola: comum::liquido::Spring,
+    de: Size,
+    /// o progresso da troca de conteúdo: começa junto com a `mola` a cada troca de modo (a mesma mola, então andam
+    /// juntos), mas não recomeça quando só o tamanho muda (a letra chegou, outra aba): o conteúdo não pisca
+    cont: comum::liquido::Spring,
+    /// a opacidade em que o conteúdo anterior estava quando a troca começou (troca interrompida no meio)
+    prev_op: f32,
+    /// o alvo da gota da 2ª atividade (1 saindo, 0 voltando): o conteúdo dela segue a mesma regra de aparecer/sumir
+    dupla_alvo: f32,
     /// "Animações líquidas": duas atividades ao mesmo tempo (música e timer): a segunda sai da ilha como uma gota
     /// (SplitButton do rust-glass: mola 0,40 / 0,72) e se separa, ou volta e se funde
     dupla: comum::liquido::Spring,
@@ -600,9 +608,12 @@ fn s() -> &'static mut S {
         prev: Mode::Hidden,
         mode_at: 0.0,
         frame_at: 0.0,
-        spring_kind: 0,
         w: Spr::default(),
-        estica: comum::liquido::Spring::new(0.0),
+        mola: comum::liquido::Spring::new(1.0),
+        de: Size { w: 0.0, h: 0.0, rt: 0.0, rb: 0.0 },
+        cont: comum::liquido::Spring::new(1.0),
+        prev_op: 0.0,
+        dupla_alvo: 0.0,
         dupla: comum::liquido::Spring::new(0.0),
         h: Spr::default(),
         rt: Spr::default(),
@@ -2282,7 +2293,20 @@ fn shelf_load() {
     st.shelf.clear();
     let Ok(b) = std::fs::read(shelf_file()) else { return };
     let t = String::from_utf8_lossy(b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&b)).into_owned();
-    st.shelf = t.lines().map(|l| l.trim_end().to_string()).filter(|p| !p.is_empty() && std::path::Path::new(p).exists()).collect();
+    // (sem conferir se cada arquivo existe aqui: na thread da interface um disco ocupado travava a abertura; o que
+    // sumiu sai numa thread, logo abaixo)
+    st.shelf = t.lines().map(|l| l.trim_end().to_string()).filter(|p| !p.is_empty()).collect();
+    let lista = st.shelf.clone();
+    std::thread::spawn(move || {
+        let sumiram: Vec<String> = lista.into_iter().filter(|p| !std::path::Path::new(p).exists()).collect();
+        if !sumiram.is_empty() {
+            crate::shell::na_interface(Box::new(move || {
+                for p in &sumiram {
+                    estante_tira(p);
+                }
+            }));
+        }
+    });
 }
 fn shelf_add(p: &str) {
     let st = s();
@@ -2316,14 +2340,41 @@ pub fn estante_arrasta(p: &str) {
         shelf_drag_out(i);
     }
 }
+/// os ícones/miniaturas da Estante lidos numa thread: (caminho → imagem, None = não deu), e os que estão sendo lidos
+static ESTANTE_PRONTOS: std::sync::Mutex<Vec<(String, Option<ui::Img>)>> = std::sync::Mutex::new(Vec::new());
+static ESTANTE_LENDO: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// O ícone de um item da Estante. A miniatura (IShellItemImageFactory, SHGetFileInfo) é lida numa thread: com o disco
+/// do arquivo ocupado (uma cópia grande no F:) ela levava segundos e a Ilha travava no desenho (18/12: 8,6 s). Até
+/// chegar, o item fica sem ícone; quando chega, a Ilha se redesenha
 fn shelf_icon(rt: &ID2D1RenderTarget, p: &str) -> Option<ID2D1Bitmap> {
     let st = s();
     if let Some(b) = st.shelf_icons.get(p) {
         return b.clone();
     }
-    let b = ui::file_image(p, 64).and_then(|i| ui::bitmap(rt, i.w, i.h, &i.px));
-    st.shelf_icons.insert(p.into(), b.clone());
-    b
+    let pronto = {
+        let mut v = ESTANTE_PRONTOS.lock().unwrap_or_else(|e| e.into_inner());
+        v.iter().position(|x| x.0 == p).map(|i| v.remove(i).1)
+    };
+    if let Some(img) = pronto {
+        let b = img.and_then(|i| ui::bitmap(rt, i.w, i.h, &i.px));
+        st.shelf_icons.insert(p.into(), b.clone());
+        return b;
+    }
+    let mut lendo = ESTANTE_LENDO.lock().unwrap_or_else(|e| e.into_inner());
+    if !lendo.iter().any(|x| x == p) {
+        lendo.push(p.to_string());
+        let caminho = p.to_string();
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let img = ui::file_image(&caminho, 64);
+            ESTANTE_PRONTOS.lock().unwrap_or_else(|e| e.into_inner()).push((caminho.clone(), img));
+            ESTANTE_LENDO.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| *x != caminho);
+            post(WM_TIMER, TM_PISCAQ, 0); // redesenha com o ícone
+        });
+    }
+    None
 }
 /// arrastar de volta para fora: o objeto de dados do próprio Windows para o arquivo
 #[implement(IDropSource)]
@@ -2989,18 +3040,20 @@ fn update() {
         }
     }
     let now = anim::now();
-    if m != st.mode {
-        let big = matches!(m, Mode::Open | Mode::Peek | Mode::Ia);
-        let was_big = matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia);
-        st.spring_kind = if big {
-            1
-        } else if was_big {
-            2
-        } else {
-            0
-        };
-        if now - st.mode_at >= 90.0 {
+    let troca = m != st.mode;
+    if troca {
+        // o que sai é o que está mais à mostra agora (troca interrompida: o anterior ainda sumindo ou o atual entrando)
+        let (op_atual, op_prev) = (entra_op(st.cont.value), st.prev_op * (1.0 - sai_k(st.cont.value)));
+        if op_atual >= op_prev || st.prev == Mode::Hidden {
             st.prev = st.mode;
+            st.prev_op = op_atual;
+        } else {
+            st.prev_op = op_prev;
+        }
+        if st.prev == m {
+            // voltando para o que estava sumindo: sai o que estava entrando
+            st.prev = st.mode;
+            st.prev_op = op_atual;
         }
         st.mode = m;
         st.mode_at = now;
@@ -3013,7 +3066,11 @@ fn update() {
     }
     let z = size_of(m);
     let a = if m == Mode::Hidden { 0.0 } else { 1.0 };
-    let retarget = z.w != st.w.t || z.h != st.h.t || z.rt != st.rt.t || z.rb != st.rb.t || a != st.a.t;
+    let forma_nova = z.w != st.w.t || z.h != st.h.t || z.rt != st.rt.t || z.rb != st.rb.t;
+    let retarget = forma_nova || a != st.a.t;
+    if forma_nova || troca {
+        mola_recomeca(z, troca);
+    }
     (st.w.t, st.h.t, st.rt.t, st.rb.t, st.a.t) = (z.w, z.h, z.rt, z.rb, a);
     if m != Mode::Hidden && !st.shown {
         // vem do nada: nasce menor e transparente e cresce com a mola
@@ -3022,6 +3079,10 @@ fn update() {
         st.h = Spr { x: z0.h, v: 0.0, t: z.h };
         st.rt = Spr { x: z0.rt, v: 0.0, t: z.rt };
         st.rb = Spr { x: z0.rb, v: 0.0, t: z.rb };
+        st.de = z0;
+        st.mola = comum::liquido::Spring::new(0.0);
+        st.cont = comum::liquido::Spring::new(0.0);
+        st.prev_op = 0.0;
         st.a = Spr { x: 0.0, v: 0.0, t: 1.0 };
         st.vid = Spr::default();
         st.prev = Mode::Hidden;
@@ -3063,9 +3124,9 @@ fn show_peek(p: Peek, ms: u32) {
         SetTimer(st.wnd, TM_PEEK, ms, None);
     }
     if again {
-        // outra espiada: só o conteúdo troca
-        st.mode_at = anim::now() - 90.0;
-        st.prev = Mode::Peek;
+        // outra espiada: o conteúdo novo entra de novo na mola (a forma fica)
+        st.mode_at = anim::now();
+        st.cont = comum::liquido::Spring::new(0.0);
         start_frames();
     }
     update();
@@ -4020,6 +4081,9 @@ unsafe fn text(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, t: &str, tf: 
 }
 unsafe fn glyph(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, g: u16, tf: &IDWriteTextFormat, r: RectF, c: Cor) {
     br.SetColor(&tinta(&c));
+    if comum::simbolo::texto_icone(&dc.cast().unwrap(), &String::from_utf16_lossy(&[g]), tf, r, &br.cast().unwrap()) {
+        return;
+    }
     dc.DrawText(&[g], tf, &r, br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
 }
 unsafe fn sym(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &str, r: RectF, c: Cor) {
@@ -8340,16 +8404,135 @@ fn outline(p: RectF, rb: f32) -> Option<ID2D1PathGeometry> {
         Some(g)
     }
 }
+/// a mola da Ilha: a da Dynamic Island do iPhone (resposta 0,5 s, amortecimento 0,8: um tiquinho de quique); no
+/// Leopard, sem quique (o HUD do 10.5 não quicava)
+const ILHA_MOLA: comum::liquido::Tuning = comum::liquido::Tuning::new(0.5, 0.8);
+fn ilha_mola() -> comum::liquido::Tuning {
+    if s().theme == Theme::Leopard {
+        comum::liquido::Tuning::new(0.5, 1.0)
+    } else {
+        ILHA_MOLA
+    }
+}
+/// a opacidade do conteúdo que entra no progresso `c` (aparece nos últimos 60 %)
+fn entra_op(c: f32) -> f32 {
+    comum::liquido::smoothstep(0.4, 1.0, c)
+}
+/// quanto o conteúdo que sai já sumiu no progresso `c` (some no primeiro quarto)
+fn sai_k(c: f32) -> f32 {
+    comum::liquido::smoothstep(0.0, 0.25, c)
+}
+fn forma_agora() -> Size {
+    let st = s();
+    Size { w: st.w.x, h: st.h.x, rt: st.rt.x, rb: st.rb.x }
+}
+/// a forma vai para `z` a partir de onde está agora; `troca` (o modo mudou): o conteúdo recomeça junto. A velocidade
+/// que a forma já tinha passa para a mola nova (interromper no meio não dá tranco)
+fn mola_recomeca(z: Size, troca: bool) {
+    let st = s();
+    let agora = forma_agora();
+    // velocidade da forma em pt/s na maior das medidas, convertida para o progresso da viagem nova
+    let (dv, dn) = if (st.w.t - st.de.w).abs() >= (st.h.t - st.de.h).abs() { (st.w.t - st.de.w, z.w - agora.w) } else { (st.h.t - st.de.h, z.h - agora.h) };
+    let v = if dn.abs() > 1.0 { (st.mola.velocity * dv / dn).clamp(-2.0, 8.0) } else { 0.0 };
+    st.de = agora;
+    st.mola = comum::liquido::Spring::new(0.0);
+    st.mola.velocity = v;
+    if troca {
+        st.cont = comum::liquido::Spring::new(0.0);
+        st.cont.velocity = v.max(0.0);
+    }
+}
+/// um quadro das molas da forma e do conteúdo; true enquanto se mexem. Reduzir Movimento: a forma vai direto e o
+/// conteúdo só cruza (200 ms)
+fn mola_passo(now: f64, dt_ms: f32) -> bool {
+    let st = s();
+    let mut mexe = false;
+    if anim::reduce_motion() {
+        st.mola = comum::liquido::Spring::new(1.0);
+        let c = ((now - st.mode_at) / 200.0).clamp(0.0, 1.0) as f32;
+        st.cont = comum::liquido::Spring::new(c);
+        mexe |= c < 1.0;
+    } else {
+        let dt = dt_ms * anim::rapidez() / 1000.0;
+        let tu = ilha_mola();
+        mexe |= st.mola.step_within(1.0, tu, dt, 0.0005);
+        mexe |= st.cont.step_within(1.0, tu, dt, 0.0005);
+    }
+    forma_da_mola();
+    mexe
+}
+/// w/h/rt/rb.x a partir do progresso da mola (de `de` até o alvo)
+fn forma_da_mola() {
+    let st = s();
+    let p = st.mola.value;
+    let lerp = |a: f32, b: f32| a + (b - a) * p;
+    st.w.x = lerp(st.de.w, st.w.t);
+    st.h.x = lerp(st.de.h, st.h.t).max(1.0);
+    st.rt.x = lerp(st.de.rt, st.rt.t).max(0.0);
+    st.rb.x = lerp(st.de.rb, st.rb.t).max(0.0);
+}
+/// modo foto (--ilha-progresso=0..1): a troca aberta/fechada congelada nesse ponto da mola (forma e conteúdo), para
+/// conferir a animação quadro a quadro sem abrir o Shell
+static FOTO_PROGRESSO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+pub fn foto_progresso(p: Option<f32>) {
+    FOTO_PROGRESSO.store(p.map(|v| v.to_bits()).unwrap_or(u32::MAX), Ordering::Relaxed);
+}
+/// o conteúdo de um modo com opacidade, escala (em volta do centro do conteúdo) e desfoque (pt); desfocado, passa por
+/// uma CommandList com o GaussianBlur, como o menu da ilha compacta
+unsafe fn conteudo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, base: &comum::windows::Foundation::Numerics::Matrix3x2, m: Mode, op: f32, k: f32, blur: f32, tm: f64) {
+    if op <= 0.01 || m == Mode::Hidden {
+        return;
+    }
+    let b = box_of(m);
+    let c = pt((b.left + b.right) / 2.0, (b.top + b.bottom) / 2.0);
+    let xf = mat::mul(&mat::scale(k, k, c.x, c.y), base);
+    if blur > 0.25 {
+        if let Ok(dev) = dc.GetDevice() {
+            if let (Ok(dc2), Ok(cl)) = (dev.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE), dc.CreateCommandList()) {
+                if let Ok(br2) = dc2.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, 1.0), None) {
+                    let (mut dx, mut dy) = (96.0f32, 96.0f32);
+                    dc.GetDpi(&mut dx, &mut dy);
+                    dc2.SetDpi(dx, dy);
+                    dc2.SetTarget(&cl);
+                    dc2.BeginDraw();
+                    dc2.SetTransform(&xf);
+                    draw_content(&dc2, &br2, m, tm);
+                    let _ = dc2.EndDraw(None, None);
+                    let _ = cl.Close();
+                    if let Ok(fx) = dc.CreateEffect(&CLSID_D2D1GaussianBlur) {
+                        fx.SetInput(0, &cl, true);
+                        let esc = if base.M11 > 0.0 { base.M11 } else { 1.0 };
+                        let sigma = blur * 0.5 * esc;
+                        let _ = fx.SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, D2D1_PROPERTY_TYPE_FLOAT, &sigma.to_le_bytes());
+                        let _ = fx.SetValue(D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &(D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32).to_le_bytes());
+                        if let Ok(out) = fx.GetOutput() {
+                            layer_op(dc, op, None, None, INF);
+                            dc.SetTransform(&mat::ident());
+                            dc.DrawImage(&out, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                            dc.SetTransform(base);
+                            dc.PopLayer();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dc.SetTransform(&xf);
+    let camada = op < 0.999;
+    if camada {
+        layer_op(dc, op, None, None, INF);
+    }
+    draw_content(dc, br, m, tm);
+    if camada {
+        dc.PopLayer();
+    }
+    dc.SetTransform(base);
+}
 fn shape_rect() -> RectF {
     let st = s();
-    let (mut w, mut h, top) = (st.w.x.max(1.0), st.h.x.max(1.0), top_off());
-    if comum::liquido::ligado() && !anim::reduce_motion() {
-        // o estique do rust-glass: amount × tanh(aceleração / at), a largura cresce e a altura cede (área igual)
-        let f = comum::liquido::ThumbFlex::THUMB;
-        let k = 1.0 + f.amount * ((st.estica.velocity / 1000.0) / (f.at * (h / 24.0).clamp(1.0, 3.0))).tanh();
-        w *= k;
-        h /= k;
-    }
+    // a forma é só a mola (sem o estique do rust-glass: a ilha é um objeto preto sólido, não vidro)
+    let (w, h, top) = (st.w.x.max(1.0), st.h.x.max(1.0), top_off());
     rf((wmax() - w) / 2.0, top, (wmax() + w) / 2.0, top + h)
 }
 /// o recorte da janela para a forma atual (px da janela)
@@ -8377,16 +8560,19 @@ unsafe fn dupla_pinta(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, p: Rec
         br.SetColor(&tinta(&col(0.0, 0.0, 0.0, alpha)));
         dc.FillGeometry(&g, br, None);
     }
-    // o conteúdo aparece quando a gota já saiu: o timer (com a música na ilha) ou a capa (com o timer na ilha)
-    let k = comum::liquido::smoothstep(0.35, 0.85, d) * alpha;
+    // o conteúdo da gota segue a regra da ilha: saindo, aparece nos últimos 60 % do caminho; voltando, some no primeiro
+    // quarto. O timer (com a música na ilha) ou a capa (com o timer na ilha)
+    let k = if st.dupla_alvo > 0.5 { entra_op(d) } else { 1.0 - sai_k(1.0 - d) } * alpha;
     if k > 0.01 {
+        layer_op(dc, k, None, None, INF);
         if st.mode == Mode::Media {
-            br.SetColor(&tinta(&Cor { a: k, ..ORANGE }));
+            br.SetColor(&tinta(&ORANGE));
             ring(dc, br, c, r * 0.62, if st.t_total > 0.0 { (timer_left() / st.t_total) as f32 } else { 0.0 }, 1.6);
         } else {
             let a = r * 0.66;
             draw_art(dc, br, rf(c.x - a, c.y - a, c.x + a, c.y + a), a * 0.5);
         }
+        dc.PopLayer();
     }
 }
 fn rgn_alvo() -> RECT {
@@ -8417,7 +8603,13 @@ fn set_region() {
         SetWindowRgn(st.wnd, CreateRectRgn(r.left, r.top, r.right, r.bottom), false);
     }
 }
+/// (medido: um desenho da Ilha que passa de 8 ms vai para o log, "lento: ilha: paint")
 fn paint() {
+    let t0 = anim::now();
+    paint_cru();
+    anim::lento("ilha: paint", t0);
+}
+fn paint_cru() {
     let st = s();
     if (st.wnd.0.is_null() && st.foto.is_none()) || !st.shown {
         return;
@@ -8452,6 +8644,17 @@ fn paint() {
     };
     st.ultimo_w = st.s.w;
     st.ultimo_h = st.s.h;
+    // a forma crescendo: o recorte da janela abre ANTES de mostrar o quadro (a união do velho com o novo), senão o quadro
+    // novo, maior, aparecia um instante dentro do recorte do quadro anterior e as bordas eram comidas; depois do quadro, o
+    // recorte assenta no novo (set_region), o que também fecha a sobra quando a forma encolhe
+    let r0 = st.rgn;
+    if st.foto.is_none() && alvo.right > alvo.left && r0.right > r0.left && (alvo.left < r0.left || alvo.top < r0.top || alvo.right > r0.right || alvo.bottom > r0.bottom) {
+        let u = RECT { left: alvo.left.min(r0.left), top: alvo.top.min(r0.top), right: alvo.right.max(r0.right), bottom: alvo.bottom.max(r0.bottom) };
+        st.rgn = u;
+        unsafe {
+            SetWindowRgn(st.wnd, CreateRectRgn(u.left, u.top, u.right, u.bottom), false);
+        }
+    }
     ui::gpu_end_sujo(&mut st.s, sujo);
     set_region();
     vidro_pinta();
@@ -8482,9 +8685,11 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
             dc.SetTransform(&base);
         }
     }
-    if pill && alpha > 0.01 {
-        // sombra suave em volta da pílula; no Leopard, a do HUD, mais forte
-        let kk = if st.theme == Theme::Leopard { 1.6 } else { 1.0 };
+    // 18/12/2026 ("deixe apenas tudo preto"): a pílula é só preto, como a Dynamic Island do iPhone: sem sombra, sem
+    // contorno claro e sem o aro do vidro; a borda é a própria borda suavizada do corpo. O Leopard mantém o HUD dele
+    if pill && alpha > 0.01 && st.theme == Theme::Leopard {
+        // a sombra do HUD do Leopard
+        let kk = 1.6;
         for i in (1..=4).rev() {
             let e = i as f32 * 1.6;
             br.SetColor(&tinta(&col(0.0, 0.0, 0.0, 0.07 * kk * alpha * (5 - i) as f32 / 4.0)));
@@ -8571,37 +8776,28 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
             }
         }
     }
-    // conteúdo: o anterior some em 70 ms enquanto o novo já começa a aparecer
+    // conteúdo (18/12/2026, como no iPhone): montado no tamanho final e preso à forma, NUNCA escala com ela. O anterior
+    // some no primeiro quarto da mola (encolhe a 0,9 e desfoca); o novo aparece nos últimos 60 % (de 0,9 a 1, o
+    // desfoque sumindo). Os dois saem do mesmo progresso da forma (cont), então seguem juntos mesmo interrompidos
     let t = anim::now() - st.mode_at;
-    let layer = |m: Mode, a: f32, tm: f64| {
-        if a <= 0.01 || m == Mode::Hidden {
-            return;
+    let c = st.cont.value;
+    let reduz = anim::reduce_motion();
+    if st.prev != st.mode {
+        let k = sai_k(c);
+        let op = st.prev_op * (1.0 - k);
+        if reduz {
+            conteudo(dc, &br, &base, st.prev, op, 1.0, 0.0, 1e9);
+        } else {
+            conteudo(dc, &br, &base, st.prev, op, 1.0 - 0.1 * k, 8.0 * k, 1e9);
         }
-        let open = m == Mode::Open;
-        let k = if open { 1.0 } else { 0.92 + 0.08 * a };
-        let b = box_of(m);
-        dc.SetTransform(&mat::mul(&mat::scale(k, k, (b.left + b.right) / 2.0, b.top + if notch() { s().bar_pt / 2.0 } else { PILL_H / 2.0 }), &base));
-        if !open {
-            layer_op(dc, a, None, None, INF);
-        }
-        draw_content(dc, &br, m, tm);
-        if !open {
-            dc.PopLayer();
-        }
-        dc.SetTransform(&base);
-    };
-    if t < 70.0 {
-        layer(st.prev, 1.0 - (t / 70.0) as f32, 1e9);
     }
     st.hits.clear();
-    let delay = if st.mode == Mode::Open {
-        0.0
-    } else if matches!(st.prev, Mode::Open | Mode::Peek | Mode::Ia) {
-        110.0
+    let e = entra_op(c);
+    if reduz {
+        conteudo(dc, &br, &base, st.mode, e, 1.0, 0.0, t);
     } else {
-        40.0
-    };
-    layer(st.mode, anim::ease_out(((t - delay) / 200.0).clamp(0.0, 1.0) as f32), t);
+        conteudo(dc, &br, &base, st.mode, e, 0.9 + 0.1 * e, 8.0 * (1.0 - e), t);
+    }
     let line = if leo_notch { outline(p, st.rb.x.max(0.0)) } else { None };
     if let Some(l) = &line {
         br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.22)));
@@ -8613,14 +8809,11 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
         br.SetColor(&tinta(&col(0.0, 0.0, 0.0, 0.40 * alpha)));
         dc.DrawGeometry(l, &br, 1.0, None);
     }
-    if pill && alpha > 0.01 {
-        if glassy() {
-            liquid::rim(&rt, p, rad, true, if st.theme == Theme::Golden { 1.0 } else { 0.8 }, 0.35, -1.0, -1.0);
-        } else {
-            br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if st.theme == Theme::Leopard { 0.32 } else { 0.13 } * alpha)));
-            let r2 = (rad - 0.5).max(0.0);
-            dc.DrawRoundedRectangle(&comum::rr(rf(p.left + 0.5, p.top + 0.5, p.right - 0.5, p.bottom - 0.5), r2, r2), &br, 1.0, None);
-        }
+    if pill && alpha > 0.01 && st.theme == Theme::Leopard {
+        // o fio claro do HUD do Leopard
+        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.32 * alpha)));
+        let r2 = (rad - 0.5).max(0.0);
+        dc.DrawRoundedRectangle(&comum::rr(rf(p.left + 0.5, p.top + 0.5, p.right - 0.5, p.bottom - 0.5), r2, r2), &br, 1.0, None);
     }
     // Discord (3mk, 05/12/2026: "make the notch outlined with white line"): ilha_contorno, desligado por padrão. Um fio
     // de 1 px claro que segue a forma em todos os estados (a mesma geometria animada do corpo); no notch, sem a borda de
@@ -8639,34 +8832,15 @@ fn frame() {
     let now = anim::now();
     let dt = (now - st.frame_at).clamp(1.0, 50.0) as f32;
     st.frame_at = now;
-    // abrindo: a mola com um pulinho; fechando: sem quicar; troca de atividade fechada: firme
-    // (01/12/2026: "mais bouncy, com molas") abrir quica mais; fechar dá um tiquinho de quique; o resto, leve
-    let (mut resp, mut damp) = match st.spring_kind {
-        1 => (0.5, 0.64),
-        2 => (0.42, 0.86),
-        _ => (0.36, 0.72),
-    };
-    if st.theme == Theme::Leopard {
-        resp = if st.spring_kind == 1 { 0.36 } else { 0.32 };
-        damp = 1.0;
-    }
+    let mut moving = mola_passo(now, dt);
+    // a segunda atividade (gota ao lado): música tocando com o timer correndo, a ilha fechada. Sai da pílula na mola
+    // dela (como no iOS) e o conteúdo dela segue a regra de aparecer/sumir da ilha
+    st.dupla_alvo = (comum::liquido::ligado() && matches!(st.mode, Mode::Media | Mode::Timer) && st.t_run && st.m.has) as u32 as f32;
     if anim::reduce_motion() {
-        resp = 0.2;
-        damp = 1.0;
-    }
-    let mut moving = false;
-    moving |= st.w.step(dt, resp, damp, 0.05);
-    // a segunda atividade (gota ao lado): música tocando com o timer correndo, a ilha fechada
-    let dupla_alvo = (comum::liquido::ligado() && matches!(st.mode, Mode::Media | Mode::Timer) && st.t_run && st.m.has) as u32 as f32;
-    moving |= st.dupla.step(dupla_alvo, comum::liquido::tuning(comum::liquido::Tuning::new(0.40, 0.72)), dt / 1000.0);
-    if comum::liquido::ligado() && !anim::reduce_motion() {
-        moving |= st.estica.step_within(st.w.v, comum::liquido::ThumbFlex::THUMB.chase, dt / 1000.0, 0.5);
+        st.dupla = comum::liquido::Spring::new(st.dupla_alvo);
     } else {
-        st.estica = comum::liquido::Spring::new(0.0);
+        moving |= st.dupla.step(st.dupla_alvo, ILHA_MOLA, dt * anim::rapidez() / 1000.0);
     }
-    moving |= st.h.step(dt, resp, damp, 0.05);
-    moving |= st.rt.step(dt, resp, damp, 0.05);
-    moving |= st.rb.step(dt, resp, damp, 0.05);
     // saindo por cima, some um pouco depois de subir; voltando, desce com um quique leve
     let saindo = st.sobe.t > 0.5;
     moving |= st.a.step(dt, if saindo { 0.34 } else { 0.25 }, 1.0, 0.004);
@@ -9141,7 +9315,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                         sub: full.rsplit('\\').next().unwrap_or(&full).to_string(),
                         glyph: 0xE896,
                         color: col(0.35, 0.65, 1.0, 1.0),
-                        click: Some(Box::new(move || shell::abrir(Some("open"), "explorer.exe", &format!("/select,\"{f2}\""), "", SW_SHOWNORMAL))),
+                        click: Some(Box::new(move || {
+                            comum::mostrar_no_finder(&f2);
+                        })),
                         ola: false,
                     },
                     4000,
@@ -10503,6 +10679,10 @@ fn hide_now() {
     st.h = Spr { x: z.h, v: 0.0, t: z.h };
     st.rt = Spr { x: z.rt, v: 0.0, t: z.rt };
     st.rb = Spr { x: z.rb, v: 0.0, t: z.rb };
+    st.de = z;
+    st.mola = comum::liquido::Spring::new(1.0);
+    st.cont = comum::liquido::Spring::new(1.0);
+    st.prev_op = 0.0;
     st.a = Spr::default();
     st.vid = Spr::default();
     st.sobe = Spr::default();
@@ -10809,10 +10989,28 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
     st.h = Spr { x: z.h, v: 0.0, t: z.h };
     st.rt = Spr { x: z.rt, v: 0.0, t: z.rt };
     st.rb = Spr { x: z.rb, v: 0.0, t: z.rb };
+    st.de = z;
+    st.mola = comum::liquido::Spring::new(1.0);
+    st.cont = comum::liquido::Spring::new(1.0);
+    st.prev_op = 0.0;
     st.a = Spr { x: 1.0, v: 0.0, t: 1.0 };
     let g = vidro_alvo();
     st.vid = Spr { x: g, v: 0.0, t: g };
     st.shown = st.mode != Mode::Hidden;
+    let fp = FOTO_PROGRESSO.load(Ordering::Relaxed);
+    if fp != u32::MAX {
+        // de onde vem: o mesmo estado com a ilha aberta/fechada ao contrário
+        let p = f32::from_bits(fp);
+        st.open_on = !st.open_on;
+        let origem = want();
+        st.open_on = !st.open_on;
+        st.prev = origem;
+        st.prev_op = 1.0;
+        st.de = size_of(origem);
+        st.mola = comum::liquido::Spring::new(p);
+        st.cont = comum::liquido::Spring::new(p);
+        forma_da_mola();
+    }
     paint();
 }
 

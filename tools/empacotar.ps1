@@ -32,6 +32,14 @@ if (Test-Path "$bin\WacOSTroca.exe") { $progs += 'WacOSTroca.exe' }  # BETA-TEST
 foreach ($p in $progs) {
     if (Test-Path "$bin\$p") { Copy-Item "$bin\$p" "$pkg\bin\$p" } else { Write-Host "faltando: bin\$p" }
 }
+# -Bin (Rust, build-72): o build-rust.ps1 já decide quais apps entram (o -SemSafari tira o Safari); vão todos os
+# WacOS*.exe de lá (o Photo Booth e os próximos apps sem precisar desta lista) e os papéis de parede dinâmicos (bin\papeis)
+if ($Bin) {
+    Get-ChildItem $bin -Filter 'WacOS*.exe' | Where-Object { $_.Name -notin 'WacOSSetup.exe', 'WacOSTroca.exe' -and -not (Test-Path "$pkg\bin\$($_.Name)") } |
+        ForEach-Object { Copy-Item $_.FullName "$pkg\bin\$($_.Name)"; Write-Host "app: $($_.Name)" }
+    if (Test-Path "$bin\papeis") { robocopy "$bin\papeis" "$pkg\bin\papeis" /E /NFL /NDL /NJH /NJS /NP | Out-Null }
+}
+$rustDist = if ($Bin) { Split-Path $bin -Parent } else { $null }
 
 # a tela de bloqueio do Mac (AuthUX), experimental: os scripts dela instalam e desinstalam com administrador
 if (-not $AuthUX) { $AuthUX = @((Join-Path $env:USERPROFILE 'Documents\AuthUX\dist-wacos'), (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'AuthUX\dist-wacos')) | Where-Object { Test-Path (Join-Path $_ 'instalar.ps1') } | Select-Object -First 1 }  # Documentos pode estar no OneDrive
@@ -54,11 +62,15 @@ if (-not $SemSistema) {
 }
 
 # ícones e sons (a pasta inteira de cada, com icones\leopard: o tema Mac OS X Leopard saiu em 20/11/2026)
+# com -Bin vêm da saída do build-rust.ps1 (já junta os do repositório: Photo Booth, System 1...); sem os .svg dos
+# SF Symbols da Apple (icones\simbolos) e sem cópias temporárias
 foreach ($pasta in 'icones', 'sons') {
-    if (Test-Path "$root\$pasta") { robocopy "$root\$pasta" "$pkg\$pasta" /E /NFL /NDL /NJH /NJS /NP | Out-Null }
+    $orig = if ($rustDist -and (Test-Path "$rustDist\$pasta")) { "$rustDist\$pasta" } else { "$root\$pasta" }
+    if (Test-Path $orig) { robocopy $orig "$pkg\$pasta" /E /XD simbolos /XF *.tmp /NFL /NDL /NJH /NJS /NP | Out-Null }
 }
 # o cursor do tema Leopard (o Shell aplica ao entrar no tema e devolve o anterior ao sair: ponteiro::TemaLeopard)
-if (Test-Path "$root\cursor\Leopard") { robocopy "$root\cursor\Leopard" "$pkg\cursor-leopard\Leopard" /E /NFL /NDL /NJH /NJS /NP | Out-Null }
+$curLeo = if ($rustDist -and (Test-Path "$rustDist\cursor-leopard\Leopard")) { "$rustDist\cursor-leopard\Leopard" } else { "$root\cursor\Leopard" }
+if (Test-Path $curLeo) { robocopy $curLeo "$pkg\cursor-leopard\Leopard" /E /NFL /NDL /NJH /NJS /NP | Out-Null }
 
 # fontes SF instaladas neste PC (por usuário e do sistema)
 if (-not $Atualizacao) {

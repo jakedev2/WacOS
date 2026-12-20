@@ -63,7 +63,7 @@ pub fn load_favorites() {
         }
     }
     let home = known_folder(&FOLDERID_Profile);
-    if !home.is_empty() {
+    if !home.is_empty() && !crate::foto_exemplo() {
         s().favs.push(Fav { label: file_name(&home), path: home, glyph: 0xE80F });
     }
 }
@@ -238,7 +238,9 @@ pub fn rebuild_sidebar_from_cache() {
     if !s().tahoe && crate::leopard_theme() {
         // Leopard: FAVORITOS, DISPOSITIVOS, COMPARTILHADO e BUSCAR POR (o do Finder do 10.5), sem Etiquetas
         favs(&mut out);
-        drives(&mut out, &tr("Dispositivos"), &clouds, &net_hood, sync_names);
+        if !crate::foto_exemplo() {
+            drives(&mut out, &tr("Dispositivos"), &clouds, &net_hood, sync_names);
+        }
         if !clouds.is_empty() {
             out.push(side(&tr("Compartilhado"), "", 0, true));
             for (l, p, c) in &clouds {
@@ -261,7 +263,7 @@ pub fn rebuild_sidebar_from_cache() {
                 out.push(cloud_side(l, p, *c));
             }
         }
-        if s().side_drives {
+        if s().side_drives && !crate::foto_exemplo() {
             drives(&mut out, &tr("Locais"), &clouds, &net_hood, sync_names);
         }
         if s().side_tags {
@@ -298,8 +300,8 @@ pub fn rebuild_sidebar_from_cache() {
 }
 pub fn build_sidebar() {
     if crate::modo_foto() || s().hwnd.0.is_null() {
-        s().side_clouds_cache = pastas_nuvem();
-        s().side_nethood_cache = read_nethood_links();
+        s().side_clouds_cache = if crate::foto_exemplo() { Vec::new() } else { pastas_nuvem() };
+        s().side_nethood_cache = if crate::foto_exemplo() { Vec::new() } else { read_nethood_links() };
         rebuild_sidebar_from_cache();
         return;
     }

@@ -794,7 +794,7 @@ unsafe fn glass_rect(dc: &ID2D1DeviceContext, r: RectF, radius: f32, tint: Cor, 
     let k = sc();
     // "Animações líquidas": o vidro do cartão apertado incha e estica para o dedo junto com a luz do cartão (o mesmo
     // toque do draw_card: a mesma chave pelo retângulo)
-    let r = if comum::liquido::ligado() && st.foto.is_none() {
+    let r = if comum::liquido::em_tudo() && st.foto.is_none() {
         let rt_: ID2D1RenderTarget = dc.cast().unwrap();
         comum::kit::aperto_em_vidro(&rt_, r).map(|x| x.0).unwrap_or(r)
     } else {
@@ -1432,6 +1432,7 @@ fn sync(els: &[El]) {
     st.snap = false;
 }
 fn step(s: &mut Spring1, target: f32, dt: f32) -> bool {
+    let dt = dt * crate::anim::rapidez(); // a velocidade das animações
     let w_ = 2.0 * std::f32::consts::PI / 0.38;
     let acc = -w_ * w_ * (s.x - target) - 2.0 * w_ * s.v;
     s.v += acc * dt;
@@ -2296,7 +2297,7 @@ fn frame() {
     let slide_busy;
     // Tahoe (seção 53): abre deslizando em ~0,30 s (out-expo) e fecha em ~0,20 s; Reduzir Movimento: na hora
     let th = liquid::on();
-    if th && comum::liquido::ligado() && !anim::reduce_motion() {
+    if comum::liquido::em_tudo() && !anim::reduce_motion() {
         // o painel entra na mola de posição do popup (0,36 / 0,80) e sai na de fechar (0,30 / 0,95)
         if !st.liq_vivo {
             st.liq_slide = comum::liquido::Spring::new(st.slide);
@@ -3379,7 +3380,8 @@ fn rep_focar(h: HWND, i: usize) {
     }
     banner_paint();
 }
-/// Responder: o Windows não entrega a resposta ao app que mandou o toast, então o texto vai para a
+/// Responder: o texto vai para o campo do toast do Windows (que está fora da tela) e o botão de enviar dele é
+/// apertado (toast_resposta.rs): o app recebe a resposta de verdade. Se o toast já sumiu, como antes: o texto vai para a
 /// área de transferência, o app abre e a notificação sai (igual a um clique nela)
 fn rep_enviar(i: usize) {
     let texto = n().rep_text.trim().to_string();
@@ -3387,13 +3389,22 @@ fn rep_enviar(i: usize) {
         return;
     }
     let nt = n().bans[i].n.clone();
-    let owner = n().bwnd;
+    let toast = n().toast.0 as isize;
     rep_cancel();
-    comum::util::clipboard_set_text(owner, &texto);
     banner_out(i);
-    if open_app(&nt) {
-        remove_ids(&[nt.id]);
-    }
+    std::thread::spawn(move || {
+        let ok = crate::toast_resposta::responder(toast, &nt.title, &texto);
+        shell::na_interface(Box::new(move || {
+            if ok {
+                remove_ids(&[nt.id]);
+                return;
+            }
+            comum::util::clipboard_set_text(n().bwnd, &texto);
+            if open_app(&nt) {
+                remove_ids(&[nt.id]);
+            }
+        }));
+    });
 }
 
 unsafe extern "system" fn banner_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {

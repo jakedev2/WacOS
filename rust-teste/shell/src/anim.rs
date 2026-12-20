@@ -28,15 +28,50 @@ pub fn velocidade() -> f32 {
     if reduce_motion() {
         return 1.0;
     }
-    crate::shell::setting("anim_velocidade", "100").trim().parse::<f32>().map(|v| (v / 100.0).clamp(0.5, 2.0)).unwrap_or(1.0)
+    // agora a fração da DURAÇÃO a partir da "Velocidade das animações" (animacoes_velocidade, 0,5× a 2×; lê o
+    // anim_velocidade antigo se o novo não existe): 2× = metade do tempo
+    1.0 / comum::liquido::velocidade()
+}
+/// a "Velocidade das animações" (0,5 a 2; 1 com Reduzir movimento, que já não anima)
+pub fn rapidez() -> f32 {
+    if reduce_motion() {
+        1.0
+    } else {
+        comum::liquido::velocidade()
+    }
 }
 /// opt-in (animacao_molas=1): Dock magnification and auto-hide follow an interruptible spring, and wheel scrolling in
 /// the Widgets gallery glides with momentum. Off: the original exponential ease, linear reveal and direct scrolling.
 pub fn springs_on() -> bool {
     // "Animações líquidas" também liga as molas (o Dock ampliando e escondendo, a rolagem das Widgets)
-    crate::shell::setting("animacao_molas", "0") == "1" || comum::liquido::ligado()
+    crate::shell::setting("animacao_molas", "0") == "1" || comum::liquido::em_tudo()
 }
 
+/// diagnóstico dos trancos: `nome` levou mais de 8 ms desde `t0` (anim::now) → uma linha no log (as 40 primeiras de
+/// cada nome, depois uma a cada 50)
+pub fn lento(nome: &'static str, t0: f64) {
+    let ms = now() - t0;
+    if ms <= 8.0 {
+        return;
+    }
+    static CONTA: std::sync::Mutex<Vec<(&'static str, u32)>> = std::sync::Mutex::new(Vec::new());
+    let n = {
+        let mut v = CONTA.lock().unwrap_or_else(|e| e.into_inner());
+        match v.iter_mut().find(|x| x.0 == nome) {
+            Some(x) => {
+                x.1 += 1;
+                x.1
+            }
+            None => {
+                v.push((nome, 1));
+                1
+            }
+        }
+    };
+    if n <= 40 || n % 50 == 0 {
+        crate::log!("lento: {nome} levou {ms:.1} ms");
+    }
+}
 /// ms, QueryPerformanceCounter
 pub fn now() -> f64 {
     unsafe {
@@ -106,7 +141,12 @@ pub fn ease_out(t: f32) -> f32 {
     bezier(t, 0.0, 0.0, 0.58, 1.0)
 }
 /// Mola partindo de 0 e indo a 1. response: período sem amortecimento (s); damping: 1 = sem quique, < 1 = quica.
+/// `t_sec` é o tempo de verdade: a "Velocidade das animações" entra aqui (o mesmo quique, mais rápido ou mais lento)
 pub fn spring(t_sec: f32, response: f32, damping: f32) -> f32 {
+    spring_cru(t_sec * rapidez(), response, damping)
+}
+/// a mola sem a velocidade das animações (quem já escalou o tempo)
+pub fn spring_cru(t_sec: f32, response: f32, damping: f32) -> f32 {
     if t_sec <= 0.0 {
         return 0.0;
     }
@@ -141,6 +181,7 @@ impl Default for Panel {
 }
 /// Tahoe (gravado no macOS 26): fade de ~80 ms e cresce de 98 % a 100 % numa curva out-expo até ~300 ms
 pub fn panel_in(ms: f64) -> Panel {
+    let ms = ms * rapidez() as f64; // a velocidade das animações
     let t = (ms / 1000.0) as f32;
     let mut p = Panel::default();
     if reduce_motion() {
@@ -153,11 +194,12 @@ pub fn panel_in(ms: f64) -> Panel {
         return p;
     }
     p.fade = ease((t / 0.18).min(1.0));
-    p.scale = 0.96 + 0.04 * spring(t, 0.30, 0.78);
+    p.scale = 0.96 + 0.04 * spring_cru(t, 0.30, 0.78);
     p.done = ms >= 520.0;
     p
 }
 pub fn panel_out(ms: f64) -> Panel {
+    let ms = ms * rapidez() as f64;
     if reduce_motion() {
         // fade curto, sem encolher
         let u = (ms / 120.0).min(1.0) as f32;
@@ -174,6 +216,7 @@ pub fn panel_out(ms: f64) -> Panel {
 }
 /// Central de Controle do Tahoe: nasce com ~95 % da largura e cresce em ~100 ms; módulos com fade de ~250 ms
 pub fn cc_in(ms: f64) -> Panel {
+    let ms = ms * rapidez() as f64;
     let t = (ms / 1000.0) as f32;
     Panel {
         fade: ease_out((t / 0.25).min(1.0)),
@@ -183,6 +226,7 @@ pub fn cc_in(ms: f64) -> Panel {
 }
 /// fechando: fade de ~220 ms na curva do sistema (era linear), encolhendo para ~88 %; Reduzir movimento: fade de 150 ms
 pub fn cc_out(ms: f64) -> Panel {
+    let ms = ms * rapidez() as f64;
     let d = if reduce_motion() { 150.0 } else { 220.0 };
     let u = (ms / d).min(1.0) as f32;
     Panel { fade: 1.0 - ease(u), scale: if reduce_motion() { 1.0 } else { 1.0 - 0.12 * ease_in_out(u) }, done: ms >= d }
@@ -196,23 +240,24 @@ pub fn de_onde_estava(saida: Panel, de: Panel) -> Panel {
 /// inteiro na mola do tamanho (0,40 s, 0,72: passa um pouco e volta), com a presença na mola 0,30 / 1,0; fecha nas
 /// molas 0,30 / 0,95 e 0,24 / 1,0
 fn liq_painel() -> bool {
-    comum::liquido::ligado() && !reduce_motion() && crate::liquid::on()
+    // as molas valem em todos os temas (Sequoia, Leopard...); o System 1 já tem o reduce_motion
+    comum::liquido::ligado() && !reduce_motion()
 }
 const LIQ_ORIGEM: f32 = 0.10;
 fn liq_in(ms: f64) -> Panel {
     static FIM: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    let fim = *FIM.get_or_init(|| spring_duration(0.40, 0.72).max(spring_duration(0.30, 1.0)));
-    let t = (ms / 1000.0) as f32;
-    let tam = spring(t, 0.40, 0.72);
-    let pres = spring(t, 0.30, 1.0);
+    let fim = *FIM.get_or_init(|| spring_duration_cru(0.40, 0.72).max(spring_duration_cru(0.30, 1.0)));
+    let t = (ms / 1000.0) as f32 * rapidez();
+    let tam = spring_cru(t, 0.40, 0.72);
+    let pres = spring_cru(t, 0.30, 1.0);
     Panel { fade: comum::liquido::popup_presence(pres), scale: LIQ_ORIGEM + (1.0 - LIQ_ORIGEM) * tam, done: t >= fim }
 }
 fn liq_out(ms: f64) -> Panel {
     static FIM: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    let fim = *FIM.get_or_init(|| spring_duration(0.30, 0.95).min(0.6));
-    let t = (ms / 1000.0) as f32;
-    let tam = 1.0 - spring(t, 0.30, 0.95);
-    let pres = 1.0 - spring(t, 0.24, 1.0);
+    let fim = *FIM.get_or_init(|| spring_duration_cru(0.30, 0.95).min(0.6));
+    let t = (ms / 1000.0) as f32 * rapidez();
+    let tam = 1.0 - spring_cru(t, 0.30, 0.95);
+    let pres = 1.0 - spring_cru(t, 0.24, 1.0);
     let fade = comum::liquido::popup_presence(pres);
     Panel { fade, scale: LIQ_ORIGEM + (1.0 - LIQ_ORIGEM) * tam.max(0.0), done: t >= fim || fade < 0.004 }
 }
@@ -265,13 +310,17 @@ pub fn painel_cc(aberto: bool, aberto_em: f64, fechado_em: f64, agora: f64) -> P
     de_onde_estava(cc_out(agora - fechado_em), de)
 }
 /// quanto tempo a mola leva para assentar (|1 - x| < 0,1%)
+/// (em segundos de verdade: com a velocidade das animações)
 pub fn spring_duration(response: f32, damping: f32) -> f32 {
+    spring_duration_cru(response, damping) / rapidez()
+}
+fn spring_duration_cru(response: f32, damping: f32) -> f32 {
     let mut t = 0.05f32;
     while t < 4.0 {
         let mut settled = true;
         let mut u = t;
         while u < t + 0.3 {
-            if (1.0 - spring(u, response, damping)).abs() > 0.001 {
+            if (1.0 - spring_cru(u, response, damping)).abs() > 0.001 {
                 settled = false;
                 break;
             }
@@ -321,6 +370,7 @@ impl Spring {
         self.velocity = 0.0;
     }
     pub fn step(&mut self, dt: f32) -> f32 {
+        let dt = dt * rapidez(); // a velocidade das animações
         if !self.target.is_finite() {
             self.snap(0.0);
             return 0.0;

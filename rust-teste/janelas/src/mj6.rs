@@ -443,6 +443,12 @@ unsafe extern "system" fn cbt_proc(code: i32, w_: WPARAM, l: LPARAM) -> LRESULT 
             {
                 notify_minimize(h);
             }
+            // maximizar ou restaurar de maximizada: o zoom do Mac, animado pelo Shell
+            let maximiza = cmd == SW_MAXIMIZE.0;
+            let restaura = cmd == SW_RESTORE.0 || cmd == SW_SHOWNORMAL.0;
+            if maximiza || restaura {
+                maximizar_animado(h, maximiza);
+            }
         }
         CallNextHookEx(None, code, w_, l)
     })
@@ -504,6 +510,12 @@ pub unsafe extern "system" fn GetMsgProc(code: i32, w_: WPARAM, l: LPARAM) -> LR
             let msg = &*(l.0 as *const MSG);
             if msg.message == opened && opened != 0 && !msg.hwnd.0.is_null() {
                 open_reveal(msg.hwnd);
+            }
+            // fim do maximizar/restaurar do gancho (maximizar_animado): a janela pode não ter a nossa subclasse
+            let mostrar = reg_static("MacJanelaMostrar", &MSG_SHOW);
+            if msg.message == mostrar && mostrar != 0 && !msg.hwnd.0.is_null() && !GetPropW(msg.hwnd, PROP_MAX_ANIM).0.is_null() {
+                zoom_show(msg.hwnd);
+                (*(l.0 as *mut MSG)).message = WM_NULL;
             }
             if msg.message == WM_NCLBUTTONDOWN && msg.wParam.0 as u32 == HTCAPTION && !msg.hwnd.0.is_null() && !G_FORA.load(Ordering::SeqCst) && arrasta_maximizada(msg.hwnd, POINT { x: get_x_lparam(msg.lParam), y: get_y_lparam(msg.lParam) }) {
                 (*(l.0 as *mut MSG)).message = WM_NULL; // o arrasto já aconteceu

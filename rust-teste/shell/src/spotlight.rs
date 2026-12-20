@@ -960,6 +960,7 @@ const OWN: &[(&str, &str, &str)] = &[
     (nomes::EXE_MAPS, "Mapas", "maps apple maps mapa rotas direcoes endereco gps satelite navegacao trajeto"),
     (nomes::EXE_CONTACTS, "Contatos", "contacts agenda telefones pessoas vcard"),
     (nomes::EXE_PHOTOS, "Fotos", "photos imagens galeria fotografias"),
+    (nomes::EXE_PHOTOBOOTH, "Photo Booth", "photo booth camera webcam selfie foto tirar video gravar"),
     (nomes::EXE_QUICKTIME, "QuickTime Player", "quicktime video filme player assistir mp4 mov"),
     (nomes::EXE_MUSIC, "Música", "music musicas player mp3 album artista tocar"),
     (nomes::EXE_TIMEMACHINE, "Time Machine", "backup historico de arquivos copia de seguranca restaurar"),
@@ -2550,11 +2551,15 @@ fn since() -> f32 {
 fn liq_gotas() -> bool {
     comum::liquido::ligado() && liquid::on() && !liquid::leopard() && backdrop::real()
 }
+/// a mola das gotas do SplitButton também nos temas sem o vidro (só o movimento; os círculos continuam os do tema)
+fn mola_gotas() -> bool {
+    liq_gotas() || (comum::liquido::em_tudo() && !anim::reduce_motion())
+}
 fn circ_e(i: i32) -> f32 {
     if !s().reveal {
         return 0.0;
     }
-    if liq_gotas() {
+    if mola_gotas() {
         // cada gota sai um pouco depois da anterior: mola 0,40 + 0,055 × i s, amortecimento 0,72 (SplitButton)
         let t = comum::liquido::tuning(comum::liquido::Tuning::new(0.40 + 0.055 * i as f32, 0.72));
         return anim::spring(since(), t.response, t.damping);
@@ -2569,7 +2574,7 @@ fn circ_e(i: i32) -> f32 {
     }
 }
 fn goo_animating() -> bool {
-    s().reveal && anim::now() - s().reveal_at < if liq_gotas() { 1400.0 } else { 650.0 }
+    s().reveal && anim::now() - s().reveal_at < if mola_gotas() { 1400.0 } else { 650.0 }
 }
 fn pill_w() -> f32 {
     let st = s();
@@ -2592,7 +2597,7 @@ fn circle_rect(i: i32) -> RectF {
 /// o círculo i agora (DIP): começa agrupado logo depois da ponta da cápsula (a gota), cresce e vai para o lugar
 fn circle_now(i: i32, cdx: f32) -> RectF {
     let fh = s().field_h;
-    if liq_gotas() {
+    if mola_gotas() {
         // SplitButton: a gota sai da ponta da cápsula com 45 % do tamanho e anda até o lugar (pode passar e voltar)
         let c = circle_rect(i);
         let t = circ_e(i);
@@ -3591,7 +3596,19 @@ fn step() -> bool {
             st.rola = None; // outra parte mexeu na rolagem (teclado, abrir, busca): ela vale
         } else {
             let mut v = st.scroll;
-            let anda = ease(&mut v, alvo, 0.06);
+            let anda = if comum::liquido::ligado() && !anim::reduce_motion() {
+                // "Animações líquidas": os resultados rolam numa mola do rust-glass que guarda a velocidade entre os
+                // cliques da roda (rolagem com inércia, interrompível)
+                thread_local!(static VEL: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) });
+                let mut m = comum::liquido::Spring::new(v);
+                m.velocity = VEL.with(|c| c.get());
+                let mexe = m.step_within(alvo, comum::liquido::Tuning::new(0.30, 1.0), dt.max(1.0 / 480.0), 0.05);
+                v = m.value;
+                VEL.with(|c| c.set(if mexe { m.velocity } else { 0.0 }));
+                mexe
+            } else {
+                ease(&mut v, alvo, 0.06)
+            };
             st.scroll = v;
             st.rola = if anda { Some((alvo, v)) } else { None };
             moving |= anda;
@@ -3824,7 +3841,7 @@ fn show_in_finder(path: &str) {
         shell::abrir(Some("open"), &a.launch, &format!("\"{path}\""), "", SW_SHOWNORMAL);
         return;
     }
-    shell::abrir(Some("open"), "explorer.exe", &format!("/select,\"{path}\""), "", SW_SHOWNORMAL);
+    comum::mostrar_no_finder(path);
 }
 fn copy_text(t: &str) {
     unsafe {

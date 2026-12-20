@@ -633,7 +633,20 @@ pub unsafe fn draw_quick_look(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1So
     let r = ql_panel();
     let now = GetTickCount();
     let foto = crate::modo_foto();
-    let mut ease = if s().ql_closing {
+    let liq = comum::liquido::em_tudo() && !comum::liquido::reduzir_movimento() && !foto;
+    let mut ease = if liq && s().ql_closing {
+        // "Animações líquidas": volta ao ícone na mola de fechar do popup do rust-glass (0,30 / 0,95)
+        let t = now.wrapping_sub(s().ql_closed_at) as f32 / 1000.0;
+        if t >= 0.45 {
+            s().ql = false;
+            s().ql_closing = false;
+            return;
+        }
+        1.0 - comum::liquido_mola(t, 0.30, 0.95)
+    } else if liq {
+        // abre do ícone na mola do popup (0,36 / 0,80: passa um pouco e assenta)
+        comum::liquido_mola(now.wrapping_sub(s().ql_opened_at) as f32 / 1000.0, 0.36, 0.80)
+    } else if s().ql_closing {
         // fechando: acelera de volta para o ícone
         let t = (now.wrapping_sub(s().ql_closed_at) as f32 / QL_CLOSE_MS).min(1.0);
         if t >= 1.0 {

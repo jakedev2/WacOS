@@ -196,6 +196,7 @@ try {
 } finally {
     if ($backup -and $restored -ne $false) { Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue }
 }
+Remove-Item "$dest\icones\simbolos" -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host "Programas copiados para $dest"
 
 # 1b. Instalação com o nome antigo (Sequoia Shell): a tarefa do login e o atalho passam para o WacOS e a pasta velha

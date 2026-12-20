@@ -81,7 +81,7 @@ pub fn step_spring(pos: f32, vel: f32, target: f32, dt: f32, omega: f32) -> (f32
         return (target, 0.0);
     }
     let dt = dt.clamp(0.0, 0.05);
-    if comum::liquido::ligado() && !crate::anim::reduce_motion() && omega > 0.0 {
+    if comum::liquido::em_tudo() && !crate::anim::reduce_motion() && omega > 0.0 {
         // "Animações líquidas": a mola do rust-glass com o mesmo período, amortecimento SMOOTH (0,86), herdando a
         // velocidade do dedo (deslizar entre Mesas, App Exposé, Mission Control)
         let mut m = comum::liquido::Spring::new(pos);

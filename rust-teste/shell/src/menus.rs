@@ -46,6 +46,8 @@ const WM_MENU_MOVE: u32 = WM_APP + 1;
 const WM_MENU_CLICK: u32 = WM_APP + 2;
 const WM_MENU_WHEEL: u32 = WM_APP + 3;
 const WM_MENU_SHOWNOW: u32 = WM_APP + 4;
+/// o quadro das molas dos menus, no ritmo da tela (ui::frame_clock; antes um timer de 16 ms que caía em 31)
+const WM_MENU_LIQ: u32 = WM_APP + 9;
 const WM_HOOK_ON: u32 = WM_USER + 1;
 const WM_HOOK_OFF: u32 = WM_USER + 2;
 // medidas do menu do macOS: linhas de 22, 5 de folga, texto a 21 da borda (espaço do ✓), destaque com 5 de margem
@@ -319,13 +321,33 @@ fn clean(t: &str) -> (String, String) {
     }
     (out, sc.to_string())
 }
+/// O menu do sistema (clique direito na barra de título, Alt+Espaço): Restaurar/Mover/Tamanho/Minimizar/Maximizar/Fechar
+/// com os nomes do menu Janela do Mac. Os itens ficam onde estão (a escolha e o teclado seguem a posição no nativo);
+/// só o texto muda. None = não é um comando do menu do sistema (item que o app pôs nele fica como veio)
+fn rotulo_sistema(id: u32) -> Option<(String, &'static str)> {
+    let (pt_, en, atalho) = match id & 0xFFF0 {
+        SC_RESTORE => ("Restaurar", "Restore", ""),
+        SC_MOVE => ("Mover", "Move", ""),
+        SC_SIZE => ("Redimensionar", "Resize", ""),
+        SC_MINIMIZE => ("Minimizar", "Minimize", ""),
+        SC_MAXIMIZE => ("Zoom", "Zoom", ""),
+        SC_CLOSE => ("Fechar Janela", "Close Window", "\u{2325}F4"),
+        _ => return None,
+    };
+    Some((comum::idioma::tr_pick(pt_, en), atalho))
+}
 fn read_items(l: &mut Level) {
     l.items.clear();
     unsafe {
         let n = GetMenuItemCount(l.menu);
+        // o menu do sistema: todos os comandos de janela que ele sempre tem (os IDs SC_*), não só um parecido
+        let sistema = {
+            let ids: Vec<u32> = (0..n.max(0)).map(|k| GetMenuItemID(l.menu, k)).collect();
+            [SC_MOVE, SC_MINIMIZE, SC_CLOSE].iter().all(|c| ids.iter().any(|&i| i & 0xFFF0 == *c && i != u32::MAX))
+        };
         for k in 0..n.max(0) as u32 {
             let mut buf = [0u16; 512];
-            let mut mi = MENUITEMINFOW { cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_FTYPE | MIIM_STATE | MIIM_SUBMENU | MIIM_STRING, dwTypeData: PWSTR(buf.as_mut_ptr()), cch: 511, ..Default::default() };
+            let mut mi = MENUITEMINFOW { cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_FTYPE | MIIM_STATE | MIIM_SUBMENU | MIIM_STRING | MIIM_ID, dwTypeData: PWSTR(buf.as_mut_ptr()), cch: 511, ..Default::default() };
             if GetMenuItemInfoW(l.menu, k, true, &mut mi).is_err() {
                 continue;
             }
@@ -341,6 +363,12 @@ fn read_items(l: &mut Level) {
                     continue; // desenhado pelo próprio programa, sem texto: fica de fora
                 }
                 (it.label, it.shortcut) = clean(&t);
+                if let Some((rot, atalho)) = rotulo_sistema(mi.wID).filter(|_| sistema && mi.hSubMenu.is_invalid()) {
+                    it.label = rot;
+                    if !atalho.is_empty() && !it.shortcut.is_empty() {
+                        it.shortcut = atalho.into(); // Alt+F4 no jeito do Mac
+                    }
+                }
                 it.disabled = mi.fState.0 & (MFS_DISABLED.0 | MFS_GRAYED.0) != 0;
                 it.checked = mi.fState.0 & MFS_CHECKED.0 != 0;
                 it.radio = mi.fType.0 & MFT_RADIOCHECK.0 != 0;
@@ -529,7 +557,10 @@ unsafe fn paint_on(l: &Level, rt: &ID2D1DeviceContext) {
         }
         if it.icon != 0 && !it.checked && cjk::icon_glyph_ok(ui::dw(), it.icon) {
             if let Some(fi) = &tf_icon {
-                rt.DrawText(&[it.icon], fi, &rf(13.0, it.r.top, 33.0, it.r.bottom), &br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                // o SF Symbol do macOS quando a SF Pro está no PC; senão o glifo da Segoe
+                if !comum::simbolo::segoe(&rt.cast().unwrap(), it.icon, (23.0, (it.r.top + it.r.bottom) / 2.0), 13.0, &br.cast().unwrap()) {
+                    rt.DrawText(&[it.icon], fi, &rf(13.0, it.r.top, 33.0, it.r.bottom), &br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                }
             }
         }
         rt.DrawText(&w(&it.label), &tf, &rf(l.text_l, it.r.top, l.w - TEXTR, it.r.bottom), &br, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
@@ -623,12 +654,13 @@ fn paint(l: &mut Level) {
         if mexe {
             l.morf = true;
             unsafe {
-                SetTimer(s().host, T_LIQ, 16, None);
+                crate::ui::frame_clock(s().host, WM_MENU_LIQ, true);
             }
         } else {
             l.hov_rel.parar();
         }
     }
+    let hpx = desce_sem_vidro(l, wpx, hpx);
     let Some(rt) = ui::gpu_begin(&mut l.s, wpx, hpx, l.scale) else { return };
     unsafe {
         match quadro {
@@ -686,6 +718,52 @@ fn paint(l: &mut Level) {
         }
     }
 }
+thread_local! {
+    /// menus sem o vidro: a altura mostrada de cada nível (por id) numa mola, e o relógio
+    static DESCE: std::cell::RefCell<std::collections::HashMap<u32, (comum::liquido::Spring, comum::liquido::Relogio)>> = Default::default();
+}
+/// "Animações líquidas" nos temas sem o vidro (Leopard, Clássico…): o menu desce do item que abriu numa mola do
+/// rust-glass (a de tamanho do popup, 0,40 / 0,72 — sem o material de vidro). A janela cresce de cima para baixo;
+/// devolve a altura em pixels a desenhar agora
+fn desce_sem_vidro(l: &mut Level, wpx: i32, hpx: i32) -> i32 {
+    if l.liq || l.glass || !comum::liquido::ligado() || crate::anim::reduce_motion() || l.wnd.0.is_null() {
+        return hpx;
+    }
+    if !l.native.0.is_null() && !DESCE.with(|d| d.borrow().contains_key(&l.id)) && comum::liquido::desligado_na_janela(l.native) {
+        return hpx; // o app dono na lista "Sem animações líquidas em…"
+    }
+    let (v, anda) = DESCE.with(|d| {
+        let mut d = d.borrow_mut();
+        if d.len() > 16 {
+            d.clear();
+        }
+        let e = d.entry(l.id).or_insert_with(|| (comum::liquido::Spring::new(0.12), Default::default()));
+        let dt = e.1.dt();
+        let anda = e.0.step_within(1.0, comum::liquido::tuning(comum::liquido::Tuning::new(0.40, 0.72)), dt, 0.002);
+        if !anda {
+            e.1.parar();
+        }
+        (e.0.value, anda)
+    });
+    let h = if anda { ((hpx as f32) * v.clamp(0.05, 1.0)).round().max(1.0) as i32 } else { hpx };
+    unsafe {
+        let mut wr = RECT::default();
+        let _ = GetWindowRect(l.wnd, &mut wr);
+        if wr.bottom - wr.top != h {
+            let _ = SetWindowPos(l.wnd, None, 0, 0, wpx, h, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
+            if !anda {
+                update_rects(); // tamanho final: o mouse volta a achar o menu inteiro
+            }
+        }
+        if anda {
+            l.morf = true;
+            crate::ui::frame_clock(s().host, WM_MENU_LIQ, true);
+        } else if !l.liq {
+            l.morf = false;
+        }
+    }
+    h
+}
 fn paint_idx(i: usize) {
     if let Some(l) = s().levels.get_mut(i) {
         paint(l);
@@ -722,6 +800,7 @@ fn update_rects() {
 }
 fn close_level(i: usize) {
     let mut l = s().levels.remove(i);
+    comum::liquido::esquecer_rolagem(&l.scroll);
     if l.glass && !l.back.0.is_null() {
         backdrop::detach(l.back);
     }
@@ -747,6 +826,7 @@ static MORRENDO: comum::Global<Vec<Box<Level>>> = comum::Global::new(Vec::new())
 unsafe extern "system" fn enterra(h: HWND, _: u32, id: usize, _: u32) {
     let _ = KillTimer(h, id);
     for mut l in std::mem::take(MORRENDO.get()) {
+        comum::liquido::esquecer_rolagem(&l.scroll);
         if l.glass && !l.back.0.is_null() {
             backdrop::detach(l.back);
         }
@@ -1019,10 +1099,19 @@ fn arrow_under(p: POINT) -> Option<(usize, f32)> {
 fn scroll_by(li: usize, dy: f32) {
     let l = &mut s().levels[li];
     let v = (l.scroll + dy).clamp(0.0, max_scroll(l));
-    if v == l.scroll {
+    if v == l.scroll && !comum::liquido::ligado() {
         return;
     }
-    l.scroll = v;
+    if comum::liquido::ligado() {
+        // "Animações líquidas": a rolagem do menu numa mola com elástico nas pontas (o nível é uma caixa: o campo não
+        // muda de lugar enquanto o menu existe)
+        let mx = max_scroll(l);
+        let wnd = l.wnd;
+        let campo: &'static mut f32 = unsafe { &mut *(&mut l.scroll as *mut f32) };
+        comum::liquido::rolar_campo(campo, dy, mx, wnd);
+    } else {
+        l.scroll = v;
+    }
     // submenus abertos a partir deste nível fecham (o item que os abriu saiu do lugar)
     while s().levels.len() > li + 1 {
         native_key(s().levels.last().unwrap().native, VK_LEFT);
@@ -1195,7 +1284,8 @@ fn open_level(native: HWND, menu: HMENU, nr: RECT) {
         let _ = DwmSetWindowAttribute(l.wnd, DWMWINDOWATTRIBUTE(34), &border as *const _ as *const _, 4);
         let glass = l.glass;
         let (wnd, back) = (l.wnd, l.back);
-        l.liq = glass && comum::liquido::ligado() && !crate::liquid::system1() && !crate::liquid::leopard();
+        // o app dono do menu na lista "Sem animações líquidas em…": o menu de antes
+        l.liq = glass && comum::liquido::ligado() && !crate::liquid::system1() && !crate::liquid::leopard() && !(!l.native.0.is_null() && comum::liquido::desligado_na_janela(l.native));
         if l.liq {
             // a origem do popup do rust-glass: o botão que abriu (item da barra de menus ou a linha do menu de cima) ou,
             // num menu de contexto, 18 × 18 em volta do ponteiro; fica dentro da janela do menu (a parte de fora
@@ -1218,7 +1308,7 @@ fn open_level(native: HWND, menu: HMENU, nr: RECT) {
         }
         l.morf = l.liq;
         if l.liq {
-            SetTimer(st.host, T_LIQ, 16, None);
+            crate::ui::frame_clock(st.host, WM_MENU_LIQ, true);
         }
         paint(&mut l); // desenha antes de aparecer: sem um quadro vazio piscando
         st.levels.push(l);
@@ -1390,6 +1480,18 @@ unsafe extern "system" fn host_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> L
                         paint_idx(li);
                     }
                 }
+            }
+        }
+        WM_MENU_LIQ => {
+            let mut algum = false;
+            for i in 0..s().levels.len() {
+                if s().levels[i].morf {
+                    paint_idx(i);
+                    algum |= s().levels[i].morf;
+                }
+            }
+            if !algum {
+                crate::ui::frame_clock(h, WM_MENU_LIQ, false);
             }
         }
         WM_TIMER => match w_.0 {

@@ -12,8 +12,10 @@ mod acessibilidade;
 mod liq; // "Animações líquidas": o botão do slider e do interruptor do rust-glass
 mod accessibility_keyboard;
 mod busca;
+mod bt_parear; // Dispositivos Próximos do Bluetooth (emparelhar sem o assistente do Windows)
 mod cor_mac; // o Painel de Cores do Shell no lugar do ChooseColor do Windows
 mod excluidas;
+mod sem_liquido; // "Sem animações líquidas em…" (vidro_animacoes_sem)
 mod backup;
 mod impressoras;
 mod modelo;
@@ -23,6 +25,7 @@ mod paginas3;
 mod wallpaper_grid;
 mod mouse;
 mod sistema;
+mod sentinela; // a interface parou? a pilha vai para o ajustes.log
 mod storage;
 mod storage_cache;
 mod storage_scan;
@@ -111,6 +114,7 @@ const GROUP_GAP: f32 = 11.0;
 const WM_APP_REBUILD: u32 = WM_APP + 1;
 const WM_APP_BITMAP: u32 = WM_APP + 2;
 const WM_APP_NA_INTERFACE: u32 = WM_APP + 3;
+const WM_APP_AJUSTES_LIDOS: u32 = WM_APP + 4;
 const T_REFRESH: usize = 1;
 const T_CARET: usize = 3;
 const T_FRENTE: usize = 4;
@@ -126,6 +130,10 @@ struct ScrollSpring {
     vel: f32,
     target: f32,
     last_t: Option<std::time::Instant>,
+    /// "Animações líquidas": o quanto a roda passou da borda (cresce com a roda, volta numa mola do rust-glass) e
+    /// quando a roda mexeu por último
+    elastico: comum::liquido::Spring,
+    roda_em: Option<std::time::Instant>,
 }
 impl ScrollSpring {
     fn snap(&mut self, y: f32) {
@@ -145,10 +153,33 @@ impl ScrollSpring {
         }
     }
     fn is_animating(&self) -> bool {
-        self.pos != self.target || self.vel != 0.0
+        self.pos != self.target || self.vel != 0.0 || self.elastico.value != 0.0
+    }
+    /// o elástico visível (pt): cede cada vez menos quanto mais se puxa (rubber_band do rust-glass)
+    fn elastico_px(&self) -> f32 {
+        comum::liquido::rubber_band(self.elastico.value, 70.0)
+    }
+    /// a mola do elástico volta a 0 depois de 120 ms sem roda; true enquanto mexe
+    fn passo_elastico(&mut self, dt: f32) -> bool {
+        if self.elastico.value == 0.0 {
+            return false;
+        }
+        if self.roda_em.is_some_and(|t| t.elapsed().as_secs_f32() < 0.12) {
+            return true;
+        }
+        self.elastico.step_within(0.0, comum::liquido::Tuning::new(0.38, 1.0), dt.max(1.0 / 480.0), 0.05)
     }
     fn set_target(&mut self, target: f32, max: f32, scale: f32, animate: bool) {
         let max = max.max(0.0);
+        if animate && comum::liquido::ligado() && !comum::liquido::reduzir_movimento() {
+            // passou da borda: o conteúdo cede com elástico (rubber band) e volta sozinho quando a roda para
+            let fora = target - target.clamp(0.0, max);
+            if fora != 0.0 {
+                let e = (self.elastico.value + fora * 0.5).clamp(-240.0, 240.0);
+                self.elastico = comum::liquido::Spring::new(e);
+                self.roda_em = Some(std::time::Instant::now());
+            }
+        }
         let mut t = target.clamp(0.0, max);
         if animate {
             let s = scale.max(1.0);
@@ -184,7 +215,7 @@ impl ScrollSpring {
             self.snap(self.target);
             return false;
         }
-        if self.pos == self.target && self.vel == 0.0 {
+        if self.pos == self.target && self.vel == 0.0 && self.elastico.value == 0.0 {
             self.last_t = None;
             return false;
         }
@@ -203,7 +234,15 @@ impl ScrollSpring {
             return false;
         }
         const OMEGA: f32 = 26.0;
-        if dt > 0.0 {
+        let elastico = self.passo_elastico(dt);
+        if comum::liquido::ligado() && dt > 0.0 {
+            // a mesma mola, resolvida pelo rust-glass (período 2π/26, sem quique)
+            let mut m = comum::liquido::Spring::new(self.pos);
+            m.velocity = self.vel;
+            m.step_within(self.target, comum::liquido::Tuning::new(std::f32::consts::TAU / OMEGA, 1.0), dt, 0.01);
+            self.pos = m.value;
+            self.vel = m.velocity;
+        } else if dt > 0.0 {
             let dist = self.pos - self.target;
             let c = self.vel + OMEGA * dist;
             let decay = (-OMEGA * dt).exp();
@@ -212,20 +251,25 @@ impl ScrollSpring {
             self.pos = self.target + next;
         }
         if self.pos <= 0.0 && self.target <= 0.0 {
-            self.snap(0.0);
-            return false;
+            self.pos = 0.0;
+            self.target = 0.0;
+            self.vel = 0.0;
+            return elastico;
         }
         if self.pos >= max && self.target >= max {
-            self.snap(max);
-            return false;
+            self.pos = max;
+            self.target = max;
+            self.vel = 0.0;
+            return elastico;
         }
         self.pos = self.pos.clamp(0.0, max);
         let s = scale.max(1.0);
         let px_err = (self.pos - self.target).abs() * s;
         let px_vel = self.vel.abs() * s;
         if !self.pos.is_finite() || !self.vel.is_finite() || (px_err < 0.05 && px_vel < 0.5) {
-            self.snap(self.target);
-            return false;
+            self.pos = self.target;
+            self.vel = 0.0;
+            return elastico;
         }
         true
     }
@@ -667,18 +711,75 @@ fn flush_settings_writes() {
     }
 }
 
+// O ajustes.txt é lido numa thread própria (18/12/2026): lido aqui, na thread da interface, a cada tique e a cada
+// rebuild(), um disco ocupado parava a janela inteira. A thread lê quando pedem e avisa (WM_APP_AJUSTES_LIDOS) só
+// quando o arquivo mudou; a interface aplica o que já chegou, sem esperar.
+/// sobe a cada set_setting da interface: uma leitura que começou antes dele pode não ter o valor novo e é descartada
+static GERACAO_LOCAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+struct Leitura {
+    pedido: bool,
+    lido: Option<(u64, BTreeMap<String, String>)>,
+}
+static LEITURA: Mutex<Leitura> = Mutex::new(Leitura { pedido: false, lido: None });
+static LEITURA_CV: std::sync::Condvar = std::sync::Condvar::new();
+fn pedir_leitura() {
+    static INICIADA: std::sync::Once = std::sync::Once::new();
+    INICIADA.call_once(|| {
+        let caminho = std::path::PathBuf::from(SETTINGS_PATH.get().as_str());
+        let _ = std::thread::Builder::new().name("ler-ajustes".into()).spawn(move || {
+            let mut ultimo: Option<BTreeMap<String, String>> = None;
+            loop {
+                {
+                    let mut l = LEITURA.lock().unwrap();
+                    while !l.pedido {
+                        l = LEITURA_CV.wait(l).unwrap();
+                    }
+                    l.pedido = false;
+                }
+                let g = GERACAO_LOCAL.load(Ordering::SeqCst);
+                // o que estava na fila de gravação antes de ler e o que entrou durante a leitura
+                let mut antes = BTreeMap::new();
+                settings_saver_overlay(&mut antes);
+                // sem conseguir abrir (arquivo trocado naquele instante), fica o que já estava lido
+                let Ok(mut m) = ajustes::ler(&caminho) else { continue };
+                m.extend(antes);
+                settings_saver_overlay(&mut m);
+                if ultimo.as_ref() == Some(&m) {
+                    continue;
+                }
+                ultimo = Some(m.clone());
+                LEITURA.lock().unwrap().lido = Some((g, m));
+                let h = HWND_ATOM.load(Ordering::Relaxed);
+                if h != 0 {
+                    unsafe {
+                        let _ = PostMessageW(HWND(h as *mut c_void), WM_APP_AJUSTES_LIDOS, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        });
+    });
+    LEITURA.lock().unwrap().pedido = true;
+    LEITURA_CV.notify_all();
+}
+/// aplica a última leitura que chegou (true se mudou algo); nunca toca no disco
+fn aplicar_lidos() -> bool {
+    let Some((g, mut m)) = LEITURA.lock().unwrap().lido.take() else { return false };
+    if g != GERACAO_LOCAL.load(Ordering::SeqCst) {
+        pedir_leitura(); // começou antes de um set_setting daqui: lê de novo
+        return false;
+    }
+    settings_saver_overlay(&mut m);
+    let changed = *SETTINGS.get() != m;
+    *SETTINGS.get() = m;
+    changed
+}
+/// pede uma leitura nova e aplica a que já chegou (sem esperar o disco)
 fn load_settings() -> bool {
-    // sem conseguir abrir (arquivo trocado naquele instante), fica o que já estava lido
     if modo_foto() {
         return false;
     }
-    if let Ok(mut m) = ajustes::ler(std::path::Path::new(SETTINGS_PATH.get().as_str())) {
-        settings_saver_overlay(&mut m);
-        let changed = *SETTINGS.get() != m;
-        *SETTINGS.get() = m;
-        return changed;
-    }
-    false
+    pedir_leitura();
+    aplicar_lidos()
 }
 pub fn setting(k: &str, def: &str) -> String {
     SETTINGS.get().get(k).cloned().unwrap_or_else(|| def.to_string())
@@ -714,6 +815,7 @@ pub fn set_setting(k: &str, v: &str) {
     let now = unsafe { GetTickCount() };
     // arrastando um slider: o arquivo e o Shell recebem no máximo a cada 120 ms; o último sempre chega
     if s.0 && now.wrapping_sub(s.1) < 120 {
+        GERACAO_LOCAL.fetch_add(1, Ordering::SeqCst);
         SETTINGS.get().insert(k.into(), v.into());
         if !s.2.is_empty() && s.2 != k {
             flush_slide();
@@ -724,6 +826,7 @@ pub fn set_setting(k: &str, v: &str) {
         }
         return;
     }
+    GERACAO_LOCAL.fetch_add(1, Ordering::SeqCst);
     s.1 = now;
     if s.2 == k {
         s.2.clear();
@@ -913,6 +1016,10 @@ pub fn text_raw(c: &Ctx, s: &str, r: RectF, tf: &IDWriteTextFormat, cor: Cor) {
     }
     unsafe {
         c.br.SetColor(&cor);
+        // os ícones das linhas e da barra lateral (glifos da Segoe) viram os SF Symbols do macOS ou o desenho próprio
+        if comum::simbolo::texto_icone(&c.rt, s, tf, r, &c.br.cast().unwrap()) {
+            return;
+        }
         c.rt.DrawText(&w(s), tf, &r, &c.br, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL);
     }
 }
@@ -1599,22 +1706,51 @@ fn inr(r: &RectF, p: Ponto) -> bool {
     p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
 }
 /// Posição atual da rolagem em DIPs (subpixel durante o movimento para deslizar liso; o destino já cai no pixel)
+thread_local! {
+    /// a página mostrada e quando ela mudou
+    static PAGINA_EM: std::cell::RefCell<(String, Option<std::time::Instant>)> = const { std::cell::RefCell::new((String::new(), None)) };
+}
+/// "Animações líquidas": a página nova entra deslizando 24 pt da direita na mola do popup do rust-glass (0,36 / 0,80).
+/// Devolve a transformação de antes para restaurar depois do conteúdo
+fn transicao_pagina(rt: &ID2D1RenderTarget) -> Option<comum::windows::Foundation::Numerics::Matrix3x2> {
+    let titulo = a().page.title.clone();
+    let t = PAGINA_EM.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.0 != titulo {
+            let primeira = p.0.is_empty();
+            p.0 = titulo;
+            p.1 = if primeira { None } else { Some(std::time::Instant::now()) };
+        }
+        p.1.map(|t| t.elapsed().as_secs_f32())
+    })?;
+    if !comum::liquido::em_tudo() || comum::liquido::reduzir_movimento() || t > 0.8 {
+        return None;
+    }
+    let e = comum::liquido_mola(t, 0.36, 0.80);
+    let mut old = mat::ident();
+    unsafe {
+        rt.GetTransform(&mut old);
+        rt.SetTransform(&mat::mul(&mat::trans(24.0 * (1.0 - e), 0.0), &old));
+    }
+    invalidate();
+    Some(old)
+}
 fn rolo_px() -> f32 {
-    a().scroll_s.pos
+    a().scroll_s.pos + a().scroll_s.elastico_px()
 }
 /// Posição da rolagem para DESENHAR, alinhada ao pixel físico: o DirectWrite encaixa a linha de base do texto na
 /// grade de pixels, então rolar em subpixel fazia os rótulos (botões, linhas) oscilarem ~1 px em relação às faces
 /// durante a mola. A mola continua contínua; só o desenho anda em passos de pixel do dispositivo.
 fn rolo_desenho() -> f32 {
     let s = a().scale.max(1.0);
-    (a().scroll_s.pos * s).round() / s
+    ((a().scroll_s.pos + a().scroll_s.elastico_px()) * s).round() / s
 }
 fn side_rolo_px() -> f32 {
-    a().side_s.pos
+    a().side_s.pos + a().side_s.elastico_px()
 }
 fn side_rolo_desenho() -> f32 {
     let s = a().scale.max(1.0);
-    (a().side_s.pos * s).round() / s
+    ((a().side_s.pos + a().side_s.elastico_px()) * s).round() / s
 }
 
 // ================= Navegação
@@ -1635,7 +1771,13 @@ fn show_page() {
         None => (items[e.side as usize].build.clone(), items[e.side as usize].name.clone()),
         Some((t, b)) => (b.clone(), t.clone()),
     };
+    let t0 = std::time::Instant::now();
     let mut p = b();
+    let ms = t0.elapsed().as_millis();
+    // ajustes.log: cada página aberta com o tempo de montagem (e as remontagens lentas), para o próximo travamento
+    if !modo_foto() && (t != a().page.title || ms >= 100) {
+        sentinela::log_linha(&format!("página \"{t}\" montada em {ms} ms"));
+    }
     p.title = t;
     if let Some(alvo) = a().foco_busca.as_ref().map(|f| f.alvo) {
         if !mesmo_alvo_busca(alvo, &a().page, &p) {
@@ -2673,6 +2815,26 @@ fn draw_field(c: &Ctx, field: &mut TextField, tf: &IDWriteTextFormat, r: RectF, 
         field.draw(&c.rt, dw(), tf, r, &tb, &sb, &tb, caret, false);
     }
 }
+/// o anel de foco da busca: 0 → 1 numa mola SNAP com as "Animações líquidas"; sem elas, liga e desliga na hora
+fn foco_busca_mola(foco: bool) -> f32 {
+    let alvo = foco as u32 as f32;
+    if !comum::liquido::ligado() || comum::liquido::reduzir_movimento() {
+        return alvo;
+    }
+    thread_local! {
+        static MOLA: std::cell::RefCell<(comum::liquido::Spring, comum::liquido::Relogio)> = std::cell::RefCell::new(Default::default());
+    }
+    MOLA.with(|m| {
+        let mut m = m.borrow_mut();
+        let dt = m.1.dt();
+        if m.0.step_within(alvo, comum::liquido::Tuning::SNAP, dt, 0.002) {
+            invalidate();
+        } else {
+            m.1.parar();
+        }
+        m.0.value
+    })
+}
 fn draw_search(c: &Ctx, pal: &Pal) {
     let m = a().m;
     let sr = if golden() {
@@ -2699,8 +2861,11 @@ fn draw_search(c: &Ctx, pal: &Pal) {
         } else {
             fill_rr(c, sr, sr_r, if dark { col(1.0, 1.0, 1.0, 0.07) } else { col(0.0, 0.0, 0.0, 0.055) });
         }
-        if a().search_focus {
-            stroke_rr(c, inflate(sr, 1.5), sr_r + 1.5, col(c.accent.r, c.accent.g, c.accent.b, 0.55), 3.0);
+        // "Animações líquidas": o anel de foco acende/apaga e encolhe até o campo numa mola SNAP do rust-glass
+        let foco = foco_busca_mola(a().search_focus);
+        if foco > 0.01 {
+            let g = 1.5 + 4.0 * (1.0 - foco);
+            stroke_rr(c, inflate(sr, g), sr_r + g, col(c.accent.r, c.accent.g, c.accent.b, 0.55 * foco.min(1.0)), 3.0);
         }
         c.br.SetColor(&pal.text2);
         let seq = !a().tahoe && !leo() && !leo_theme();
@@ -3597,6 +3762,7 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
         let clip_top = if cdc.is_some() { 0.0 } else { m.tool_h };
         rt_c.PushAxisAlignedClip(&rf(m.side_w + 0.5, clip_top, sw, sh), D2D1_ANTIALIAS_MODE_ALIASED);
         liq::comecar(if leo() { None } else { cdc.clone() });
+        let pagina_antes = transicao_pagina(&rt_c);
         let mut y = (if golden() { 64.5 } else { m.tool_h + 6.0 }) - rolo_desenho();
         let page = Rc::clone(&a().page);
         let (bold_f, small_f) = (a().f.bold.clone(), a().f.small.clone());
@@ -3679,6 +3845,9 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
         comum::liquido_gpu::base([pal.content.r, pal.content.g, pal.content.b]);
         liq::terminar();
         comum::liquido_gpu::base([0.0; 3]);
+        if let Some(t) = pagina_antes {
+            unsafe { rt_c.SetTransform(&t) };
+        }
         rt_c.PopAxisAlignedClip();
         if let (Some(_), Some(d)) = (&cdc, &main_dc) {
             comum::tahoe::scene_end(0);
@@ -4788,6 +4957,25 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 invalidate();
                 return LRESULT(0);
             }
+            WM_APP_AJUSTES_LIDOS => {
+                // o ajustes.txt mudou (o Shell ou outro app gravou): como o WM_APP_REBUILD, sem reler nada aqui
+                if aplicar_lidos() {
+                    reload_theme();
+                    let d = read_dark();
+                    if d != a().dark {
+                        a().dark = d;
+                        apply_window_theme();
+                    }
+                    if searching() {
+                        update_side_visible();
+                    }
+                    if a().drag.0 < 0 && !ctxmenu::is_open() && !a().sheet.open {
+                        show_page();
+                    }
+                    invalidate();
+                }
+                return LRESULT(0);
+            }
             WM_APP_NA_INTERFACE => {
                 let f = Box::from_raw(l.0 as *mut Box<dyn FnOnce() + Send>);
                 f();
@@ -5141,8 +5329,12 @@ fn main() {
         ampliacao::revelar(h);
         SetTimer(h, T_REFRESH, 2500, None);
         SetTimer(h, T_FRENTE, 350, None);
+        sentinela::log_linha(&format!("Ajustes aberto (versão {})", env!("CARGO_PKG_VERSION")));
+        sentinela::start(h);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            sentinela::ULTIMA_MSG.store(msg.message, Ordering::Relaxed);
+            sentinela::ULTIMA_JANELA.store(msg.hwnd.0 as isize, Ordering::Relaxed);
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -5248,7 +5440,7 @@ mod scroll_tests {
 
     #[test]
     fn spring_guards_non_finite_state() {
-        let mut s = ScrollSpring { pos: f32::NAN, vel: 10.0, target: 80.0, last_t: None };
+        let mut s = ScrollSpring { pos: f32::NAN, vel: 10.0, target: 80.0, last_t: None, ..Default::default() };
         assert!(!s.step_dt(0.016, 200.0, 1.0));
         assert_eq!(s.pos, 80.0);
         assert_eq!(s.vel, 0.0);

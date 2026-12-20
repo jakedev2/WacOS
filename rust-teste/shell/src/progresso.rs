@@ -3,7 +3,7 @@
 //! sai da tela, uma thread lê os blocos dela pela UI Automation (eltTile1..N: "Copying N items from X to Y", "44%
 //! complete", tempo e itens restantes, botões) e nós desenhamos a janela do Mac, todas as operações empilhadas numa só,
 //! com o (x) de parar e a pausa (os botões apertam os da original: Invoke). Perguntas no meio (substituir, pular...)
-//! viram o alerta do Mac (alertas::perguntar): "o arquivo está aberto em outro programa", "acesso negado à pasta de
+//! viram o alerta do Mac (alertas::perguntar; o conflito de nomes, a pergunta do Finder de conflito_windows.rs): "o arquivo está aberto em outro programa", "acesso negado à pasta de
 //! destino", caminho comprido demais, disco cheio e as outras interrupções (o texto do eltInterruptDescription, os
 //! botões eltInterrupt*Btn, a caixa "fazer isto para todos"); a resposta aperta o botão do bloco (Invoke). Com outro
 //! alerta na tela, ou se a resposta não pegar em 3 s, a janela do Windows volta. `progresso_mac=0` desliga.
@@ -369,6 +369,11 @@ fn worker() {
         }
         CoUninitialize();
     }
+}
+/// aperta um botão de um bloco da janela do Windows (pela thread da UI Automation); usado também por
+/// conflito_windows.rs (a pergunta de substituir do Finder)
+pub(crate) fn comando(win: isize, tile: &str, button: &str) {
+    command(win, tile, button);
 }
 fn command(win: isize, tile: &str, button: &str) {
     sh(|x| x.cmds.push(Cmd { win, tile: tile.to_string(), button: button.to_string() }));
@@ -960,7 +965,7 @@ fn pergunta_do_mac(sn: &WinSnap) -> bool {
     let titulo = if nome.is_empty() { tr("Já existe um item com este nome neste local.") } else { format!("{}{nome}{}", tr("Já existe um item chamado “"), tr("” neste local.")) };
     let info = if mover { tr("Deseja substituí-lo pelo que você está movendo?") } else { tr("Deseja substituí-lo pelo que você está copiando?") };
     let (win, tile, ch) = (t.win, t.id.clone(), chave.clone());
-    let ok = alertas::escolher_largo(
+    let ok = alertas::escolher(
         &titulo,
         &info,
         &tr("Substituir"),
@@ -981,6 +986,15 @@ fn pergunta_do_mac(sn: &WinSnap) -> bool {
     perguntados().insert(chave, 0);
     log!("progresso: conflito \"{nome}\" no alerta do Mac");
     true
+}
+/// o bloco de conflito vai para conflito_windows.rs (Manter Ambos, Aplicar a Todos); sem ele, o alerta antigo
+fn pergunta_do_finder(sn: &WinSnap) -> bool {
+    if let Some(t) = sn.tiles.iter().find(|x| x.conflito) {
+        if crate::conflito_windows::pergunta(t.win, &t.id, &t.conflito_texto, &t.item, &t.start) {
+            return true;
+        }
+    }
+    pergunta_do_mac(sn)
 }
 /// as outras interrupções da cópia (o arquivo está aberto em outro programa, acesso negado à pasta de destino, caminho
 /// comprido demais, disco cheio...) no alerta do Mac: o texto do Windows, os botões do bloco (o que tem o foco é o
@@ -1095,7 +1109,7 @@ fn on_snap(snap: Vec<WinSnap>) {
         } else if st.sem_blocos.get(&sn.h).is_some_and(|v| *v != 0) {
             st.sem_blocos.remove(&sn.h);
         }
-        if sn.interrupted && (pergunta_do_mac(sn) || pergunta_generica(sn)) {
+        if sn.interrupted && (pergunta_do_finder(sn) || pergunta_generica(sn)) {
             hide_original(h); // Substituir ou Ignorar, arquivo aberto, acesso negado...: alerta do Mac
         } else if sn.interrupted {
             show_original(h, true); // outra pergunta: responde na janela do Windows

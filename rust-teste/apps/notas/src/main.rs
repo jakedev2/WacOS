@@ -2902,10 +2902,10 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 if editor_shown() && p.x >= ed_l() {
                     editor::on_wheel(dy);
                 } else if p.x < side_w() {
-                    a().side_scroll = (a().side_scroll - dy).max(0.0);
+                    comum::liquido::rolar_campo(&mut a().side_scroll, -dy, f32::MAX / 4.0, h); // mola (Animações líquidas)
                 } else {
                     let mx = ((if a().gallery { a().gallery_h } else { a().rows_h }) - client_dip().1).max(0.0);
-                    a().list_scroll = (a().list_scroll - dy).clamp(0.0, mx);
+                    comum::liquido::rolar_campo(&mut a().list_scroll, -dy, mx, h); // mola e elástico (Animações líquidas)
                 }
                 invalidate();
             }

@@ -49,14 +49,14 @@ const SPRING_RESPONSE: f32 = 0.40;
 const SPRING_DAMPING: f32 = 0.86;
 /// "Animações líquidas": os widgets abrem espaço e assentam na mola SMOOTH do rust-glass (0,38 s, 0,86)
 fn mola_resp() -> f32 {
-    if comum::liquido::ligado() {
+    if comum::liquido::em_tudo() {
         comum::liquido::Tuning::SMOOTH.response
     } else {
         SPRING_RESPONSE
     }
 }
 fn mola_amort() -> f32 {
-    if comum::liquido::ligado() {
+    if comum::liquido::em_tudo() {
         comum::liquido::Tuning::SMOOTH.damping
     } else {
         SPRING_DAMPING

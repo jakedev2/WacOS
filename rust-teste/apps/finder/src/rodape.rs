@@ -185,7 +185,9 @@ pub fn status_text() -> String {
         let mut fr = 0u64;
         let fw = wz(&s().folder);
         unsafe {
-            if comum::windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(pc(&fw), Some(&mut fr), None, None).is_ok() {
+            if crate::foto_exemplo() {
+                free_size(crate::listing::EXEMPLO_LIVRE)
+            } else if comum::windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(pc(&fw), Some(&mut fr), None, None).is_ok() {
                 free_size(fr)
             } else {
                 "?".into()
@@ -271,7 +273,17 @@ pub unsafe fn draw_path_bar(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1Soli
     let bb = br(b);
     let mut x = sbw + 12.0;
     let n = segs.len();
+    // "Animações líquidas": o trecho da pasta nova entra deslizando 12 pt e acendendo, na mesma mola do conteúdo
+    let e = crate::entrada_pasta_e();
+    let mut anterior = Default::default();
     for (i, seg) in segs.iter_mut().enumerate() {
+        let entra = i + 1 == n && e < 1.0;
+        if entra {
+            rt.GetTransform(&mut anterior);
+            rt.SetTransform(&crate::mat::mul(&crate::mat::trans(12.0 * (1.0 - e), 0.0), &anterior));
+            let lp = D2D1_LAYER_PARAMETERS { contentBounds: rf(-1e7, -1e7, 1e7, 1e7), geometricMask: std::mem::ManuallyDrop::new(None), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: crate::mat::ident(), opacity: e.clamp(0.0, 1.0), opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS_NONE };
+            rt.PushLayer(&lp, None);
+        }
         if i as i32 == s().drop_seg {
             // vai receber o que está sendo arrastado
             b.SetColor(&pal.hover);
@@ -290,6 +302,10 @@ pub unsafe fn draw_path_bar(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1Soli
         b.SetColor(&if i + 1 == n { pal.text } else { pal.text2 });
         text(rt, &seg.label, &tfp, rf(tx, top, tx + seg.w + 2.0, top + lay::PATH_H), &bb);
         seg.rect = rf(x - 2.0, top, tx + seg.w + 2.0, top + lay::PATH_H);
+        if entra {
+            rt.PopLayer();
+            rt.SetTransform(&anterior);
+        }
         x = tx + seg.w;
         if i + 1 < n {
             b.SetColor(&pal.text2);

@@ -298,7 +298,7 @@ pub fn open(h: HWND, bar: HWND) {
             return;
         };
         let mut it = Item { h: h.0 as isize, th: th as isize, bar: 0, bar_rect: RECT::default(), vis, src: RECT { left: vis.left - wr.left, top: vis.top - wr.top, right: vis.right - wr.left, bottom: vis.bottom - wr.top }, t0: anim::now(), done: false, remove_at: 0, liq: false, surgir: Default::default(), origem: RECT::default(), ultimo: anim::now() };
-        if comum::liquido::ligado() && !liquid::leopard() {
+        if comum::liquido::em_tudo() {
             // de onde a janela sai: o ícone do app no Dock; sem ele, 94 % dela mesma
             let ic = dock::app_icon_target(h);
             it.origem = if ic.right > ic.left && ic.bottom > ic.top {

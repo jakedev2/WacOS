@@ -176,7 +176,8 @@ unsafe fn layered(janela: HWND, x: i32, y: i32, w_: i32, h: i32, s: f32, desenho
     let dst = POINT { x, y };
     let src = POINT { x: 0, y: 0 };
     let sz = SIZE { cx: w_, cy: h };
-    let bf = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
+    let alfa = if janela == a().bar { (barra_presenca() * 255.0).round().clamp(0.0, 255.0) as u8 } else { 255 };
+    let bf = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: alfa, AlphaFormat: 1 };
     let _ = UpdateLayeredWindow(janela, screen, Some(&dst), Some(&sz), mem, Some(&src), COLORREF(0), Some(&bf), ULW_ALPHA);
     SelectObject(mem, old);
     let _ = DeleteObject(bmp);
@@ -202,7 +203,8 @@ fn paint_bar() {
             return;
         }
         let x = org.x + (cr.right - w_) / 2;
-        let y = org.y + cr.bottom - h - ((if gg { 20.0 } else { 24.0 }) * s).round() as i32;
+        // "Animações líquidas": a barra sobe 14 pt e aparece na mola de presença do popup do rust-glass
+        let y = org.y + cr.bottom - h - ((if gg { 20.0 } else { 24.0 }) * s).round() as i32 + ((1.0 - barra_presenca()) * 14.0 * s).round() as i32;
         let (vol, play, p, l) = (a().volume, playing(), pos(), len());
         let (video, full) = (a().video, a().full);
         let mut hits = Vec::new();
@@ -217,6 +219,10 @@ fn paint_bar() {
             rt2.DrawRoundedRectangle(&rr(rf(0.5, 0.5, ww - 0.5, hh - 0.5), 14.0, 14.0), b, 1.0, None);
             let txt = |t: &str, f: &str, r: RectF, al: f32| {
                 b.SetColor(&col(1.0, 1.0, 1.0, al));
+                // os ícones da barra (Segoe) viram os SF Symbols do macOS ou o desenho próprio
+                if comum::simbolo::texto_icone(&rt2.cast().unwrap(), t, tf(f), r, &b.cast().unwrap()) {
+                    return;
+                }
                 rt2.DrawText(&w(t), tf(f), &r, b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
             };
             let (cy, cx) = (24.0, ww / 2.0);
@@ -311,10 +317,56 @@ fn paint_top() {
     }
 }
 
+thread_local! {
+    /// a presença da barra de controles: mola, relógio, alvo
+    static BARRA_MOLA: std::cell::RefCell<(comum::liquido::Spring, comum::liquido::Relogio, f32)> = std::cell::RefCell::new((comum::liquido::Spring::new(1.0), Default::default(), 1.0));
+}
+const T_BARRA_MOLA: usize = 7;
+fn barra_liquida() -> bool {
+    comum::liquido::em_tudo() && !comum::liquido::reduzir_movimento()
+}
+fn barra_presenca() -> f32 {
+    if !barra_liquida() {
+        return 1.0;
+    }
+    BARRA_MOLA.with(|m| m.borrow().0.value.clamp(0.0, 1.05))
+}
+/// um passo da mola (pelo timer): devolve se ainda anda
+fn barra_passo() -> bool {
+    BARRA_MOLA.with(|m| {
+        let mut m = m.borrow_mut();
+        let dt = m.1.dt();
+        let alvo = m.2;
+        let (tr, dp) = if alvo > 0.5 { (0.30, 1.0) } else { (0.24, 1.0) };
+        let anda = m.0.step_within(alvo, comum::liquido::tuning(comum::liquido::Tuning::new(tr, dp)), dt, 0.002);
+        if !anda {
+            m.1.parar();
+        }
+        anda
+    })
+}
 fn show_bar(on: bool) {
     let b = a().bar;
     if b.0.is_null() {
         return;
+    }
+    if barra_liquida() {
+        let mudou = BARRA_MOLA.with(|m| {
+            let mut m = m.borrow_mut();
+            let alvo = if on && a().ready { 1.0 } else { 0.0 };
+            let mudou = m.2 != alvo;
+            if mudou && alvo > 0.5 && !a().bar_shown {
+                m.0 = comum::liquido::Spring::new(0.0); // entra de baixo, do zero
+            }
+            m.2 = alvo;
+            mudou
+        });
+        if mudou {
+            unsafe { SetTimer(wnd(), T_BARRA_MOLA, 15, None) };
+        }
+        if !(on && a().ready) && a().bar_shown {
+            return; // some pela mola; o timer esconde a janela no fim
+        }
     }
     unsafe {
         if on && a().ready {
@@ -602,6 +654,19 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     show_bar(true);
                 }
             }
+            WM_TIMER if w_.0 == T_BARRA_MOLA => {
+                let anda = barra_passo();
+                if a().bar_shown {
+                    paint_bar();
+                }
+                if !anda {
+                    let _ = KillTimer(h, T_BARRA_MOLA);
+                    if BARRA_MOLA.with(|m| m.borrow().2) < 0.5 && a().bar_shown {
+                        let _ = ShowWindow(a().bar, SW_HIDE);
+                        a().bar_shown = false;
+                    }
+                }
+            }
             WM_TIMER => {
                 if !a().top.0.is_null() && (IsWindowVisible(a().top).as_bool() || unified()) {
                     paint_top();
@@ -745,7 +810,8 @@ fn main() {
     ] {
         t.insert(k, v);
     }
-    if let Some(p) = arg_valor("--foto-barra") {
+    // --foto também cai aqui: o modo foto comum esperava um vídeo que nunca abre e não saía (a foto é da barra)
+    if let Some(p) = arg_valor("--foto-barra").or_else(|| arg_valor("--foto")) {
         let r = foto_barra(&p);
         println!("foto da barra: {p} {r:?}");
         return;
@@ -782,6 +848,7 @@ fn main() {
             std::process::exit(1)
         };
         app2d::s().wnd = h;
+        comum::ampliacao::maximizar_animado_na_thread(); // sem a WacOSWindow.dll (o gancho dela já anima)
         let d = BOOL(1);
         let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(20), &d as *const _ as *const c_void, 4);
         a().video = CreateWindowExW(WS_EX_ACCEPTFILES, w!("QuickTimeVideo"), w!(""), WS_CHILD | WS_VISIBLE, 0, 0, ww, hh, h, None, hi, None).unwrap_or_default();

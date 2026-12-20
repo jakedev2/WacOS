@@ -190,11 +190,19 @@ fn handle(hv: isize) {
             CoUninitialize();
             return;
         }
-        let arg = if trash { "shell:RecycleBinFolder".into() } else if sel.len() == 1 { sel[0].clone() } else { folder.clone() };
+        // /select e SHOpenFolderAndSelectItems: a pasta com o item selecionado (--selecionar reusa a janela do Finder que já
+        // mostra a pasta, como o "Mostrar no Finder" do Mac). Vários selecionados: o primeiro
+        let arg = if trash {
+            "\"shell:RecycleBinFolder\"".to_string()
+        } else if let Some(item) = sel.iter().find(|p| !p.is_empty() && !p.trim_end_matches('\\').eq_ignore_ascii_case(folder.trim_end_matches('\\'))) {
+            format!("--selecionar {}", comum::aspas_caminho(item))
+        } else {
+            comum::aspas_caminho(&folder)
+        };
         let antes = finders();
         let _ = AllowSetForegroundWindow(ASFW_ANY);
-        shell::abrir(Some("open"), &format!("{}\\{}", shell::dir(), nomes::EXE_FINDER), &format!("\"{arg}\""), "", SW_SHOWNORMAL);
-        let cmd = wz(&format!("\"{}\\{}\" \"{arg}\"", shell::dir(), nomes::EXE_FINDER));
+        shell::abrir(Some("open"), &format!("{}\\{}", shell::dir(), nomes::EXE_FINDER), &arg, "", SW_SHOWNORMAL);
+        let cmd = wz(&format!("\"{}\\{}\" {arg}", shell::dir(), nomes::EXE_FINDER));
         let mut novo = 0isize;
         for _ in 0..60 {
             // até 3 s

@@ -3264,7 +3264,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_MOUSEWHEEL => {
                 if a().sidebar && (screen_to_client(h, l).x as f32 / sc) < SBW {
                     let mx = (a().hist.len() as f32 * HIST_H + 8.0 - (client().1 - TB)).max(0.0);
-                    a().hist_scroll = (a().hist_scroll - wheel_delta(w_) / 120.0 * HIST_H).clamp(0.0, mx);
+                    comum::liquido::rolar_campo(&mut a().hist_scroll, -wheel_delta(w_) / 120.0 * HIST_H, mx, h); // rolagem com mola e elástico (Animações líquidas)
                     invalidate();
                 }
             }

@@ -306,6 +306,12 @@ pub fn motor_processo(args: &[String]) -> i32 {
         use comum::windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // o laço que entrega os quadros na hora certa: na classe "Playback" do agendador multimídia (MMCSS), como os
+        // tocadores de vídeo; sem ela, acima do normal. Com o PC ocupado a thread acordava atrasada e o vídeo engasgava
+        let mut tarefa = 0u32;
+        if AvSetMmThreadCharacteristicsW(w!("Playback"), &mut tarefa).is_err() {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
     }
     NO_MOTOR.store(true, Ordering::Relaxed);
     SHELL_PID.store(cfg.shell, Ordering::Relaxed);
@@ -721,7 +727,7 @@ unsafe extern "system" fn tique_timer(_: HWND, _: u32, _: usize, _: u32) {
 fn desejado(c: &Config, falhou: bool) -> Estado {
     if falhou || c.pausado || (c.pausar_economia && crate::leve::economia()) {
         Estado::Dormindo
-    } else if (c.pausar_cobertura && (crate::jogo::vidro_pausado() || coberta())) || crate::leve::tela_apagada() {
+    } else if (c.pausar_cobertura && (crate::jogo::vidro_pausado() || (coberta() && !crate::revelar::active()))) || crate::leve::tela_apagada() {
         Estado::Pausado
     } else {
         Estado::Tocando
@@ -861,6 +867,14 @@ fn heic_tique(c: &Config) {
 /// (thread da interface) depois que uma thread terminou algo (metadados do HEIC, imagem gravada)
 pub fn tique_depois() {
     tique();
+}
+/// (thread da interface) a mesa vai aparecer (Win+D, clique no vazio da mesa): o papel volta a tocar já, sem esperar o
+/// próximo tique (até 1 s com o motor dormindo). As janelas ainda estão saindo: com a mesa revelada ela não conta como
+/// coberta
+pub fn mesa_vai_aparecer() {
+    if ctrl().cfg.as_ref().is_some_and(|c| !c.caminho.is_empty()) {
+        tique();
+    }
 }
 
 // ------------------------------------------------------------------ cobertura

@@ -121,7 +121,8 @@ unsafe fn contorno(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, r: RectF, 
 /// o botão redondo de vidro (sombra em três camadas, fundo claro/escuro, fio fino). Usado pelo `Botao` e por
 /// `app2d::glass_button`.
 pub unsafe fn vidro_botao(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, r: RectF, escuro: bool, hot: bool, rad: f32) {
-    if liquido_on() && vidro_liquido(rt, r, rad, escuro, crate::liquido::Material::REGULAR, true) {
+    // os botões de vidro dos apps ficam em barras e folhas de vidro: preenchimento, como o Button do rust-glass
+    if liquido_on() && botao_em_vidro(rt, r, rad, escuro) {
         return;
     }
     for k in (1..=3).rev() {
@@ -259,7 +260,7 @@ pub fn caixa(c: Ponto, ligada: bool, ativa: bool) {
 /// a barra de progresso (altura qualquer; 4 a 6 é o normal), `frac` de 0 a 1
 pub fn progresso(r: RectF, frac: f32) {
     let escuro = dark();
-    if liquido_on() {
+    if crate::liquido::ligado() && !crate::liquido::reduzir_movimento() {
         progresso_liquido(r, frac, escuro);
         return;
     }
@@ -310,6 +311,27 @@ unsafe extern "system" fn tick_anim(_: windows::Win32::Foundation::HWND, _: u32,
 /// `alvo` é o retângulo do item selecionado agora. A primeira vez aparece parado; depois, cada troca anima sozinha
 /// (o kit agenda os redesenhos). Chame antes de desenhar o texto dos itens.
 pub fn destaque_animado(id: u64, alvo: RectF, cor: Cor, raio: f32) {
+    // "Animações líquidas" (todos os temas): o destaque anda num SpringRect do rust-glass (centro e tamanho em molas
+    // SMOOTH separadas, interrompível no meio)
+    if crate::liquido::ligado() && !crate::liquido::reduzir_movimento() {
+        thread_local! {
+            static MOLAS: std::cell::RefCell<std::collections::HashMap<u64, (crate::liquido::SpringRect, crate::liquido::Relogio)>> = std::cell::RefCell::new(std::collections::HashMap::new());
+        }
+        let (r, mexe) = MOLAS.with(|m| {
+            let mut m = m.borrow_mut();
+            let e = m.entry(id).or_insert_with(|| (crate::liquido::SpringRect::new(alvo), Default::default()));
+            let dt = e.1.dt();
+            let t = crate::liquido::Tuning::SMOOTH;
+            let mexe = e.0.step_within(alvo, t, t, dt, crate::liquido::POINTS);
+            if !mexe {
+                e.1.parar();
+            }
+            (e.0.rect(), mexe)
+        });
+        fill(r, cor, raio);
+        pede_quadro(mexe);
+        return;
+    }
     let agora = std::time::Instant::now();
     let r = ANIMS.with(|m| {
         let mut m = m.borrow_mut();
@@ -332,7 +354,7 @@ pub fn destaque_animado(id: u64, alvo: RectF, cor: Cor, raio: f32) {
         unsafe {
             use windows::Win32::UI::WindowsAndMessaging::SetTimer;
             if !app2d::wnd().0.is_null() {
-                SetTimer(app2d::wnd(), TIMER_ANIM, 16, Some(tick_anim));
+                SetTimer(app2d::wnd(), TIMER_ANIM, crate::liquido::QUADRO_MS, Some(tick_anim));
             }
         }
     } else {
@@ -441,7 +463,7 @@ fn pede_quadro(mexendo: bool) {
         unsafe {
             use windows::Win32::UI::WindowsAndMessaging::SetTimer;
             if !app2d::wnd().0.is_null() {
-                SetTimer(app2d::wnd(), TIMER_ANIM, 16, Some(tick_anim));
+                SetTimer(app2d::wnd(), TIMER_ANIM, crate::liquido::QUADRO_MS, Some(tick_anim));
             }
         }
     }
@@ -765,6 +787,39 @@ unsafe fn ponteiro_no(rt: &ID2D1RenderTarget) -> (crate::liquido::V2, bool, wind
 /// O toque do rust-glass num botão que é um preenchimento sobre um painel de vidro (Button do rust-glass: "vidro sobre
 /// vidro turva os dois", então o botão é cor e acende ao apertar): a forma inchada/esticada e quanto clarear
 /// (0,05 × hover + 0,08 × aperto). None = as animações líquidas estão desligadas (o desenho de sempre)
+/// Um botão sobre uma superfície de vidro (barra de ferramentas, folha, alerta), como o Button do rust-glass faz
+/// (`(_, true)`: "glass on glass muddies both"): um preenchimento `fill_color` do tema (preto 8,5 % no claro, branco
+/// 13 % no escuro) mais o clarão do toque (branco 0,05 × hover + 0,08 × aperto), na forma que incha e estica. Antes
+/// estes botões eram vidro sobre vidro, com o aro do lado de baixo (a luz que atravessa o corpo) aceso duas vezes: o
+/// arco branco grosso embaixo do "Cancelar" e das cápsulas do Safari. false = as animações líquidas estão desligadas
+pub unsafe fn botao_em_vidro(rt: &ID2D1RenderTarget, r: RectF, rad: f32, escuro: bool) -> bool {
+    let Some((g, luz)) = aperto_em_vidro(rt, r) else { return false };
+    let k = if (r.bottom - r.top) > 0.0 { (g.bottom - g.top) / (r.bottom - r.top) } else { 1.0 };
+    let raio = if rad >= (r.bottom - r.top).min(r.right - r.left) / 2.0 - 0.5 { (g.bottom - g.top).min(g.right - g.left) / 2.0 } else { rad * k };
+    let base = if escuro { col(1.0, 1.0, 1.0, 0.13) } else { col(0.0, 0.0, 0.0, 0.085) };
+    if let Ok(b) = rt.CreateSolidColorBrush(&base, None) {
+        rt.FillRoundedRectangle(&crate::rr(g, raio, raio), &b);
+        if luz > 0.001 {
+            b.SetColor(&col(1.0, 1.0, 1.0, luz));
+            rt.FillRoundedRectangle(&crate::rr(g, raio, raio), &b);
+        }
+    }
+    true
+}
+/// Um campo de texto ou de busca sobre uma barra ou painel de vidro: a mesma regra do `botao_em_vidro` (vidro sobre
+/// vidro turva os dois e acende o aro de baixo duas vezes: o brilho forte embaixo e na ponta direita da busca da App
+/// Store), como o campo do macOS 26: o preenchimento do tema (preto 8,5 % no claro, branco 13 % no escuro) e um fio
+/// fino e igual em volta, sem o toque (o campo recebe o texto, não incha)
+pub unsafe fn campo_em_vidro(rt: &ID2D1RenderTarget, r: RectF, rad: f32, escuro: bool) {
+    let base = if escuro { col(1.0, 1.0, 1.0, 0.13) } else { col(0.0, 0.0, 0.0, 0.085) };
+    let fio = if escuro { col(1.0, 1.0, 1.0, 0.07) } else { col(0.0, 0.0, 0.0, 0.05) };
+    if let Ok(b) = rt.CreateSolidColorBrush(&base, None) {
+        rt.FillRoundedRectangle(&crate::rr(r, rad, rad), &b);
+        b.SetColor(&fio);
+        let m = rf(r.left + 0.25, r.top + 0.25, r.right - 0.25, r.bottom - 0.25);
+        rt.DrawRoundedRectangle(&crate::rr(m, (rad - 0.25).max(0.0), (rad - 0.25).max(0.0)), &b, 0.5, None);
+    }
+}
 pub unsafe fn aperto_em_vidro(rt: &ID2D1RenderTarget, r: RectF) -> Option<(RectF, f32)> {
     if !liquido_on() {
         return None;
@@ -834,6 +889,11 @@ pub unsafe fn vidro_liquido_fundo(rt: &ID2D1RenderTarget, r: RectF, rad: f32, es
         }
         g.formas[0].rect = a.rect;
         a.aplicar(&mut g);
+        // a luz do toque num vidro de barra, como o corpo da TabBar do rust-glass: glow * lerp(0.5, 0.2, darkness).
+        // Com a força cheia ela virava um clarão branco nas barras escuras ("luzes fortes demais")
+        if let Some((p, f)) = g.glow {
+            g.glow = Some((p, f * crate::liquido::lerp(0.5, 0.2, escuro as u32 as f32)));
+        }
     }
     // onde o que está atrás é transparente (a janela de vidro da Composição), a cor da janela por baixo
     crate::liquido_gpu::base(if escuro { [30.0 / 255.0, 30.0 / 255.0, 32.0 / 255.0] } else { [246.0 / 255.0, 246.0 / 255.0, 247.0 / 255.0] });

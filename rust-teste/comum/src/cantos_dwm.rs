@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 /// muda quando o ajudante muda: o Shell/Ajustes pedem a instalação de novo (UAC) só quando não bate
-pub const VERSAO: &str = "2";
+pub const VERSAO: &str = "3"; // 3 (18/12): o vigia sai junto com o Shell e atende o evento de parada
 /// na raiz do Agendador (numa pasta própria o schtasks /Create falhou com "caminho não encontrado")
 pub const TAREFA: &str = "WacOS Cantos";
 
@@ -38,6 +38,7 @@ pub fn maximizada(ajustes: &std::collections::BTreeMap<String, String>) -> bool 
 /// recusou o UAC ou o ajudante não está ao lado deste programa
 pub fn instalar_se_preciso() -> bool {
     if instalado() {
+        iniciar(); // o vigia sai junto com o Shell: ligando de novo nos Ajustes, ele volta
         return true;
     }
     let Some(exe) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("WacOSCantos.exe"))).filter(|p| p.exists()) else {
@@ -66,4 +67,53 @@ pub fn instalar_se_preciso() -> bool {
         }
     }
     instalado()
+}
+
+/// 18/12: o vigia (WacOSCantos --vigiar, elevado) só vive enquanto o Shell vive. Ele cria este evento com uma DACL que
+/// deixa os processos normais do usuário sinalizarem (não dá para matá-lo sem elevação: "Acesso negado"); sinalizado,
+/// devolve o raio do Windows ao DWM e sai. Existir o evento = o vigia está rodando.
+pub const EVENTO_PARAR: &str = "Local\\WacOSCantosParar";
+
+fn abrir_evento(acesso: u32) -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::Win32::System::Threading::{OpenEventW, SYNCHRONIZATION_ACCESS_RIGHTS};
+    let n = crate::wz(EVENTO_PARAR);
+    unsafe { OpenEventW(SYNCHRONIZATION_ACCESS_RIGHTS(acesso), false, crate::pc(&n)).ok() }
+}
+/// o vigia está rodando nesta sessão
+pub fn vigia_rodando() -> bool {
+    match abrir_evento(0x0010_0000) {
+        Some(h) => {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(h);
+            }
+            true
+        }
+        None => false,
+    }
+}
+/// pede ao vigia que devolva o raio do Windows e saia; espera até `espera_ms` ele sumir. true = não há vigia rodando
+pub fn pedir_parada(espera_ms: u32) -> bool {
+    let Some(h) = abrir_evento(0x0010_0002) else { return true }; // SYNCHRONIZE | EVENT_MODIFY_STATE
+    unsafe {
+        let _ = windows::Win32::System::Threading::SetEvent(h);
+        let _ = windows::Win32::Foundation::CloseHandle(h); // segurar o handle manteria o evento vivo
+    }
+    let inicio = std::time::Instant::now();
+    loop {
+        if !vigia_rodando() {
+            return true;
+        }
+        if inicio.elapsed().as_millis() as u64 >= espera_ms as u64 {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+/// abre o vigia pela tarefa (elevada, sem UAC: a tarefa é do próprio usuário) se ele estiver instalado e parado
+pub fn iniciar() {
+    if !instalado() || vigia_rodando() {
+        return;
+    }
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("schtasks.exe").args(["/Run", "/TN", TAREFA]).creation_flags(0x0800_0000).spawn(); // CREATE_NO_WINDOW
 }

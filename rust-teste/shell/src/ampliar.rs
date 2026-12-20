@@ -56,7 +56,8 @@ struct Anim {
     h: HWND,
     from: RECT,
     to: RECT,
-    /// 1: barra padrão (botões e título); 2: janela de plug-in (botões menores); 4: maximizar/restaurar; 8: barra própria
+    /// 1: barra padrão (botões e título); 2: janela de plug-in (botões menores); 4: maximizar/restaurar; 8: barra própria;
+    /// 16: o retângulo final vem na foto nova (gancho do HCBT_MINMAX)
     flags: i32,
     start: f64,
     /// a: foto de antes (parada); b: foto já no tamanho novo (a que anima)
@@ -83,6 +84,12 @@ struct Anim {
     /// flags 4: a foto de antes (para estender as bordas quando a janela cresce)
     px: Vec<u8>,
     rad: f32,
+    /// flags 8: foto da janela de verdade já no layout novo, no mesmo recorte que a de antes (entra por cima dela)
+    n: Layer,
+    /// quando a foto do layout novo entrou
+    novo_at: u32,
+    /// duração do movimento (s)
+    dur: f32,
 }
 #[derive(Default)]
 struct St {
@@ -134,7 +141,7 @@ fn fade(an: &mut Anim) {
     } else {
         0.09
     };
-    for l in [&an.a, &an.b] {
+    for l in [&an.a, &an.b, &an.n] {
         if let (Some(fx), Some(c)) = (&l.fx, ui::comp_curve(&op, dur)) {
             unsafe {
                 let _ = fx.SetOpacity(&c);
@@ -344,24 +351,27 @@ fn schedule_show(h: HWND, delay_ms: u32) {
 /// velha e só depois pintam o tamanho novo (layout_velho, limite de 1,2 s); nos outros apps espera parar de mudar, com
 /// limite de 350 ms.
 fn check_ready(an: &mut Anim, now: u32) -> bool {
-    if an.min_hold != 0 && (now.wrapping_sub(an.min_hold) as i32) < 0 {
+    let movendo = an.min_hold != 0 && (now.wrapping_sub(an.min_hold) as i32) < 0;
+    if an.flags & 8 == 0 && movendo {
         return false; // ainda se mexendo
     }
     let el = now.wrapping_sub(an.poll_start);
     if an.flags & 8 != 0 && shell::setting("ampliar_esperar_layout", "1") != "1" {
         // ampliar_esperar_layout=0: a janela de verdade aparece logo no fim da animação, mesmo com o Chrome/Electron
-        // mostrando a imagem velha esticada até pintar o tamanho novo. O padrão voltou a esperar o layout (18/12: o
-        // usuário viu o Chrome esticado; GitHub #852 #645), com o teto de 500 ms abaixo
-        return true;
+        // ainda mostrando a imagem velha até pintar o tamanho novo. O padrão espera o layout (18/12: o usuário viu o
+        // Chrome esticado; GitHub #852 #645), com o teto de 500 ms abaixo
+        return !movendo;
     }
     if an.flags & 8 != 0 {
-        // limite de 500 ms (era 1,2 s): nos apps escuros (Claude, Discord) a comparação com a foto de antes quase nunca
-        // via o layout novo e a foto ficava os 1,2 s inteiros na tela (Discord, 16/12)
-        if el >= 500 {
+        // flags 8 confere já durante o movimento: o layout novo que chega no meio entra no mesmo recorte (troca_layout).
+        // Limite de 500 ms depois do fim do movimento (era 1,2 s): nos apps escuros (Claude, Discord) a comparação com a
+        // foto de antes quase nunca via o layout novo e a foto ficava os 1,2 s inteiros na tela (Discord, 16/12)
+        let fim = if an.min_hold != 0 && (an.min_hold.wrapping_sub(an.poll_start) as i32) > 0 { an.min_hold } else { an.poll_start };
+        if !movendo && now.wrapping_sub(fim) >= 500 {
             log!("ampliar: a página não mudou de layout em {el} ms, a foto sai assim mesmo");
             return true;
         }
-        let Some(sig) = signature(an.h, an.to) else { return el >= 350 };
+        let Some(sig) = signature(an.h, an.to) else { return !movendo && el >= 350 };
         // a janela de verdade mudou desde que apareceu e parou de mudar: o layout novo chegou
         if an.sig_first.is_empty() {
             an.sig_first = sig.clone();
@@ -394,6 +404,77 @@ fn check_ready(an: &mut Anim, now: u32) -> bool {
     stable && (an.changed || el >= 45)
 }
 
+/// quanto a foto do layout novo leva para entrar por cima da de antes (s)
+const NOVO_S: f32 = 0.10;
+/// Barra própria (Chrome/Electron, flags 4|8), a cada 15 ms enquanto a janela de verdade já está na tela por baixo das
+/// fotos. Quando o layout novo chega (no meio do movimento ou depois), a foto dela entra por cima da de antes, no mesmo
+/// recorte; no fim do movimento, com ela já opaca, as fotos saem de uma vez: por baixo está a mesma imagem, então não há
+/// troca visível (antes: a foto de antes esticada até o fim e depois misturada com a janela, texto dobrado; vídeo 18/12)
+/// false = acabou
+fn passo_leve(an: &mut Anim, now: u32) -> bool {
+    let movendo = an.min_hold != 0 && (now.wrapping_sub(an.min_hold) as i32) < 0;
+    if an.n.v.is_none() {
+        // alguns quadros para o Chromium apresentar alguma coisa depois de reaparecer
+        if now.wrapping_sub(an.poll_start) < 45 || !check_ready(an, now) {
+            return true;
+        }
+        if troca_layout(an, now) {
+            return true;
+        }
+        // sem a foto nova: espera o fim do movimento e mistura com a janela de verdade, como antes
+        if movendo {
+            return true;
+        }
+        free(&mut an.b);
+        fade(an);
+        return false;
+    }
+    if movendo || now.wrapping_sub(an.novo_at) < (NOVO_S * 1000.0) as u32 + 20 {
+        return true;
+    }
+    free(&mut an.a);
+    free(&mut an.b);
+    free(&mut an.n);
+    an.cut = true;
+    an.end = tick();
+    false
+}
+/// foto da janela de verdade (layout novo) no mesmo recorte e movimento da de antes, entrando por cima
+fn troca_layout(an: &mut Anim, now: u32) -> bool {
+    if an.dur <= 0.0 {
+        return false; // a de antes está esticada: não há recorte para seguir
+    }
+    let mut l = Layer::default();
+    let (mut w, mut hh) = (0, 0);
+    let mut bar = an.bar;
+    if !make_layer(&mut l, an.h, an.to, an.flags, &mut w, &mut hh, &mut bar, None) {
+        return false;
+    }
+    an.n = l;
+    let dur = an.dur;
+    let t0 = ((anim::now() - an.start) / 1000.0) as f32;
+    if !animate_clip(2, an, dur, t0) {
+        free(&mut an.n);
+        return false;
+    }
+    unsafe {
+        if let (Some(root), Some(vn)) = (&s().root, &an.n.v) {
+            let _ = root.AddVisual(vn, true, an.a.v.as_ref());
+        }
+        const F: usize = 12;
+        let op: Vec<f32> = (0..F).map(|k| {
+            let x = k as f32 / (F - 1) as f32;
+            x * x * (3.0 - 2.0 * x)
+        }).collect();
+        if let (Some(fx), Some(c)) = (&an.n.fx, ui::comp_curve(&op, NOVO_S)) {
+            let _ = fx.SetOpacity(&c);
+        }
+    }
+    an.novo_at = now;
+    log!("ampliar: foto do layout novo entrou {} ms depois de a janela aparecer", now.wrapping_sub(an.poll_start));
+    true
+}
+
 unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
         WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
@@ -413,7 +494,11 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
                     let now = tick();
                     let (mut more, mut any) = (false, false);
                     for an in s().anims.iter_mut() {
-                        if an.poll_start != 0 && !an.cut {
+                        if an.poll_start != 0 && !an.cut && an.flags & 8 != 0 && an.flags & 4 != 0 {
+                            let segue = passo_leve(an, now);
+                            more |= segue;
+                            any = true;
+                        } else if an.poll_start != 0 && !an.cut {
                             if check_ready(an, now) {
                                 if an.flags & 8 != 0 {
                                     free(&mut an.b); // o fundo: daqui para a frente aparece a janela de verdade
@@ -453,6 +538,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
                             let mut an = s().anims.remove(i);
                             free(&mut an.a);
                             free(&mut an.b);
+                            free(&mut an.n);
                         } else {
                             i += 1;
                         }
@@ -666,7 +752,7 @@ fn animate(l: &Layer, an: &Anim, t0: f32, w: u32, hh: u32, fade_in: f32) {
     let base = if an.flags & 8 != 0 { ease_out_zoom } else { ease_in_out };
     // "Animações líquidas": a mola do rust-glass (criticamente amortecida, período = a duração do movimento); a espera
     // pelo layout do Chrome/Electron (até 0,5 s) continua antes, igual
-    let liq = comum::liquido::ligado() && !anim::reduce_motion();
+    let liq = comum::liquido::em_tudo() && !anim::reduce_motion();
     let d = move_s().max(0.05);
     let norm = anim::spring(d, d, 1.0).max(1e-3);
     let curva = |x: f32| if liq { (anim::spring(x * d, d, 1.0) / norm).min(1.0) } else { base(x) };
@@ -811,18 +897,36 @@ fn grow(an: &mut Anim) -> bool {
         }
     }
     an.a.surf = Some(sf);
-    an.px = Vec::new();
+    // an.px fica: layout_velho compara a janela de verdade com ela (barra própria)
     true
 }
 /// sai rápido e assenta devagar
 fn ease_out_zoom(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
-/// a camada (sem esticar, presa no canto de cima à esquerda) com o recorte indo do retângulo de antes ao novo
-fn animate_clip(which_b: bool, an: &mut Anim, dur: f32) -> bool {
+/// a curva do recorte do maximizar/restaurar: "Como no macOS" a de sempre (ease_out_zoom); "Em tudo" a mola do
+/// rust-glass (criticamente amortecida, período = a duração). A duração já vem com a velocidade das animações
+fn curva_zoom(t: f32, dur: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if comum::liquido::em_tudo() && !anim::reduce_motion() {
+        let d = dur.max(0.05);
+        return (anim::spring(t * d, d, 1.0) / anim::spring(d, d, 1.0).max(1e-3)).min(1.0);
+    }
+    ease_out_zoom(t)
+}
+/// a camada (sem esticar, presa no canto de cima à esquerda) com o recorte indo do retângulo de antes ao novo.
+/// which: 0 a foto de antes, 1 a segunda, 2 a do layout novo; t0: segundos do movimento que já passaram (entra no meio)
+fn animate_clip(which: u8, an: &mut Anim, dur: f32, t0: f32) -> bool {
     let Some(dev) = ui::comp() else { return false };
     let (from, to, rad) = (an.from, an.to, an.rad);
-    let l = if which_b { &mut an.b } else { &mut an.a };
+    let dur = dur.max(0.02);
+    let t0 = t0.clamp(0.0, dur);
+    let rest = (dur - t0).max(0.02);
+    let l = match which {
+        0 => &mut an.a,
+        1 => &mut an.b,
+        _ => &mut an.n,
+    };
     if l.clip.is_none() {
         l.clip = unsafe { dev.CreateRectangleClip().ok() };
     }
@@ -840,7 +944,7 @@ fn animate_clip(which_b: bool, an: &mut Anim, dur: f32) -> bool {
     let (mut ox, mut oy, mut cw, mut ch, mut rr_) = (vec![0f32; K], vec![0f32; K], vec![0f32; K], vec![0f32; K], vec![0f32; K]);
     let tmp = Anim { from, to, ..Default::default() };
     for k in 0..K {
-        let e = ease_out_zoom(k as f32 / (K - 1) as f32);
+        let e = curva_zoom((t0 + rest * k as f32 / (K - 1) as f32) / dur, dur);
         let r = at(&tmp, e);
         ox[k] = r.left as f32 - vx;
         oy[k] = r.top as f32 - vy;
@@ -849,23 +953,23 @@ fn animate_clip(which_b: bool, an: &mut Anim, dur: f32) -> bool {
         rr_[k] = r0 + (r1 - r0) * e;
     }
     unsafe {
-        if let Some(c) = ui::comp_curve(&ox, dur) {
+        if let Some(c) = ui::comp_curve(&ox, rest) {
             let _ = v.SetOffsetX(&c);
         }
-        if let Some(c) = ui::comp_curve(&oy, dur) {
+        if let Some(c) = ui::comp_curve(&oy, rest) {
             let _ = v.SetOffsetY(&c);
         }
         let _ = sc.SetScaleX2(1.0);
         let _ = sc.SetScaleY2(1.0);
         let _ = clip.SetLeft2(0.0);
         let _ = clip.SetTop2(0.0);
-        if let Some(c) = ui::comp_curve(&cw, dur) {
+        if let Some(c) = ui::comp_curve(&cw, rest) {
             let _ = clip.SetRight(&c);
         }
-        if let Some(c) = ui::comp_curve(&ch, dur) {
+        if let Some(c) = ui::comp_curve(&ch, rest) {
             let _ = clip.SetBottom(&c);
         }
-        if let Some(c) = ui::comp_curve(&rr_, dur) {
+        if let Some(c) = ui::comp_curve(&rr_, rest) {
             let _ = clip.SetTopLeftRadiusX(&c);
             let _ = clip.SetTopLeftRadiusY(&c);
             let _ = clip.SetTopRightRadiusX(&c);
@@ -899,12 +1003,15 @@ pub fn start(h: HWND, from: RECT, to: RECT, flags: i32, bar: u32) -> bool {
     }
     let t0 = anim::now();
     // "Animações líquidas": maximizar/restaurar no meio da outra parte de onde a foto anterior está agora (interrompível)
-    let from = if comum::liquido::ligado() {
+    let from = if comum::liquido::em_tudo() {
         match s().anims.iter().rev().find(|x| x.h == h && x.end > tick()) {
             Some(velha) => {
                 let d = move_s().max(0.05);
                 let t = (((t0 - velha.start) / 1000.0) as f32).max(0.0);
-                if t < d {
+                if velha.dur > 0.0 && t < velha.dur {
+                    // a anterior andava pelo recorte (animate_clip)
+                    at(velha, curva_zoom(t / velha.dur, velha.dur))
+                } else if velha.dur <= 0.0 && t < d {
                     let e = (anim::spring(t, d, 1.0) / anim::spring(d, d, 1.0).max(1e-3)).min(1.0);
                     at(velha, e)
                 } else {
@@ -952,6 +1059,7 @@ pub fn start(h: HWND, from: RECT, to: RECT, flags: i32, bar: u32) -> bool {
         for velha in s().anims.iter_mut().filter(|x| x.h == h) {
             free(&mut velha.a);
             free(&mut velha.b);
+            free(&mut velha.n);
         }
         s().anims.retain(|x| x.h != h);
     }
@@ -1001,7 +1109,7 @@ pub fn fechar(h: HWND, bar: isize) -> bool {
     // "Animações líquidas": fechou no meio da abertura: a foto parte de onde a janela estava crescendo e volta ao ícone
     // (só olha agora: a miniatura sai depois que a foto deu certo; se a foto da janela escondida falhar, o fechar é o de
     // sempre e a miniatura sai sozinha quando a janela some)
-    let volta = if comum::liquido::ligado() { crate::abrir::agora(h) } else { None };
+    let volta = if comum::liquido::em_tudo() { crate::abrir::agora(h) } else { None };
     let t0 = anim::now();
     let mut an = Anim { h, from: vis, to: vis, start: t0, ..Default::default() };
     if bar & 0x100_0000 != 0 {
@@ -1049,7 +1157,7 @@ pub fn fechar(h: HWND, bar: isize) -> bool {
     let (mut ox, mut oy, mut sx, mut sy, mut op) = (vec![0f32; K], vec![0f32; K], vec![0f32; K], vec![0f32; K], vec![0f32; K]);
     for k in 0..K {
         let t = k as f32 / (K - 1) as f32;
-        let (q, o) = if comum::liquido::ligado() && !anim::reduce_motion() {
+        let (q, o) = if comum::liquido::em_tudo() && !anim::reduce_motion() {
             // "Animações líquidas": o fechar do popup do rust-glass: a forma na mola 0,30 / 0,95 e a presença na
             // 0,24 / 1,0 (some em smoothstep(0; 0,4) dela)
             let ts = t * d;
@@ -1116,8 +1224,9 @@ pub fn second_photo(h: HWND) {
     let (mut w, mut hh) = (0, 0);
     {
         let an = &mut s().anims[i];
-        // nossos apps (maximizar/restaurar de verdade): o retângulo final é o de agora
-        if an.flags & 4 != 0 && an.flags & 3 == 0 {
+        // maximizar/restaurar de verdade (nossos apps; 16: o gancho do HCBT_MINMAX da DLL, também com a nossa barra,
+        // flags 1/3): o retângulo final é o de agora
+        if an.flags & 4 != 0 && (an.flags & 3 == 0 || an.flags & 16 != 0) {
             let mut r = frame_bounds(h);
             unsafe {
                 if IsZoomed(h).as_bool() {
@@ -1154,10 +1263,14 @@ pub fn second_photo(h: HWND) {
             }
         }
         let mut dur = zoom_s();
-        // barra própria: a foto estica até o tamanho novo. Sem esticar, o layout velho ficava parado no canto com o resto
-        // vazio até a página se ajeitar (issue #352)
-        if leve || !(grow(an) && animate_clip(false, an, dur)) {
+        // Nunca estica (barra própria também): a foto de antes fica no tamanho real, presa no canto de cima à esquerda, e
+        // o recorte vai do retângulo de antes ao novo. Esticada, ela ficava 1,6x mais larga e da mesma altura ao maximizar
+        // (achatada ao restaurar) e no fim se misturava com o layout novo (vídeo 18/12). O resto vazio do #352 agora dura
+        // pouco: o layout novo do Chrome/Electron entra no mesmo recorte assim que chega (passo_leve)
+        an.dur = dur;
+        if !(grow(an) && animate_clip(0, an, dur, 0.0)) {
             dur = move_s();
+            an.dur = 0.0; // esticada: a foto do layout novo não tem recorte para seguir
             let (wa, ha) = (an.wa, an.ha);
             animate(&an.a, an, 0.0, wa, ha, 0.0);
         }
@@ -1188,7 +1301,7 @@ pub fn second_photo(h: HWND) {
         if make_layer(&mut lb, h, to, flags, &mut w, &mut hh, &mut bc, None) {
             let an = &mut s().anims[i];
             an.b = lb;
-            if animate_clip(true, an, zoom_s()) {
+            if animate_clip(1, an, zoom_s(), 0.0) {
                 unsafe {
                     if let (Some(root), Some(vb), Some(va)) = (&s().root, &an.b.v, &an.a.v) {
                         let _ = root.AddVisual(vb, true, va);
@@ -1201,7 +1314,7 @@ pub fn second_photo(h: HWND) {
             }
         }
     } else {
-        clipped = animate_clip(false, &mut s().anims[i], zoom_s());
+        clipped = animate_clip(0, &mut s().anims[i], zoom_s(), 0.0);
     }
     if clipped {
         let an = &mut s().anims[i];

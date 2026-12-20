@@ -1,16 +1,16 @@
 {
-  "tag_name": "build-71",
-  "name": "build-71",
-  "published_at": "2026-12-16T08:13:41Z",
+  "tag_name": "build-72",
+  "name": "build-72",
+  "published_at": "2026-12-20T05:23:49Z",
   "html_url": "https://gitlab.com/renzyx/WacOS/-/tree/downloads",
-  "commit": "c1007f1695f326739a1525ab99bde6c9f113f584",
-  "body": "- 79 community pull requests from 26 contributors.\n- Screen Time in Settings, and export/import/reset of your preferences.\n- Default Apps, folder slideshow wallpaper and Siri's new wave effect.\n- Mac buttons back on Helium and Thorium; new VS Code and Rust Discord supported.\n- Spotlight no longer crashes on some app icons.\n- Alerts: Alt+F4 no longer leaves a blank box; long alerts fit the screen.\n- Dock background follows the icons; the side Dock is no longer cut.\n- Apps no longer freeze for seconds after an update.",
+  "commit": "9bdcd1705b52df9088c9f08cc88317fa5211be2c",
+  "body": "- 114 community pull requests from 16 contributors, more than 70 bug fixes.\n- Liquid spring animations, with speed and scope options.\n- New System 1 theme, dynamic wallpapers and Photo Booth.\n- Mac alerts for every Windows box; Screen Mirroring; SF Symbols in every app.\n- Animations follow your screen's refresh rate; Dock flicker fixed.\n- Alt+Tab opens instantly; no freezes when the disk is busy.\n- Maximized windows fill the screen again; maximize animated in every app.\n- Safari comes in a later build.",
   "assets": [
     {
-      "name": "WacOS-build-71.zip",
-      "browser_download_url": "https://gitlab.com/renzyx/WacOS/-/raw/downloads/WacOS-build-71.zip",
-      "digest": "sha256:a1c0dceeac3ab3d3e1ed2399a9f69e7ea74282a98f90439749457752400091c6",
-      "size": 217557421
+      "name": "WacOS-build-72.zip",
+      "browser_download_url": "https://gitlab.com/renzyx/WacOS/-/raw/downloads/WacOS-build-72.zip",
+      "digest": "sha256:3fef4d5538a50e6f7b7d46170506a14821a928cece3e89d47a845ae6d423cafb",
+      "size": 224795205
     }
   ]
 }

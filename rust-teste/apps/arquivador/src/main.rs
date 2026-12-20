@@ -1360,9 +1360,18 @@ fn draw() {
             let max_scroll = s().rows.len().saturating_sub(count.max(1));
             let state = s();
             state.scroll = state.scroll.min(max_scroll);
-            for (offset, e) in state.rows.iter().skip(state.scroll).take(count).enumerate() {
-                let y = top + ROW + offset as f32 * ROW;
-                let select = state.selected.contains(&(offset + state.scroll));
+            // "Animações líquidas": as linhas deslizam até a posição numa mola SMOOTH do rust-glass (a rolagem
+            // continua contada em linhas; só o desenho anda entre elas)
+            let visto = rolo_suave(state.scroll as f32);
+            let primeira = (visto.floor().max(0.0) as usize).min(state.rows.len());
+            let fracao = visto - primeira as f32;
+            let animando = (visto - state.scroll as f32).abs() > 0.001;
+            if animando {
+                ui::push_clip(rf(0.0, top + ROW, w, body_bottom));
+            }
+            for (offset, e) in state.rows.iter().skip(primeira).take(count + animando as usize).enumerate() {
+                let y = top + ROW + (offset as f32 - fracao) * ROW;
+                let select = state.selected.contains(&(offset + primeira));
                 if select || offset % 2 == 0 {
                     ui::fill(
                         rf(14.0, y, w - 14.0, y + ROW),
@@ -1403,6 +1412,9 @@ fn draw() {
                         if i == 0 { ink() } else { subtle() },
                     );
                 }
+            }
+            if animando {
+                ui::pop_clip();
             }
             if s().entries.is_empty() && !busy && s().status.is_empty() {
                 label(
@@ -2000,4 +2012,24 @@ fn main() {
         _ => (),
     }
     ui::run();
+}
+
+/// a rolagem desenhada (em linhas), seguindo a real numa mola SMOOTH do rust-glass com "Animações líquidas"
+fn rolo_suave(alvo: f32) -> f32 {
+    if !comum::liquido::ligado() || comum::liquido::reduzir_movimento() {
+        return alvo;
+    }
+    thread_local! {
+        static MOLA: std::cell::RefCell<(comum::liquido::Spring, comum::liquido::Relogio)> = std::cell::RefCell::new((comum::liquido::Spring::new(0.0), Default::default()));
+    }
+    MOLA.with(|m| {
+        let mut m = m.borrow_mut();
+        let dt = m.1.dt();
+        if m.0.step_within(alvo, comum::liquido::Tuning::SMOOTH, dt, 0.002) {
+            ui::invalidate();
+        } else {
+            m.1.parar();
+        }
+        m.0.value
+    })
 }

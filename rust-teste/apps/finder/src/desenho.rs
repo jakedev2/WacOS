@@ -109,6 +109,10 @@ pub fn strokes(rt: &ID2D1RenderTarget, b: &ID2D1Brush, segs: &[(Ponto, Ponto)], 
 }
 pub fn draw_glyph(rt: &ID2D1RenderTarget, g: u16, r: RectF, b: &ID2D1Brush, tf: Option<&IDWriteTextFormat>) {
     unsafe {
+        // o SF Symbol do macOS no lugar do glifo da Segoe (barra de ferramentas, menus, lista)
+        if comum::simbolo::texto_icone(rt, &String::from_utf16_lossy(&[g]), tf.unwrap_or(&s().f.glyph), r, b) {
+            return;
+        }
         rt.DrawText(&[g], tf.unwrap_or(&s().f.glyph), &r, b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
     }
 }
@@ -1334,7 +1338,9 @@ pub unsafe fn draw_toolbar(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1Solid
             cap(tool_rect(TB_V_ICONS), 0.0, 18.0);
         }
         cap(tool_rect(TB_GROUP), 0.0, 18.0);
-        cap(u(tool_rect(TB_SHARE), tool_rect(TB_ACTION)), 0.0, 18.0); // Compartilhar, Etiquetas e ⋯ juntos
+        // Compartilhar, Etiquetas e ⋯ juntos (na janela estreita só o ⋯)
+        let sh = tool_rect(TB_SHARE);
+        cap(if sh.right > sh.left { u(sh, tool_rect(TB_ACTION)) } else { tool_rect(TB_ACTION) }, 0.0, 18.0);
         if !search_expanded() {
             cap(tool_rect(TB_SEARCH), 0.0, if crate::golden() { 18.0 } else { 19.0 });
         }

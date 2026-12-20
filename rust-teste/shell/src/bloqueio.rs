@@ -397,6 +397,10 @@ fn clamp01(v: f32) -> f32 {
     v.clamp(0.0, 1.0)
 }
 unsafe fn glyph(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, g: u16, size: f32, c: Ponto) {
+    // o SF Symbol do macOS quando a SF Pro está no PC (a tela de bloqueio do Mac usa os símbolos)
+    if comum::simbolo::segoe(&dc.cast().unwrap(), g, (c.x, c.y), size, &br.cast().unwrap()) {
+        return;
+    }
     if let Some(l) = lay(&String::from_utf16_lossy(&[g]), &ui::icon_family(), size, DWRITE_FONT_WEIGHT_NORMAL, 60.0, false) {
         let mut tm = DWRITE_TEXT_METRICS::default();
         let _ = l.GetMetrics(&mut tm);

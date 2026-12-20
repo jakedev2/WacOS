@@ -535,10 +535,29 @@ pub fn bluetooth() -> Page {
         mine.rows.push(note("Nenhum dispositivo emparelhado."));
     }
     p.groups.push(mine);
-    p.groups.push(g(vec![button("Novo dispositivo", "Adicionar…", || {
-        let s = std::env::var("SystemRoot").unwrap_or("C:\\Windows".into());
-        shell_open(&format!("{s}\\System32\\DevicePairingWizard.exe"), None);
-    }, "")], "Dispositivos Próximos", ""));
+    // Dispositivos Próximos, como no Mac: a busca roda enquanto a página está aberta (bt_parear.rs), sem o assistente
+    // "Adicionar um dispositivo" do Windows
+    crate::bt_parear::buscar();
+    let mut perto = g(vec![], "Dispositivos Próximos", "");
+    let pareando = crate::bt_parear::pareando();
+    for a in crate::bt_parear::achados() {
+        let (id, nm) = (a.id.clone(), a.nome.clone());
+        let rotulo = if pareando == a.id { "Conectando…" } else { "Conectar" };
+        perto.rows.push(button(&a.nome, rotulo, move || crate::bt_parear::parear(id.clone(), nm.clone()), ""));
+    }
+    let erro = crate::bt_parear::erro();
+    if !erro.is_empty() {
+        perto.rows.push(note(&erro));
+    }
+    if crate::bt_parear::buscando() {
+        perto.rows.push(note("Procurando…"));
+    } else if perto.rows.is_empty() {
+        perto.rows.push(button("Nenhum dispositivo encontrado. Coloque o acessório no modo de emparelhamento.", "Procurar de Novo", || {
+            crate::bt_parear::buscar();
+            rebuild();
+        }, ""));
+    }
+    p.groups.push(perto);
     p.groups.push(crate::w_rede::grupo_bt());
     p.groups.push(plain(buttons(vec![("Avançado…", f0(|| open_uri("ms-settings:bluetooth")))])));
     p
@@ -1560,7 +1579,7 @@ pub fn aparencia_golden() -> Page {
     // issue #33: a foto é lida uma vez, ao montar a página (não a cada quadro)
     let mut photo = std::env::var("USERPROFILE").map(|p| format!("{p}\\Pictures\\Wallpapers macOS\\macOS 27\\macos-27-golden-4096x2160-27635.jpg")).unwrap_or_default();
     if photo.is_empty() || !std::path::Path::new(&photo).exists() {
-        photo = sys::wallpaper();
+        photo = sys::wallpaper_rapido(); // sem COM ao Explorador ao montar a página
     }
     let mut prev = custom(196.0, move |c, rr| unsafe {
         text(c, "Liquid Glass", rf(rr.left + 10.0, rr.top + 9.5, rr.left + 160.0, rr.top + 29.5), &c.body, c.text);

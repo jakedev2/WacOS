@@ -1189,7 +1189,28 @@ pub fn col_max_x() -> f32 {
 /// Posicao escolhida pelo usuario, ou a ultima coluna por padrao.
 pub fn col_scroll_x() -> f32 {
     let max = col_max_x();
-    s().col_offset.unwrap_or(max).clamp(0.0, max)
+    let alvo = s().col_offset.unwrap_or(max).clamp(0.0, max);
+    if !comum::liquido::ligado() || comum::liquido::reduzir_movimento() {
+        return alvo;
+    }
+    // "Animações líquidas": as colunas deslizam até o lugar numa mola SMOOTH do rust-glass (interrompível)
+    thread_local! {
+        static MOLA: std::cell::RefCell<(comum::liquido::Spring, comum::liquido::Relogio, bool)> = std::cell::RefCell::new(Default::default());
+    }
+    MOLA.with(|m| {
+        let mut m = m.borrow_mut();
+        if !m.2 {
+            m.0 = comum::liquido::Spring::new(alvo);
+            m.2 = true;
+        }
+        let dt = m.1.dt();
+        if m.0.step_within(alvo, comum::liquido::Tuning::SMOOTH, dt, 0.05) {
+            crate::invalidate();
+        } else {
+            m.1.parar();
+        }
+        m.0.value
+    })
 }
 // Na borda direita, a próxima coluna ou prévia deve continuar visível.
 fn column_offset(x: f32, max: f32) -> Option<f32> {

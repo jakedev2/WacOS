@@ -197,7 +197,7 @@ static CTLS: &[Ctl] = &[
     Ctl { id: "mission", name: "Mission Control", cat: "Mesa e Finder", w: 1, h: 1, sym: "rectangle.3.group", fb: 0xE7C4 },
     Ctl { id: "organizador", name: "Organizador Visual", cat: "Mesa e Finder", w: 1, h: 1, sym: "proprio.organizador", fb: 0xE7C4 },
     Ctl { id: "espelhar", name: "Espelhar Tela", cat: "Tela e Brilho", w: 1, h: 1, sym: "rectangle.on.rectangle", fb: 0xEC15 },
-    Ctl { id: "escuro", name: "Modo Escuro", cat: "Tela e Brilho", w: 1, h: 1, sym: "circle.lefthalf.filled", fb: 0xE793 },
+    Ctl { id: "escuro", name: "Modo Escuro", cat: "Tela e Brilho", w: 1, h: 1, sym: "proprio.aparencia", fb: 0xE793 },
     Ctl { id: "captura", name: "Captura de Tela", cat: "Captura de Tela", w: 1, h: 1, sym: "proprio.captura", fb: 0xE722 },
     Ctl { id: "foco", name: "Foco", cat: "Foco", w: 2, h: 1, sym: "moon.fill", fb: 0xE708 },
     Ctl { id: "tela", name: "Tela", cat: "Tela e Brilho", w: 4, h: 1, sym: "sun.max", fb: 0xE706 },
@@ -231,6 +231,8 @@ enum Det {
     Foco = 2,
     Tela = 3,
     Som = 4,
+    /// o Espelhamento de Tela (espelhar.rs): em todos os temas, também no Sequoia e no Leopard
+    Espelhar = 5,
 }
 #[derive(Clone)]
 pub(crate) struct Out {
@@ -292,6 +294,10 @@ struct C {
     foto: Option<(f32, f32)>,
     /// "Animações líquidas" (comum::liquido): o toque, os botões dos sliders e o claro/escuro conforme o fundo
     liq: Liq,
+    /// Sequoia/Leopard: o Espelhamento de Tela entrando no lugar da grade (mola do comum::liquido, 0 → 1)
+    esp: liquido::Spring,
+    esp_rel: liquido::Relogio,
+    esp_movendo: bool,
 }
 /// o estado das interações do rust-glass na Central (Tahoe/Golden Gate com vidro real)
 #[derive(Default)]
@@ -361,6 +367,9 @@ fn c() -> &'static mut C {
         down_pt: pt(0.0, 0.0),
         foto: None,
         liq: Liq { escuro: 1.0, ..Default::default() },
+        esp: liquido::Spring::new(1.0),
+        esp_rel: liquido::Relogio::default(),
+        esp_movendo: false,
     })
 }
 fn tahoe() -> bool {
@@ -498,6 +507,9 @@ fn panel_h() -> f32 {
         // editando, o Mac não mostra o botão embaixo (o OK fica na galeria; Finder-Control-Center-Edit.png)
         let base = h + if c().editing { EDIT_ROWS as f32 * (T_CAP + T_G) + T_M } else { T_EDIT_GAP + T_EDIT + T_M };
         return if c().detail.is_some() { base.max(T_M + detail_h() + T_M) } else { base };
+    }
+    if c().detail == Some(Det::Espelhar) {
+        return M + detail_h() + M;
     }
     M + CONN_H + G + BLOCK + G + BLOCK + G + BLOCK + G + EDIT + M
 }
@@ -1650,6 +1662,23 @@ pub(crate) unsafe fn sym(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, nam
 }
 /// o mesmo, com o traço engrossado `peso` px de cada lado: na Central do Sequoia os símbolos são semibold, bem mais
 /// cheios que os SVG (peso regular) de icones\simbolos
+/// o peso dos SF Symbols da Central: medium, o mais perto das capturas do macOS 26/27 (o traço do Wi-Fi e dos sóis
+/// tem ~12 % da altura do símbolo; o regular dos .svg ficava fino e o semibold grosso demais)
+/// um SF Symbol da fonte no tamanho de fonte `em` (pt), centrado na caixa `r`, como o macOS desenha os símbolos da
+/// Central: cada um no tamanho dele. Sem a fonte (ou nos desenhos próprios), o `sym` encaixado na caixa
+pub(crate) unsafe fn sym_em(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &str, fb: u16, r: RectF, em: f32, cl: Cor) {
+    if !liquid::leopard() && !liquid::system1() && !name.starts_with("proprio.") && camadas_secundarias(name).is_empty() {
+        br.SetColor(&cl);
+        let rt: ID2D1RenderTarget = dc.cast().unwrap();
+        if comum::sf_simbolos::draw_em(&rt, name, ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0), em, &br.cast().unwrap(), cc_peso()) {
+            return;
+        }
+    }
+    sym(dc, br, name, fb, r, cl);
+}
+fn cc_peso() -> f32 {
+    std::env::var("WACOS_CC_PESO").ok().and_then(|v| v.parse().ok()).unwrap_or(comum::sf_simbolos::MEDIUM)
+}
 unsafe fn sym_peso(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &str, fb: u16, r: RectF, cl: Cor, peso: f32) {
     br.SetColor(&cl);
     // AirDrop e Organizador Visual: os símbolos da Central do Mac não existem entre os SF Symbols públicos (a pasta
@@ -1658,14 +1687,15 @@ unsafe fn sym_peso(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &st
     // Organizador Visual: três quadradinhos cheios em coluna à esquerda e um retângulo arredondado vazado à direita
     if name == "proprio.airdrop" || name == "proprio.organizador" {
         let (cx, cy, hh) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, (r.right - r.left).min(r.bottom - r.top));
-        let wd = hh * 0.085 + peso * 2.0;
+        let wd = hh * if name == "proprio.airdrop" { 0.075 } else { 0.085 } + peso * 2.0;
         if name == "proprio.airdrop" {
-            let raio = hh * 0.53;
+            // arcos de 8,6 / 6,0 / 3,4 pt num símbolo de 19 (Finder-Control-Center.png a 2×)
+            let raio = hh * 0.475;
             // a abertura embaixo deixa o desenho mais curto embaixo: desce o centro para ficar no meio do quadro
             let cy = cy + raio * 0.146;
             let props = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, ..Default::default() };
             let ss = ui::d2d().CreateStrokeStyle(&props, None).ok();
-            for k in [1.0f32, 0.68, 0.36] {
+            for k in [1.0f32, 0.67, 0.35] {
                 let rr = raio * k - wd / 2.0;
                 let (dx, dy) = (rr * 0.7071, rr * 0.7071);
                 if let Ok(g) = ui::d2d().CreatePathGeometry() {
@@ -1678,7 +1708,7 @@ unsafe fn sym_peso(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &st
                     }
                 }
             }
-            dc.FillEllipse(&ell(pt(cx, cy), raio * 0.13, raio * 0.13), br);
+            dc.FillEllipse(&ell(pt(cx, cy), raio * 0.15, raio * 0.15), br);
         } else {
             let (lw, lh) = (hh * 1.47, hh);
             let (x0, y0) = (cx - lw / 2.0, cy - lh / 2.0);
@@ -1687,9 +1717,68 @@ unsafe fn sym_peso(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &st
                 let y = y0 + (lh - q) * i as f32 / 2.0;
                 dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rf(x0, y, x0 + q, y + q), radiusX: q * 0.22, radiusY: q * 0.22 }, br);
             }
+            // a janela grande é a camada secundária do símbolo (mais apagada que os três quadradinhos)
             let caixa = rf(x0 + lw * 0.29 + wd / 2.0, y0 + wd / 2.0, x0 + lw - wd / 2.0, y0 + lh - wd / 2.0);
+            br.SetColor(&col(cl.r, cl.g, cl.b, cl.a * 0.55));
             dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: caixa, radiusX: lw * 0.11, radiusY: lw * 0.11 }, br, wd, None);
+            br.SetColor(&cl);
         }
+        return;
+    }
+    // sun.min.fill (não há no pacote de .svg): o disco cheio com oito pontos em volta, como o "Tela" das capturas
+    // (macOS 27 a 2×: disco de 7,5 pt e pontos de 1,5 pt a 6,3 pt do centro, num símbolo de 14)
+    if name == "proprio.sol.min" {
+        let (cx, cy, hh) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, (r.right - r.left).min(r.bottom - r.top));
+        let k = hh / 14.2;
+        dc.FillEllipse(&ell(pt(cx, cy), 3.75 * k, 3.75 * k), br);
+        for i in 0..8 {
+            let a = i as f32 * std::f32::consts::FRAC_PI_4;
+            dc.FillEllipse(&ell(pt(cx + a.cos() * 6.3 * k, cy + a.sin() * 6.3 * k), 0.8 * k, 0.8 * k), br);
+        }
+        return;
+    }
+    // Modo Escuro: o símbolo de aparência das capturas (macOS 26 e 27), que não está no pacote: anel grosso, a metade
+    // direita cheia e, no meio, um círculo menor com as metades trocadas (22,5 pt; anel de 2,5; miolo de 8,6)
+    if name == "proprio.aparencia" {
+        let (cx, cy, hh) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, (r.right - r.left).min(r.bottom - r.top));
+        let k = hh / 22.5;
+        let (anel, rr, ri) = (2.5 * k, 11.25 * k, 4.3 * k);
+        dc.DrawEllipse(&ell(pt(cx, cy), rr - anel / 2.0, rr - anel / 2.0), br, anel, None);
+        let rd = rr - anel + 0.3 * k;
+        let arco = |sk: &ID2D1GeometrySink, para: Ponto, raio: f32, horario: bool| {
+            sk.AddArc(&D2D1_ARC_SEGMENT { point: para, size: D2D_SIZE_F { width: raio, height: raio }, rotationAngle: 0.0, sweepDirection: if horario { D2D1_SWEEP_DIRECTION_CLOCKWISE } else { D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE }, arcSize: D2D1_ARC_SIZE_SMALL });
+        };
+        if let Ok(g) = ui::d2d().CreatePathGeometry() {
+            if let Ok(sk) = g.Open() {
+                // a metade direita sem a metade direita do miolo
+                sk.BeginFigure(pt(cx, cy - rd), D2D1_FIGURE_BEGIN_FILLED);
+                arco(&sk, pt(cx, cy + rd), rd, true);
+                sk.AddLine(pt(cx, cy + ri));
+                arco(&sk, pt(cx, cy - ri), ri, false);
+                sk.EndFigure(D2D1_FIGURE_END_CLOSED);
+                // a metade esquerda do miolo
+                sk.BeginFigure(pt(cx, cy - ri), D2D1_FIGURE_BEGIN_FILLED);
+                arco(&sk, pt(cx, cy + ri), ri, false);
+                sk.EndFigure(D2D1_FIGURE_END_CLOSED);
+                let _ = sk.Close();
+                dc.FillGeometry(&g, br, None);
+            }
+        }
+        return;
+    }
+    // Captura de Tela no Golden Gate: a janela com a barra de título e a faixa cheia embaixo, como no lugar da Captura
+    // em Finder-Control-Center.png (25 × 20 pt, contorno de 1,7 na camada secundária, faixa de 15,7 × 3,5)
+    if name == "proprio.captura" && liquid::golden() {
+        let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+        let k = ((r.right - r.left) / 25.3).min((r.bottom - r.top) / 19.9);
+        let (w2, h2, t) = (25.3 * k / 2.0, 19.9 * k / 2.0, 1.7 * k);
+        br.SetColor(&col(cl.r, cl.g, cl.b, cl.a * 0.55));
+        let fora = rf(cx - w2 + t / 2.0, cy - h2 + t / 2.0, cx + w2 - t / 2.0, cy + h2 - t / 2.0);
+        dc.DrawRoundedRectangle(&comum::rr(fora, 3.2 * k, 3.2 * k), br, t, None);
+        dc.FillRectangle(&rf(fora.left, cy - h2 + 4.4 * k - t / 2.0, fora.right, cy - h2 + 4.4 * k + t / 2.0), br);
+        br.SetColor(&cl);
+        let fy = cy - h2 + 12.5 * k;
+        dc.FillRoundedRectangle(&comum::rr(rf(cx - 7.85 * k, fy, cx + 7.85 * k, fy + 3.5 * k), 1.1 * k, 1.1 * k), br);
         return;
     }
     // Captura de Tela: o "camera.viewfinder" da Central do macOS 26 (não está entre os SVG de icones\simbolos): a
@@ -1726,7 +1815,8 @@ unsafe fn sym_peso(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &st
         let props = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, ..Default::default() };
         let ss = ui::d2d().CreateStrokeStyle(&props, None).ok();
         if name == "proprio.bluetooth" {
-            let (h, a, wd) = (hh * 0.40, hh * 0.21, hh * 0.085 + peso * 2.0);
+            // traço de ~2 pt no símbolo de 18 das capturas (era 1,7)
+            let (h, a, wd) = (hh * 0.41, hh * 0.22, hh * 0.105 + peso * 2.0);
             if let Ok(g) = ui::d2d().CreatePathGeometry() {
                 if let Ok(sk) = g.Open() {
                     sk.BeginFigure(pt(cx - a, cy - h * 0.5), D2D1_FIGURE_BEGIN_HOLLOW);
@@ -1757,6 +1847,11 @@ unsafe fn sym_peso(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &st
     // símbolos em camadas, como o Mac desenha a Central (pedido do broco no Discord: "sections that aren't fully
     // opacity like the timer icon"); o Leopard (10.5) não tinha isso
     let sec = if liquid::leopard() { &[][..] } else { camadas_secundarias(name) };
+    // o SF Symbol de verdade, da SF Pro que o usuário baixou da Apple, no peso da Central (sem ela: .svg e Segoe).
+    // Leopard e System 1 ficam com os desenhos da época deles
+    if peso == 0.0 && sec.is_empty() && !liquid::leopard() && !liquid::system1() && comum::sf_simbolos::draw(&rt, name, r, &br.cast().unwrap(), cc_peso(), 0.0) {
+        return;
+    }
     // o Wi-Fi fica no traço do SVG: engrossado, os vãos entre os arcos quase somem (no Mac eles aparecem bem)
     if peso > 0.0 && name != "wifi" && sec.is_empty() && simbolo::draw_peso(&rt, name, r, &br.cast().unwrap(), peso) {
         return;
@@ -1777,7 +1872,10 @@ unsafe fn sym_peso(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &st
         tf
     });
     let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
-    dc.DrawText(&[fb], &*tf, &rf(cx - s / 2.0, cy - s / 2.0, cx + s / 2.0, cy + s / 2.0), br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+    // nem a fonte nem o desenho próprio pelo nome: o SF Symbol (ou desenho) do glifo da Segoe, e só então a Segoe
+    if !simbolo::segoe(&rt, fb, (cx, cy), s, &br.cast().unwrap()) {
+        dc.DrawText(&[fb], &*tf, &rf(cx - s / 2.0, cy - s / 2.0, cx + s / 2.0, cy + s / 2.0), br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+    }
 }
 /// figuras (na ordem dos "M" do .svg de icones\simbolos) que o Mac pinta como camada secundária na Central. Nas
 /// capturas de referência (macOS 26 e 27) só os controles de relógio usam isso: o mostrador do Timer sai apagado e o
@@ -2094,6 +2192,11 @@ unsafe fn paint_sequoia(dc: &ID2D1DeviceContext, _wpx: i32) {
     cs.hits.clear();
     let blue = ui::destaque_ou(col(0.04, 0.52, 1.0, 1.0));
     let hit = |id: HitId, r: RectF| c().hits.push(Hit { id, r, arg: -1 });
+    if cs.detail == Some(Det::Espelhar) {
+        esp_painel_sequoia(dc, &br, &p, &tf_bold, &tf_small);
+        dc.PopLayer();
+        return;
+    }
     // conectividade
     let conn = rf(M, M, M + COL, M + CONN_H);
     tile(dc, &br, &p, conn);
@@ -2276,9 +2379,248 @@ fn detail_h() -> f32 {
         Some(Det::Foco) => h += 4.0 * DET_ROW,
         Some(Det::Tela) => h += if mons_visiveis() { mons().len() as f32 * (DET_HEAD + 30.0) } else { 30.0 } + 12.0 + 69.0,
         Some(Det::Som) => h += 30.0 + DET_HEAD + cs.det_outs.len().max(1) as f32 * DET_ROW,
+        Some(Det::Espelhar) => h += esp_altura(&crate::espelhar::vista(with_st(|s| s.radio[0]))),
         None => return 0.0,
     }
     h + DET_SEP + DET_LINK + 10.0
+}
+// ---- Espelhamento de Tela (espelhar.rs): o mesmo conteúdo no módulo do Tahoe e no painel do Sequoia/Leopard
+/// os modos do Win+P na ordem do Mac (Espelhar, Estender) e depois os do Windows; o número é o do projetar.rs
+const ESP_MODOS: [(usize, &str); 4] = [(1, "Espelhar"), (2, "Estender as Telas"), (0, "Somente Esta Tela"), (3, "Somente a Segunda Tela")];
+const ESP_MODO_H: f32 = 24.0;
+/// o aviso nunca fica mais baixo que o círculo com folga
+const ESP_AVISO_MIN: f32 = 40.0;
+/// o aviso de agora (sem Miracast, Wi-Fi desligado): símbolo, frase e explicação
+fn esp_aviso(v: &crate::espelhar::Vista) -> Option<(&'static str, u16, String, String)> {
+    use crate::espelhar::Estado;
+    match v.estado {
+        Estado::WifiDesligado => Some(("wifi.slash", 0xEB5E, tr("O Wi‑Fi está desligado"), tr("Ative o Wi‑Fi para procurar telas sem fio."))),
+        Estado::SemMiracast => Some(("cable.connector", 0xE839, tr("Este PC não é compatível com o Miracast"), tr("Para espelhar, conecte uma tela ou TV com um cabo."))),
+        _ => None,
+    }
+}
+/// os formatos do aviso: quebram linha e começam em cima
+fn esp_fmt_aviso() -> (IDWriteTextFormat, IDWriteTextFormat) {
+    let quebra = |tamanho: f32, peso: DWRITE_FONT_WEIGHT| {
+        let f = ui::fmt(tamanho, peso);
+        unsafe {
+            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            let _ = comum::cjk::quebrar(&f, DWRITE_WORD_WRAPPING_WRAP);
+        }
+        f
+    };
+    (quebra(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD), quebra(11.0, DWRITE_FONT_WEIGHT_NORMAL))
+}
+/// a altura de `s` quebrando linha na largura `larg`
+fn esp_alt_texto(tf: &IDWriteTextFormat, s: &str, larg: f32) -> f32 {
+    unsafe {
+        match ui::dw().CreateTextLayout(&w(s), tf, larg.max(1.0), 1000.0) {
+            Ok(tl) => {
+                let mut m = DWRITE_TEXT_METRICS::default();
+                let _ = tl.GetMetrics(&mut m);
+                m.height.ceil()
+            }
+            Err(_) => 16.0,
+        }
+    }
+}
+/// a largura do texto do aviso (o módulo menos as margens e o círculo)
+fn esp_larg_aviso() -> f32 {
+    (if tahoe() { T_W - 2.0 * T_M } else { PW - 2.0 * M }) - 28.0 - 34.0
+}
+/// a altura do aviso, medida: as frases longas (pt, de, ru) quebram em mais linhas
+fn esp_aviso_h(t1: &str, t2: &str) -> f32 {
+    let (fb, fs) = esp_fmt_aviso();
+    let larg = esp_larg_aviso();
+    (4.0 + esp_alt_texto(&fb, t1, larg) + 2.0 + esp_alt_texto(&fs, t2, larg) + 8.0).max(ESP_AVISO_MIN)
+}
+/// a altura do conteúdo, entre o título (DET_TOP) e o "Ajustes de Tela…"
+fn esp_altura(v: &crate::espelhar::Vista) -> f32 {
+    use crate::espelhar::Estado;
+    let mut h = 0.0;
+    if v.estado != Estado::WifiDesligado {
+        let n = v.telas.len().min(6) as f32;
+        if n == 0.0 && v.estado != Estado::SemMiracast {
+            h += DET_ROW;
+        }
+        h += n * DET_ROW;
+    }
+    if let Some((_, _, t1, t2)) = esp_aviso(v) {
+        h += esp_aviso_h(&t1, &t2);
+    }
+    h + DET_SEP + DET_HEAD + ESP_MODOS.len() as f32 * ESP_MODO_H
+}
+/// o Espelhamento de Tela aberto e algo girando (procurando ou conectando): o relógio de quadros continua
+fn esp_anima() -> bool {
+    c().detail == Some(Det::Espelhar) && crate::espelhar::anima(&crate::espelhar::vista(with_st(|s| s.radio[0])))
+}
+/// as cores do conteúdo em cada tema
+struct EspTinta {
+    t: Cor,
+    t2: Cor,
+    off: Cor,
+    azul: Cor,
+    linha: Cor,
+    /// o símbolo no círculo aceso
+    branco: Cor,
+    /// System 1: círculos com contorno preto (sem cinzas nem cor)
+    s1: bool,
+}
+/// o cata-vento do Mac (NSProgressIndicator): 12 raios, o mais novo cheio e os de trás sumindo, uma volta por segundo
+unsafe fn esp_cata_vento(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c0: Ponto, r: f32, cl: Cor, fase: f64) {
+    let props = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, ..Default::default() };
+    let ss = ui::d2d().CreateStrokeStyle(&props, None).ok();
+    let passo = ((fase * 12.0).floor() as i64).rem_euclid(12);
+    for i in 0..12i64 {
+        let a = i as f32 * std::f32::consts::TAU / 12.0 - std::f32::consts::FRAC_PI_2;
+        let idade = (passo - i).rem_euclid(12) as f32;
+        br.SetColor(&col(cl.r, cl.g, cl.b, cl.a * (1.0 - idade / 12.0 * 0.85)));
+        let (dx, dy) = (a.cos(), a.sin());
+        dc.DrawLine(pt(c0.x + dx * r * 0.42, c0.y + dy * r * 0.42), pt(c0.x + dx * r, c0.y + dy * r), br, r * 0.2, ss.as_ref());
+    }
+}
+/// as telas sem fio (ou o aviso), a organização das telas; devolve o y do fim. `full` é o módulo inteiro (o clique)
+#[allow(clippy::too_many_arguments)]
+unsafe fn esp_conteudo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, full: RectF, l_: f32, r_: f32, y0: f32, k: f32, tinta: &EspTinta, tf_row: &IDWriteTextFormat, tf_small: &IDWriteTextFormat) -> f32 {
+    use crate::espelhar::Estado;
+    let v = crate::espelhar::vista(with_st(|s| s.radio[0]));
+    let mut y = y0;
+    let hit = |r: RectF, arg: i32| c().hits.push(Hit { id: HitId::DetRow, r, arg });
+    let fase = if c().foto.is_some() { 0.0 } else { anim::now() / 1000.0 };
+    // o aviso (sem Miracast, Wi-Fi desligado): o círculo com o símbolo, a frase em negrito e a explicação embaixo, as
+    // duas quebrando linha na altura medida (em português, alemão e russo a frase ocupa duas linhas)
+    let (fb_aviso, fs_aviso) = esp_fmt_aviso();
+    let circulo = |cc: Ponto, aceso: bool, a: f32| {
+        if tinta.s1 {
+            br.SetColor(&col(0.0, 0.0, 0.0, a));
+            if aceso {
+                dc.FillEllipse(&ell(cc, 13.0, 13.0), br);
+            } else {
+                dc.DrawEllipse(&ell(cc, 12.5, 12.5), br, 1.0, None);
+            }
+            return;
+        }
+        let f = if aceso { tinta.azul } else { tinta.off };
+        br.SetColor(&col(f.r, f.g, f.b, f.a * a));
+        dc.FillEllipse(&ell(cc, 13.0, 13.0), br);
+    };
+    let aviso = |sy: &str, fb: u16, t1: &str, t2: &str, y: &mut f32| {
+        let cc = pt(l_ + 13.0, *y + 17.0);
+        circulo(cc, false, 1.0);
+        sym_em(dc, br, sy, fb, rf(cc.x - 7.0, cc.y - 7.0, cc.x + 7.0, cc.y + 7.0), 13.0, tinta.t);
+        let larg = esp_larg_aviso();
+        let h1 = esp_alt_texto(&fb_aviso, t1, larg);
+        let h2 = esp_alt_texto(&fs_aviso, t2, larg);
+        let x0 = l_ + 34.0;
+        text(dc, br, t1, rf(x0, *y + 4.0, x0 + larg, *y + 4.0 + h1), &fb_aviso, tinta.t);
+        text(dc, br, t2, rf(x0, *y + 6.0 + h1, x0 + larg, *y + 6.0 + h1 + h2), &fs_aviso, tinta.t2);
+        *y += esp_aviso_h(t1, t2);
+    };
+    if v.estado != Estado::WifiDesligado {
+        let usavel = v.estado != Estado::SemMiracast;
+        if v.telas.is_empty() && usavel {
+            let cy = y + DET_ROW / 2.0;
+            if v.enumerou {
+                text(dc, br, &tr("Nenhum dispositivo encontrado"), rf(l_, y, r_, y + DET_ROW), tf_row, tinta.t2);
+            } else {
+                esp_cata_vento(dc, br, pt(l_ + 13.0, cy), 7.0, tinta.t2, fase);
+                text(dc, br, &tr("Procurando…"), rf(l_ + 34.0, y, r_, y + DET_ROW), tf_row, tinta.t2);
+            }
+            y += DET_ROW;
+        }
+        for (i, t) in v.telas.iter().take(6).enumerate() {
+            let cy = y + DET_ROW / 2.0;
+            let cc = pt(l_ + 13.0, cy);
+            // sem Miracast a tela aparece (o Windows também lista), mas apagada e sem clique
+            let a = if usavel { 1.0 } else { 0.45 };
+            circulo(cc, t.conectada, a);
+            let sc_ = if t.conectada { tinta.branco } else { tinta.t };
+            sym_em(dc, br, crate::espelhar::simbolo(t), 0xE7F4, rf(cc.x - 7.0, cy - 7.0, cc.x + 7.0, cy + 7.0), 13.0, col(sc_.r, sc_.g, sc_.b, sc_.a * a));
+            text(dc, br, &t.nome, rf(l_ + 34.0, y, r_ - 24.0, y + DET_ROW), tf_row, col(tinta.t.r, tinta.t.g, tinta.t.b, tinta.t.a * a));
+            if v.conectando.as_deref() == Some(t.id.as_str()) {
+                esp_cata_vento(dc, br, pt(r_ - 8.0, cy), 7.0, tinta.t2, fase);
+            } else if t.conectada {
+                sym_em(dc, br, "checkmark", 0xE73E, rf(r_ - 14.0, cy - 6.0, r_ - 2.0, cy + 6.0), 12.0, tinta.t);
+            }
+            if usavel {
+                hit(rf(full.left + 4.0, y, full.right - 4.0, y + DET_ROW), i as i32);
+            }
+            y += DET_ROW;
+        }
+    }
+    if let Some((sy, fb, t1, t2)) = esp_aviso(&v) {
+        aviso(sy, fb, &t1, &t2, &mut y);
+    }
+    // a organização das telas (os modos do Win+P), com o visto no de agora
+    br.SetColor(&tinta.linha);
+    dc.FillRectangle(&rf(l_, y + 5.0, r_, y + 5.0 + 1.0 / k), br);
+    y += DET_SEP;
+    text(dc, br, &tr("Organização"), rf(l_, y, r_, y + DET_HEAD), tf_small, tinta.t2);
+    y += DET_HEAD;
+    for (m, nome) in ESP_MODOS {
+        let ok = v.dois || m == 0;
+        let cy = y + ESP_MODO_H / 2.0;
+        if v.modo == Some(m) {
+            sym_em(dc, br, "checkmark", 0xE73E, rf(l_, cy - 6.0, l_ + 12.0, cy + 6.0), 12.0, if ok { tinta.t } else { tinta.t2 });
+        }
+        text(dc, br, &tr(nome), rf(l_ + 20.0, y, r_, y + ESP_MODO_H), tf_row, if ok { tinta.t } else { tinta.t2 });
+        if ok {
+            hit(rf(full.left + 4.0, y, full.right - 4.0, y + ESP_MODO_H), 100 + m as i32);
+        }
+        y += ESP_MODO_H;
+    }
+    y
+}
+/// Sequoia, Leopard (e o System 1 na foto): o Espelhamento de Tela no lugar da grade, num bloco do tamanho do painel
+/// que entra numa mola (comum::liquido), como o módulo que se abre no macOS Sonoma
+unsafe fn esp_painel_sequoia(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, p: &Pal, tf_bold: &IDWriteTextFormat, tf_small: &IDWriteTextFormat) {
+    let cs = c();
+    let s1 = liquid::system1();
+    let leo = liquid::leopard();
+    let dt = cs.esp_rel.dt();
+    cs.esp_movendo = if s1 || cs.foto.is_some() || anim::reduce_motion() {
+        cs.esp.set(1.0);
+        false
+    } else {
+        cs.esp.step(1.0, liquido::tuning(liquido::Tuning::SMOOTH), dt)
+    };
+    if !cs.esp_movendo {
+        cs.esp_rel.parar();
+    }
+    let e = cs.esp.value.clamp(0.0, 1.1);
+    let full = rf(M, M, PW - M, M + detail_h());
+    c().hits.push(Hit { id: HitId::DetPanel, r: full, arg: -1 });
+    // o bloco cresce um pouco a partir do canto do Espelhar Tela (em cima, à direita) enquanto aparece
+    let mut base = Matrix3x2::default();
+    dc.GetTransform(&mut base);
+    let s_ = 0.94 + 0.06 * e;
+    let (ox, oy) = (full.right, full.top);
+    let m_ = Matrix3x2 { M11: s_, M12: 0.0, M21: 0.0, M22: s_, M31: ox - ox * s_, M32: oy - oy * s_ };
+    dc.SetTransform(&mat::mul(&m_, &base));
+    push_opacity(dc, e.min(1.0), None);
+    let tinta = if s1 {
+        // System 1: preto no branco, sem cinzas
+        br.SetColor(&col(1.0, 1.0, 1.0, 1.0));
+        dc.FillRectangle(&rf(0.0, 0.0, PW, panel_h()), br);
+        br.SetColor(&col(0.0, 0.0, 0.0, 1.0));
+        dc.DrawRectangle(&rf(0.5, 0.5, PW - 0.5, panel_h() - 0.5), br, 1.0, None);
+        EspTinta { t: col(0.0, 0.0, 0.0, 1.0), t2: col(0.0, 0.0, 0.0, 0.7), off: col(1.0, 1.0, 1.0, 1.0), azul: col(0.0, 0.0, 0.0, 1.0), linha: col(0.0, 0.0, 0.0, 1.0), branco: col(1.0, 1.0, 1.0, 1.0), s1: true }
+    } else {
+        tile(dc, br, p, full);
+        let azul = if leo { p.fill } else { ui::destaque_ou(col(0.04, 0.52, 1.0, 1.0)) };
+        EspTinta { t: p.text, t2: p.text2, off: p.off, azul, linha: if leo { col(0.0, 0.0, 0.0, 0.16) } else { p.tile_line }, branco: col(1.0, 1.0, 1.0, 1.0), s1: false }
+    };
+    let (l_, r_) = (full.left + 14.0, full.right - 14.0);
+    text(dc, br, &tr("Espelhamento de Tela"), rf(l_, full.top + 10.0, r_, full.top + 34.0), tf_bold, tinta.t);
+    let tf_row = if leo { leo_fmt(12.0, false, false) } else { ui::fmt(13.0, DWRITE_FONT_WEIGHT_NORMAL) };
+    let mut y = esp_conteudo(dc, br, full, l_, r_, full.top + DET_TOP, sc(), &tinta, &tf_row, tf_small);
+    br.SetColor(&tinta.linha);
+    dc.FillRectangle(&rf(l_, y + 5.0, r_, y + 5.0 + 1.0 / sc()), br);
+    y += DET_SEP;
+    text(dc, br, &tr("Ajustes de Tela…"), rf(l_, y, r_, y + DET_LINK), &tf_row, tinta.t);
+    c().hits.push(Hit { id: HitId::DetSet, r: rf(full.left + 4.0, y, full.right - 4.0, y + DET_LINK), arg: -1 });
+    dc.PopLayer();
+    dc.SetTransform(&base);
 }
 static DET_LOADING: AtomicBool = AtomicBool::new(false);
 static DET_LIST: Mutex<(Vec<crate::wifi_barra::WifiNet>, Vec<BtDevice>)> = Mutex::new((Vec::new(), Vec::new()));
@@ -2722,12 +3064,20 @@ fn open_detail(kind: Det, from: RectF) {
     if kind == Det::Tela && por_monitor() {
         mons_carregar(); // as telas podem ter mudado desde a última vez
     }
+    if kind == Det::Espelhar {
+        crate::espelhar::iniciar(cs.wnd, WM_CC_UPDATE);
+        cs.esp = liquido::Spring::new(0.0);
+        cs.esp_rel.parar();
+    }
     place();
     ui::frame_clock(cs.wnd, WM_CC_FRAME, true);
 }
 fn close_detail() {
     if c().detail.is_none() {
         return;
+    }
+    if c().detail == Some(Det::Espelhar) {
+        crate::espelhar::parar();
     }
     c().detail = None;
     place();
@@ -2773,7 +3123,11 @@ fn liq_piece(r: RectF, rad: f32, k: f32, pieces: &mut Vec<backdrop::Piece>) {
         };
         let a = l.toque.update(&e, 1.0, l.dt);
         l.movendo |= a.movendo;
-        v.formas[0].rect = a.rect;
+        // o bloco apertado incha (até 7 pt) e estica para o dedo (até ~18 pt de puxão): nos blocos da borda, o vidro
+        // passava da janela da Central (margem de 8 pt) e era cortado reto; fica dentro dela (o bloco em repouso já
+        // fora da janela, rolado, fica onde está)
+        let lim = rf(r.left.min(1.0), r.top.min(1.0), r.right.max(T_W - 1.0), r.bottom.max(panel_h() - 1.0));
+        v.formas[0].rect = liquido::caber_em(a.rect, lim);
         a.aplicar(&mut v);
     }
     let chave = LIQ_CHAVE + idx as u64;
@@ -3007,7 +3361,9 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
         // Organizador e o Espelhamento 28 × 20–22 (antes tudo cabia num quadrado de 27); no círculo de 36 das
         // cápsulas o Wi-Fi tem 19 de largura e o Bluetooth 20 de altura (era um quadrado de 18)
         let (sw, sh) = if r > 24.0 { (14.0, 11.0) } else { (10.0, 10.0) };
-        sym(dc, &br, sy, fb, rf(cc.x - sw, cc.y - sh, cc.x + sw, cc.y + sh), if on { on_color } else { wt() });
+        // com a SF Pro: 17 pt no círculo das cápsulas (o Wi-Fi sai com 19 de largura, a lua com 17) e 22 pt nos
+        // botões 1 × 1 (o Espelhamento com 27 × 22), medidos em Finder-Control-Center.png
+        sym_em(dc, &br, sy, fb, rf(cc.x - sw, cc.y - sh, cc.x + sw, cc.y + sh), if r > 24.0 { 22.0 } else { 17.0 }, if on { on_color } else { wt() });
     };
     let hit = |id: HitId, r: RectF, arg: i32| c().hits.push(Hit { id, r, arg });
     let wifi_sub = if st.radio[0] == 0 {
@@ -3102,19 +3458,25 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
         // mesmos 29/70/111); ◀◀ e ▶▶ de 22 × 12 e o ▶ de 16 × 19 (Finder-Control-Center.png)
         let (my, mcx) = (med.top + 111.0, (med.left + med.right) / 2.0);
         let ctl = if st.has_media { wt() } else { wt2() };
-        // não há "backward.fill" no pacote de símbolos: caía no glifo da Segoe (|◁ vazado), diferente do ▶▶ cheio ao
-        // lado (Discord). O "forward.fill" espelhado, como na Ilha e no widget de música.
-        let mut old = Matrix3x2::default();
-        dc.GetTransform(&mut old);
-        dc.SetTransform(&comum::util::mat::mul(&comum::util::mat::scale(-1.0, 1.0, mcx - 40.0, my), &old));
-        sym(dc, &br, "forward.fill", 0xE893, rf(mcx - 51.0, my - 6.0, mcx - 29.0, my + 6.0), ctl);
-        dc.SetTransform(&old);
-        if st.playing {
-            sym(dc, &br, "pause.fill", 0xE768, rf(mcx - 7.0, my - 8.0, mcx + 7.0, my + 8.0), ctl);
+        // o "backward.fill" vem da SF Pro (achado como o espelho do forward.fill); sem a fonte não há .svg dele e a
+        // Segoe tinha um |◁ vazado (Discord): o "forward.fill" espelhado, como na Ilha e no widget de música
+        let rew = rf(mcx - 51.0, my - 6.0, mcx - 29.0, my + 6.0);
+        if comum::sf_simbolos::tem("backward.fill") && !liquid::leopard() {
+            sym_em(dc, &br, "backward.fill", 0xE892, rew, 16.5, ctl);
         } else {
-            sym(dc, &br, "play.fill", 0xE768, rf(mcx - 8.0, my - 9.5, mcx + 8.0, my + 9.5), ctl);
+            let mut old = Matrix3x2::default();
+            dc.GetTransform(&mut old);
+            dc.SetTransform(&comum::util::mat::mul(&comum::util::mat::scale(-1.0, 1.0, mcx - 40.0, my), &old));
+            sym(dc, &br, "forward.fill", 0xE893, rew, ctl);
+            dc.SetTransform(&old);
         }
-        sym(dc, &br, "forward.fill", 0xE893, rf(mcx + 29.0, my - 6.0, mcx + 51.0, my + 6.0), ctl);
+        if st.playing {
+            sym_em(dc, &br, "pause.fill", 0xE768, rf(mcx - 7.0, my - 8.0, mcx + 7.0, my + 8.0), 23.0, ctl);
+        } else {
+            sym_em(dc, &br, "play.fill", 0xE768, rf(mcx - 8.0, my - 9.5, mcx + 8.0, my + 9.5), 23.0, ctl);
+        }
+        // ◀◀ ▶▶ em 16,5 pt (22 de largura) e ▶ em 23 pt (19 de altura), como no macOS 27
+        sym_em(dc, &br, "forward.fill", 0xE893, rf(mcx + 29.0, my - 6.0, mcx + 51.0, my + 6.0), 16.5, ctl);
         hit(HitId::Prev, rf(mcx - 55.0, my - 15.0, mcx - 25.0, my + 15.0), -1);
         hit(HitId::Play, rf(mcx - 15.0, my - 15.0, mcx + 15.0, my + 15.0), -1);
         hit(HitId::Next, rf(mcx + 25.0, my - 15.0, mcx + 55.0, my + 15.0), -1);
@@ -3139,12 +3501,13 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
         hit(head, rf(r.left, r.top, r.right - if output { 50.0 } else { 0.0 }, r.top + 28.0), -1);
         let cy = r.top + 42.0;
         let tr_ = if output {
-            sym(dc, &br, sl, fl, rf(r.left + 16.0, cy - 7.0, r.left + 26.0, cy + 7.0), wt());
-            sym(dc, &br, sr, fr, rf(r.right - 71.0, cy - 8.0, r.right - 50.0, cy + 8.0), wt());
+            // alto-falantes em 15 pt (9 × 13 e 20 × 14 no macOS 27)
+            sym_em(dc, &br, sl, fl, rf(r.left + 16.0, cy - 7.0, r.left + 26.0, cy + 7.0), 15.0, wt());
+            sym_em(dc, &br, sr, fr, rf(r.right - 71.0, cy - 8.0, r.right - 50.0, cy + 8.0), 15.0, wt());
             rf(r.left + 34.0, cy - 2.0, r.right - 77.0, cy + 2.0)
         } else {
-            sym(dc, &br, sl, fl, rf(r.left + 15.0, cy - 8.0, r.left + 31.0, cy + 8.0), wt());
-            sym(dc, &br, sr, fr, rf(r.right - 32.0, cy - 8.5, r.right - 15.0, cy + 8.5), wt());
+            sym_em(dc, &br, sl, fl, rf(r.left + 15.0, cy - 8.0, r.left + 31.0, cy + 8.0), 16.0, wt());
+            sym_em(dc, &br, sr, fr, rf(r.right - 32.0, cy - 8.5, r.right - 15.0, cy + 8.5), 16.0, wt());
             rf(r.left + 36.0, cy - 2.0, r.right - 37.0, cy + 2.0)
         };
         let kx = tr_.left + KN_W / 2.0 + v.clamp(0.0, 1.0) * (tr_.right - tr_.left - KN_W);
@@ -3204,7 +3567,7 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
             let oc = pt(r.right - 27.0, cy);
             br.SetColor(&col(1.0, 1.0, 1.0, 0.25));
             dc.FillEllipse(&ell(oc, 13.0, 13.0), &br);
-            sym(dc, &br, "airplay.audio", 0xE7F5, rf(oc.x - 7.0, oc.y - 7.0, oc.x + 7.0, oc.y + 7.0), wt());
+            sym_em(dc, &br, "airplay.audio", 0xE7F5, rf(oc.x - 7.0, oc.y - 7.0, oc.x + 7.0, oc.y + 7.0), 13.0, wt());
             hit(HitId::Output, rf(oc.x - 15.0, oc.y - 15.0, oc.x + 15.0, oc.y + 15.0), -1);
         }
     };
@@ -3255,7 +3618,7 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
         // com o formato dos blocos (centrado, em cima) o nome ficava solto no meio (teste ao vivo, 27/11/2026)
         thread_local!(static TF_ROW: IDWriteTextFormat = ui::fmt(13.0, DWRITE_FONT_WEIGHT_NORMAL));
         let tf_row = TF_ROW.with(|t| t.clone());
-        let titles = ["Wi‑Fi", "Bluetooth", "Foco", "Tela", "Som"];
+        let titles = ["Wi‑Fi", "Bluetooth", "Foco", "Tela", "Som", "Espelhamento de Tela"];
         text(dc, &br, &tr(titles[det as usize]), rf(l_, full.top + 10.0, r_ - 60.0, full.top + 34.0), &tf_t, wt());
         let sw = |on: bool| {
             let s = rf(r_ - 54.0, full.top + 10.0, r_, full.top + 34.0);
@@ -3277,10 +3640,10 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
             let cc = pt(l_ + 13.0, cy);
             br.SetColor(&if on { on_color } else { col(1.0, 1.0, 1.0, 0.18) });
             dc.FillEllipse(&ell(cc, 13.0, 13.0), &br);
-            sym(dc, &br, sy, fb, rf(cc.x - 7.0, cy - 7.0, cc.x + 7.0, cy + 7.0), wt());
+            sym_em(dc, &br, sy, fb, rf(cc.x - 7.0, cy - 7.0, cc.x + 7.0, cy + 7.0), 13.0, wt());
             text(dc, &br, name, rf(l_ + 34.0, *y, r_ - if lock { 22.0 } else { 0.0 }, *y + DET_ROW), &tf_row, wt());
             if lock {
-                sym(dc, &br, "lock.fill", 0xE72E, rf(r_ - 14.0, cy - 6.0, r_ - 2.0, cy + 6.0), wt2());
+                sym_em(dc, &br, "lock.fill", 0xE72E, rf(r_ - 14.0, cy - 6.0, r_ - 2.0, cy + 6.0), 12.0, wt2());
             }
             hit(HitId::DetRow, rf(full.left + 4.0, *y, full.right - 4.0, *y + DET_ROW), arg);
             *y += DET_ROW;
@@ -3294,8 +3657,8 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
         };
         let sliderd = |track: HitId, v: f32, sl: &str, fl: u16, sr: &str, fr: u16, y: &mut f32| {
             let cy = *y + 12.0;
-            sym(dc, &br, sl, fl, rf(l_, cy - 7.0, l_ + 14.0, cy + 7.0), wt());
-            sym(dc, &br, sr, fr, rf(r_ - 16.0, cy - 8.0, r_, cy + 8.0), wt());
+            sym_em(dc, &br, sl, fl, rf(l_, cy - 7.0, l_ + 14.0, cy + 7.0), 15.0, wt());
+            sym_em(dc, &br, sr, fr, rf(r_ - 16.0, cy - 8.0, r_, cy + 8.0), 15.0, wt());
             let tr_ = rf(l_ + 24.0, cy - 2.5, r_ - 26.0, cy + 2.5);
             let kx = tr_.left + KN_W / 2.0 + v.clamp(0.0, 1.0) * (tr_.right - tr_.left - KN_W);
             draw_track(tr_, kx);
@@ -3358,8 +3721,8 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
                     for (i, m) in mons().iter().enumerate() {
                         head(&m.nome, &mut y);
                         let cy = y + 12.0;
-                        sym(dc, &br, "sun.min", 0xE706, rf(l_, cy - 7.0, l_ + 14.0, cy + 7.0), wt());
-                        sym(dc, &br, "sun.max", 0xE706, rf(r_ - 16.0, cy - 8.0, r_, cy + 8.0), wt());
+                        sym(dc, &br, "proprio.sol.min", 0xE706, rf(l_, cy - 7.0, l_ + 14.0, cy + 7.0), wt());
+                        sym(dc, &br, "sun.max.fill", 0xE706, rf(r_ - 16.0, cy - 8.0, r_, cy + 8.0), wt());
                         let tr_ = rf(l_ + 24.0, cy - 2.5, r_ - 26.0, cy + 2.5);
                         let kx = tr_.left + KN_W / 2.0 + m.v.clamp(0.0, 1.0) * (tr_.right - tr_.left - KN_W);
                         draw_track(tr_, kx);
@@ -3368,18 +3731,18 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
                         y += 30.0;
                     }
                 } else {
-                    sliderd(HitId::Bright, if st.bright >= 0.0 { st.bright } else { 1.0 }, "sun.min", 0xE706, "sun.max", 0xE706, &mut y);
+                    sliderd(HitId::Bright, if st.bright >= 0.0 { st.bright } else { 1.0 }, "proprio.sol.min", 0xE706, "sun.max.fill", 0xE706, &mut y);
                 }
                 y += 12.0;
                 let cw = (r_ - l_ - 14.0) / 2.0;
                 let card = |cr: RectF, sy: &str, fb: u16, name: &str, on: bool, id: HitId| {
                     br.SetColor(&col(1.0, 1.0, 1.0, if on { 0.30 } else { 0.12 }));
                     dc.FillRoundedRectangle(&comum::rr(cr, 14.0, 14.0), &br);
-                    sym(dc, &br, sy, fb, rf(cr.left + 12.0, cr.top + 10.0, cr.left + 32.0, cr.top + 30.0), wt());
+                    sym_em(dc, &br, sy, fb, rf(cr.left + 12.0, cr.top + 10.0, cr.left + 32.0, cr.top + 30.0), 18.0, wt());
                     text(dc, &br, name, rf(cr.left + 12.0, cr.bottom - 28.0, cr.right - 8.0, cr.bottom - 8.0), &tf_tile, wt());
                     hit(id, cr, -1);
                 };
-                card(rf(l_, y, l_ + cw, y + 69.0), "circle.lefthalf.filled", 0xE793, &tr("Modo Escuro"), dark, HitId::Dark);
+                card(rf(l_, y, l_ + cw, y + 69.0), "proprio.aparencia", 0xE793, &tr("Modo Escuro"), dark, HitId::Dark);
                 card(rf(r_ - cw, y, r_, y + 69.0), "sun.max", 0xE706, "Night Shift", false, HitId::Night);
                 y += 69.0;
                 tail(&tr("Ajustes de Tela…"), &mut y);
@@ -3391,6 +3754,11 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
                     row(&o.name, "speaker.wave.2.fill", 0xE767, o.def, blue, i as i32, false, &mut y);
                 }
                 tail(&tr("Ajustes de Som…"), &mut y);
+            }
+            Det::Espelhar => {
+                let tinta = EspTinta { t: wt(), t2: wt2(), off: col(1.0, 1.0, 1.0, 0.18), azul: blue, linha: col(1.0, 1.0, 1.0, 0.14), branco: wt(), s1: false };
+                y = esp_conteudo(dc, &br, full, l_, r_, y, k, &tinta, &tf_row, &tf_small);
+                tail(&tr("Ajustes de Tela…"), &mut y);
             }
         }
         if foco {
@@ -3427,7 +3795,7 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
                 "airdrop_p" => circle_c(r, HitId::Airdrop, sl.c.sym, sl.c.fb, st.airdrop > 0, blue, -1, pieces),
                 "foco_p" => circle_c(r, HitId::Focus, sl.c.sym, sl.c.fb, st.focus, col(0.37, 0.36, 0.90, 1.0), -1, pieces),
                 "tocando" => now_playing(r, pieces),
-                "tela" => bar(r, &tr("Tela"), HitId::Display, HitId::Bright, if st.bright >= 0.0 { st.bright } else { 1.0 }, "sun.min", 0xE706, "sun.max", 0xE706, false, pieces),
+                "tela" => bar(r, &tr("Tela"), HitId::Display, HitId::Bright, if st.bright >= 0.0 { st.bright } else { 1.0 }, "proprio.sol.min", 0xE706, "sun.max.fill", 0xE706, false, pieces),
                 "som" => bar(r, &tr("Som"), HitId::Sound, HitId::Volume, if st.mute { 0.0 } else { st.volume }, "speaker.fill", 0xE74F, "speaker.wave.3.fill", 0xE767, true, pieces),
                 "mission" => circle_c(r, HitId::Mission, sl.c.sym, sl.c.fb, false, blue, -1, pieces),
                 "organizador" => circle_c(r, HitId::Stage, sl.c.sym, sl.c.fb, palco::on(), blue, -1, pieces),
@@ -4073,6 +4441,9 @@ fn run_extra(id: &str) {
 fn hide_now() {
     let cs = c();
     cs.closing = false;
+    if cs.detail == Some(Det::Espelhar) {
+        crate::espelhar::parar();
+    }
     cs.detail = None;
     cs.editing = false;
     unsafe {
@@ -4186,7 +4557,7 @@ fn click(p: Ponto) {
         }
         return;
     };
-    if let (Some(det), true) = (cs.detail, tahoe()) {
+    if let Some(det) = cs.detail.filter(|d| tahoe() || *d == Det::Espelhar) {
         let st0 = snapshot();
         match hit.id {
             HitId::DetSwitch => {
@@ -4200,11 +4571,22 @@ fn click(p: Ponto) {
                 return;
             }
             HitId::DetSet => {
-                open_settings(["wifi", "bluetooth", "notificacoes", "telas", "som"][det as usize]);
+                open_settings(["wifi", "bluetooth", "notificacoes", "telas", "som", "telas"][det as usize]);
                 return;
             }
             HitId::DetRow => {
                 match det {
+                    Det::Espelhar => {
+                        if hit.arg >= 100 {
+                            crate::espelhar::modo(hit.arg as usize - 100);
+                            paint();
+                        } else if crate::espelhar::escolher(hit.arg as usize, st0.radio[0]) {
+                            // o "Transmitir" do Windows abriu (conectar não tem API pública): o cata-vento fica até
+                            // conectar, e a Central sai quando ele tomar a frente
+                            ui::frame_clock(cs.wnd, WM_CC_FRAME, true);
+                            paint();
+                        }
+                    }
                     Det::Wifi => {
                         if let Some(net) = cs.nets.get(hit.arg as usize).cloned() {
                             let mut anchor = RECT::default();
@@ -4371,12 +4753,9 @@ fn click(p: Ponto) {
             return;
         }
         HitId::Mirror => {
-            // Win+K: Transmitir (o Espelhamento de Tela do Windows)
-            close();
-            key(VK_LWIN.0, false);
-            key('K' as u16, false);
-            key('K' as u16, true);
-            key(VK_LWIN.0, true);
+            // o Espelhamento de Tela do Mac (espelhar.rs), no lugar do Win+K ("Transmitir" do Windows), em todos os temas
+            open_detail(Det::Espelhar, hit.r);
+            paint();
             return;
         }
         HitId::Bright | HitId::Volume | HitId::BrightMon => {
@@ -4471,7 +4850,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             if cs.closing && motion().done {
                 hide_now();
                 ui::frame_clock(h, WM_CC_FRAME, false);
-            } else if cs.open && motion().done && !knobs && !(cs.detail.is_some() && anim::now() - cs.detail_at < 450.0) && cs.press.x < 0.0 && (press_grow() < 0.001 || liq_on()) && !cs.liq.movendo {
+            } else if cs.open && motion().done && !knobs && !(cs.detail.is_some() && anim::now() - cs.detail_at < 450.0) && cs.press.x < 0.0 && (press_grow() < 0.001 || liq_on()) && !cs.liq.movendo && !cs.esp_movendo && !esp_anima() {
                 ui::frame_clock(h, WM_CC_FRAME, false);
                 cs.liq.rel.parar();
             }
@@ -4492,9 +4871,26 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
                     schedule_bt_change(h);
                 }
                 return LRESULT(0);
+            } else if w.0 == crate::espelhar::aviso_wparam() {
+                // o Espelhamento de Tela mudou (uma tela apareceu, sumiu ou conectou): a altura pode mudar
+                if !cs.open || cs.detail != Some(Det::Espelhar) {
+                    return LRESULT(0);
+                }
+                place();
+                if esp_anima() {
+                    ui::frame_clock(h, WM_CC_FRAME, true);
+                }
             }
             paint();
             return LRESULT(0);
+        }
+        WM_DISPLAYCHANGE => {
+            // uma tela entrou ou saiu (também a sem fio): o modo do Win+P e o "conectado" do Espelhamento de Tela
+            if cs.open && cs.detail == Some(Det::Espelhar) {
+                crate::espelhar::reler_telas();
+                paint();
+            }
+            return DefWindowProcW(h, m, w, l);
         }
         WM_DEVICECHANGE => {
             if is_bt_device_change_event(w.0) && with_st(|s| s.radio[1] == 1) {
@@ -5019,9 +5415,10 @@ pub fn foto(tela_w: f32, detalhe: Option<&str>, editando: bool) {
             "foco" => Some(Det::Foco),
             "tela" => Some(Det::Tela),
             "som" => Some(Det::Som),
+            "espelhar" => Some(Det::Espelhar),
             _ => None,
         };
-        if let (Some(det), true) = (det, tahoe()) {
+        if let Some(det) = det.filter(|d| tahoe() || *d == Det::Espelhar) {
             cs.detail = Some(det);
             if det == Det::Som {
                 cs.det_outs = outputs();
@@ -5160,7 +5557,9 @@ unsafe fn fantasma_simbolo(rt: &ID2D1RenderTarget, sym: &str, fb: u16, r: RectF,
     let bb: ID2D1Brush = b.cast().unwrap();
     if !simbolo::draw(rt, sym, r, &bb) {
         let tf = ui::format((r.bottom - r.top) * 1.05, DWRITE_FONT_WEIGHT_NORMAL, true, DWRITE_TEXT_ALIGNMENT_CENTER);
-        rt.DrawText(&[fb], &tf, &r, b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        if !simbolo::texto_icone(rt, &String::from_utf16_lossy(&[fb]), &tf, r, &bb) {
+            rt.DrawText(&[fb], &tf, &r, b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        }
     }
 }
 /// o ícone do item da barra embaixo do ponteiro (também usado para tirar um item da barra com Command + arrastar)

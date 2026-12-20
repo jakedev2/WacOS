@@ -237,7 +237,9 @@ fn criar_web(h: HWND) {
     let opts = CoreWebView2EnvironmentOptions::default();
     unsafe {
         opts.set_language(comum::idioma::INFO[comum::idioma::current()].locale.to_string());
-        opts.set_additional_browser_arguments("--disable-features=msSmartScreenProtection,Translate".to_string());
+        // "Animações líquidas": rolagem suave e elástico do Chromium nos painéis do mapa (o mapa já tem inércia própria)
+        let liq = comum::liquido::ligado() && !comum::liquido::reduzir_movimento();
+        opts.set_additional_browser_arguments(if liq { "--disable-features=msSmartScreenProtection,Translate --enable-smooth-scrolling --enable-features=ElasticOverscroll".to_string() } else { "--disable-features=msSmartScreenProtection,Translate".to_string() });
     }
     let hw = h.0 as isize;
     let pronto = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |res, env| {

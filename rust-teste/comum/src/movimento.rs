@@ -134,6 +134,7 @@ impl Animado {
 
     /// Avança `dt` segundos. Devolve `true` enquanto ainda está se movendo.
     pub fn step(&mut self, dt: f32) -> bool {
+        let dt = dt * crate::liquido::velocidade(); // Ajustes > "Velocidade das animações"
         if self.em_repouso() {
             self.valor = self.alvo;
             self.velocidade = 0.0;

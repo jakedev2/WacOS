@@ -488,7 +488,9 @@ pub unsafe fn capsule(dc: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, r: Rect
     }
     // "Animações líquidas": as cápsulas de vidro das barras (Voltar/Avançar, grupos de botões) são o vidro do rust-glass;
     // a cápsula inteira incha em volta do botão apertado (ButtonGroup)
-    if crate::liquido::ligado() && crate::tema::vidro() && crate::kit::vidro_liquido(dc, r, radius, dark, crate::liquido::Material::REGULAR, true) {
+    // (as cápsulas ficam sobre a barra de vidro: preenchimento que incha e acende, como o Button do rust-glass sobre
+    // vidro; vidro sobre vidro acendia o aro de baixo duas vezes)
+    if crate::liquido::ligado() && crate::tema::vidro() && crate::kit::botao_em_vidro(dc, r, radius, dark) {
         return;
     }
     for i in (1..=3).rev() {

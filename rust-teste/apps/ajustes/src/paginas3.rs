@@ -400,8 +400,7 @@ pub fn mesa_dock() -> Page {
         _ => 1,
     }, |i| set_setting("titulo_duplo", ["preencher", "zoom", "minimizar", "nada"][i.min(3) as usize]));
     // Discord (Mahdi): a duração do gênio/escala e de abrir, fechar e ampliar janelas (em %: 100 = normal, 200 = o dobro)
-    let mut velocidade = def(slider("Velocidade das animações", 50.0, 200.0, || num_setting("anim_velocidade", 100.0), set_num("anim_velocidade"), "Rápida", "Lenta"), 100.0);
-    velocidade.enabled = setting("reduzir_movimento", "0") != "1";
+    let velocidade = velocidade_animacoes();
     let anim = flag1("Animar aplicativos ao abrir", "animar_abertura", "1");
     let ind = flag1("Mostrar indicadores de aplicativos abertos", "indicadores", "1");
     let dl = flag1("Mostrar a pasta Downloads no Dock", "dock_downloads", "1");
@@ -609,7 +608,7 @@ pub fn telas() -> Page {
         }
     }
     let mode = sys::current_resolution(devp);
-    let wall = sys::wallpaper();
+    let wall = sys::wallpaper_rapido();
     // monitor com a imagem de fundo na tela e o pé, como no macOS 26; nome embaixo; com mais de uma tela, a escolhida
     // tem o contorno na cor de destaque e um clique escolhe outra
     let many = ds.len() > 1;
@@ -946,7 +945,7 @@ fn slide_folders() -> Vec<String> {
 }
 fn save_slide_folders(folders: &[String]) {
     set_setting("fundo_pastas", &folders.join("|"));
-    *SECS.get() = None;
+    invalidar_fundo();
 }
 fn add_slide_folder(dir: &str) {
     let clean = dir.trim().trim_end_matches(['\\', '/']).to_string();
@@ -986,7 +985,7 @@ fn start_slideshow(dir: &str) {
     let clean = dir.trim().trim_end_matches(['\\', '/']);
     let imgs = list_images(clean);
     if !imgs.is_empty() {
-        let cur = sys::wallpaper_alvo();
+        let cur = sys::wallpaper_alvo_rapido();
         let rand = setting("fundo_slide_rand", "1") != "0";
         let chosen = if imgs.iter().any(|p| p.eq_ignore_ascii_case(&cur)) {
             cur
@@ -1022,7 +1021,7 @@ fn ler_json(p: &str) -> Option<serde_json::Value> {
 /// o nome para mostrar: o título do projeto (Wallpaper Engine / Lively) ou o nome do arquivo
 fn dinamico_nome(p: &str) -> String {
     if p.is_empty() {
-        return tr("Nenhum");
+        return String::new();
     }
     let dir = if std::path::Path::new(p).is_dir() { p.to_string() } else { String::new() };
     for (f, k) in [("project.json", "title"), ("LivelyInfo.json", "Title")] {
@@ -1032,7 +1031,76 @@ fn dinamico_nome(p: &str) -> String {
     }
     std::path::Path::new(p).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string())
 }
-/// os projetos do Wallpaper Engine (Steam Workshop e os que vêm com ele) e do Lively achados no PC: (pasta, título, prévia)
+/// um arquivo do LivelyInfo.json: relativo à pasta do papel ou um caminho inteiro; o caminho inteiro que não existe mais
+/// (a biblioteca mudou de lugar, a versão da Loja) vale o mesmo nome dentro da pasta do papel
+fn lively_arquivo(pasta: &str, f: &str) -> String {
+    let a = if f.contains(":\\") || f.contains(":/") || f.starts_with("\\\\") { f.to_string() } else { format!("{pasta}\\{}", f.replace('/', "\\")) };
+    if f.is_empty() || std::path::Path::new(&a).exists() {
+        return a;
+    }
+    std::path::Path::new(&f.replace('/', "\\")).file_name().map(|n| format!("{pasta}\\{}", n.to_string_lossy())).filter(|b| std::path::Path::new(b).exists()).unwrap_or(a)
+}
+/// um papel da biblioteca do Lively que o papel dinâmico toca: (título, miniatura). Vídeo e GIF (7, 8, 10 com o arquivo
+/// no PC, 11 animado), página web (1, 2 e o endereço 3) e programa (0, 5, 6, 9); o resto (BizHawk, foto parada, vídeo da
+/// internet) fica de fora. Só lê o LivelyInfo.json, nada do Lively é mexido
+fn lively_item(p: &str) -> Option<(String, String)> {
+    let v = ler_json(&format!("{p}\\LivelyInfo.json"))?;
+    let c = |k: &str| v[k].as_str().or_else(|| v[k.to_lowercase()].as_str()).unwrap_or("").to_string();
+    let tipo = v["Type"].as_i64().or_else(|| v["type"].as_i64()).unwrap_or(-1);
+    let file = c("FileName");
+    let arq = lively_arquivo(p, &file);
+    let existe = !file.is_empty() && std::path::Path::new(&arq).exists();
+    let ext = std::path::Path::new(&arq).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let toca = match tipo {
+        7 | 8 | 10 | 1 | 2 => existe,
+        11 => existe && matches!(ext.as_str(), "gif" | "webp" | "png" | "apng"),
+        0 | 5 | 6 | 9 => existe && ext == "exe",
+        3 => file.starts_with("http"),
+        _ => false,
+    };
+    if !toca {
+        return None;
+    }
+    let mut previa = String::new();
+    for f in [c("Thumbnail"), c("Preview")] {
+        let a = lively_arquivo(p, &f);
+        let e = std::path::Path::new(&a).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if !f.is_empty() && std::path::Path::new(&a).exists() && matches!(e.as_str(), "jpg" | "jpeg" | "png" | "bmp" | "gif" | "webp") {
+            previa = a;
+            break;
+        }
+    }
+    if previa.is_empty() {
+        // as que o próprio Lively grava na pasta do papel
+        previa = ["lively_t.jpg", "lively_t.png", "thumbnail.jpg", "thumbnail.png", "lively_p.gif", "preview.gif", "preview.jpg"].iter().map(|n| format!("{p}\\{n}")).find(|a| std::path::Path::new(a).exists()).unwrap_or_default();
+    }
+    // a miniatura de um vídeo sem imagem nenhuma: o próprio vídeo (o Windows dá o quadro dele)
+    if previa.is_empty() && matches!(tipo, 7 | 10) {
+        previa = arq;
+    }
+    let titulo = Some(c("Title")).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| std::path::Path::new(p).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default());
+    Some((titulo, previa))
+}
+/// os papéis da biblioteca do Lively Wallpaper (o do instalador, o da Microsoft Store e a pasta escolhida nele) que o
+/// papel dinâmico toca: (pasta, título, miniatura)
+fn projetos_lively() -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for raiz in comum::pastas_lively() {
+        let Ok(rd) = std::fs::read_dir(&raiz) else { continue };
+        let mut pastas: Vec<String> = rd.filter_map(|e| e.ok()).filter(|e| e.path().is_dir()).map(|e| e.path().to_string_lossy().into_owned()).collect();
+        pastas.sort();
+        for p in pastas {
+            if out.len() >= 200 {
+                return out;
+            }
+            if let Some((t, pv)) = lively_item(&p) {
+                out.push((p, t, pv));
+            }
+        }
+    }
+    out
+}
+/// os projetos do Wallpaper Engine achados no PC (Steam Workshop e os que vêm com ele): (pasta, título, prévia)
 fn projetos_dinamicos() -> Vec<(String, String, String)> {
     let junta = |d: &str, f: &str| format!("{d}\\{}", f.replace('/', "\\"));
     let mut pastas: Vec<String> = Vec::new();
@@ -1050,10 +1118,7 @@ fn projetos_dinamicos() -> Vec<(String, String, String)> {
             }
         }
     }
-    let mut raizes: Vec<String> = steams.iter().flat_map(|s| [format!("{s}\\steamapps\\workshop\\content\\431960"), format!("{s}\\steamapps\\common\\wallpaper_engine\\projects\\myprojects")]).collect();
-    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    raizes.push(format!("{local}\\Lively Wallpaper\\Library\\wallpapers"));
-    raizes.push(format!("{local}\\Packages\\12030rocksdanister.LivelyWallpaper_97hta09mmv6hy\\LocalCache\\Local\\Lively Wallpaper\\Library\\wallpapers"));
+    let raizes: Vec<String> = steams.iter().flat_map(|s| [format!("{s}\\steamapps\\workshop\\content\\431960"), format!("{s}\\steamapps\\common\\wallpaper_engine\\projects\\myprojects")]).collect();
     for r in raizes {
         if let Ok(rd) = std::fs::read_dir(&r) {
             pastas.extend(rd.filter_map(|e| e.ok()).map(|e| e.path().to_string_lossy().into_owned()));
@@ -1061,14 +1126,8 @@ fn projetos_dinamicos() -> Vec<(String, String, String)> {
     }
     let mut out = Vec::new();
     for p in pastas.into_iter().take(200) {
-        let (titulo, previa) = if let Some(v) = ler_json(&format!("{p}\\project.json")) {
-            (v["title"].as_str().unwrap_or("").to_string(), v["preview"].as_str().map(|f| junta(&p, f)).unwrap_or_default())
-        } else if let Some(v) = ler_json(&format!("{p}\\LivelyInfo.json")) {
-            let c = |k: &str| v[k].as_str().unwrap_or("").to_string();
-            (c("Title"), [c("Thumbnail"), c("Preview")].into_iter().filter(|f| !f.is_empty()).map(|f| if f.contains(':') { f } else { junta(&p, &f) }).find(|f| std::path::Path::new(f).exists()).unwrap_or_default())
-        } else {
-            continue;
-        };
+        let Some(v) = ler_json(&format!("{p}\\project.json")) else { continue };
+        let (titulo, previa) = (v["title"].as_str().unwrap_or("").to_string(), v["preview"].as_str().map(|f| junta(&p, f)).unwrap_or_default());
         let titulo = if titulo.is_empty() { std::path::Path::new(&p).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default() } else { titulo };
         out.push((p, titulo, previa));
     }
@@ -1111,9 +1170,10 @@ fn itens_da_pasta(dir: &str) -> Vec<(String, String, String)> {
             if p.is_dir() {
                 let (titulo, previa) = if let Some(v) = ler_json(&format!("{ps}\\project.json")) {
                     (v["title"].as_str().unwrap_or("").to_string(), v["preview"].as_str().map(|f| junta(&ps, f)).unwrap_or_default())
-                } else if let Some(v) = ler_json(&format!("{ps}\\LivelyInfo.json")) {
-                    let c = |k: &str| v[k].as_str().unwrap_or("").to_string();
-                    (c("Title"), [c("Thumbnail"), c("Preview")].into_iter().filter(|f| !f.is_empty()).map(|f| if f.contains(':') { f } else { junta(&ps, &f) }).find(|f| std::path::Path::new(f).exists()).unwrap_or_default())
+                } else if std::path::Path::new(&format!("{ps}\\LivelyInfo.json")).exists() {
+                    // do Lively: só os que o papel dinâmico toca
+                    let Some(x) = lively_item(&ps) else { continue };
+                    x
                 } else {
                     continue;
                 };
@@ -1169,7 +1229,7 @@ fn dinamico_pasta() {
                                 v.push(dir.clone());
                                 grava_pastas_dinamicas(&v);
                             }
-                            *SECS.get() = None;
+                            invalidar_fundo();
                         }
                     }
                 }
@@ -1179,9 +1239,17 @@ fn dinamico_pasta() {
     rebuild();
 }
 /// a seção Dinâmico da página Papel de Parede: o que toca, escolher arquivo ou pasta, som e pausas
-fn dinamico_grupos() -> Vec<Group> {
+fn dinamico_grupos(nome_lido: &str) -> Vec<Group> {
     let atual = setting("papel_dinamico", "");
-    let mut nome = value_s("Papel de parede dinâmico", &dinamico_nome(&atual));
+    // o nome (título do project.json / LivelyInfo.json) vem da thread; até chegar, o nome do arquivo, sem ler nada
+    let nome_v = if atual.is_empty() {
+        tr("Nenhum")
+    } else if !nome_lido.is_empty() {
+        nome_lido.to_string()
+    } else {
+        std::path::Path::new(&atual).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| atual.clone())
+    };
+    let mut nome = value_s("Papel de parede dinâmico", &nome_v);
     nome.literal_value = true;
     let mut rows = vec![nome];
     if !atual.is_empty() {
@@ -1406,7 +1474,7 @@ unsafe fn draw_checkbox(c: &Ctx, r: RectF, checked: bool) {
         stroke_rr(c, inflate(r, -0.5), 4.0, if c.dark { col(1.0, 1.0, 1.0, 0.28) } else { col(0.0, 0.0, 0.0, 0.25) }, 1.0);
     }
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Item {
     path: String,
     label: String,
@@ -1419,7 +1487,213 @@ struct Sec {
     folder: Option<String>, // pasta adicionada pelo usuário (ícone de pasta + opção Remover)
     items: Rc<Vec<Item>>,
 }
-static SECS: Global<Option<(Vec<Sec>, u32)>> = Global::new(None);
+/// uma seção da grade como a thread a monta (sem Rc, sem tradução: o tr e o Rc ficam na thread da interface)
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct SecDados {
+    title: String,
+    folder: Option<String>,
+    items: Vec<Item>,
+    traduzir: bool, // os nomes dos itens passam pelo tr (os Interativos do WacOS)
+}
+/// os ajustes que decidem o que a página Papel de Parede mostra (lidos na thread da interface, passados à thread)
+#[derive(Clone, PartialEq, Default)]
+struct FundoEntrada {
+    alvo: i32,
+    pastas: String,
+    slideshow: String,
+    din_pastas: String,
+    din_atual: String,
+}
+impl FundoEntrada {
+    fn agora() -> Self {
+        FundoEntrada {
+            alvo: sys::WALL_ALVO.load(std::sync::atomic::Ordering::Relaxed),
+            pastas: setting("fundo_pastas", ""),
+            slideshow: setting("fundo_slideshow", ""),
+            din_pastas: setting("papel_dinamico_pastas", ""),
+            din_atual: setting("papel_dinamico", ""),
+        }
+    }
+}
+/// tudo o que a página Papel de Parede lê do disco e do Explorador. Montado numa thread, nunca na da interface: com o
+/// disco ocupado (uma cópia grande no F:), varrer %LOCALAPPDATA%\Packages\*, a Steam, os project.json e as pastas de
+/// papéis levava segundos e o Ajustes parava ao abrir a página (18/12/2026). A página aparece na hora com o que já se
+/// sabe (a última varredura, guardada em %LOCALAPPDATA%\WacOS\ajustes-papeis.json) e as seções entram quando chegam.
+#[derive(Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+struct FundoDados {
+    cur: String,
+    fit: i32,
+    slide_dir: Option<String>,
+    slide_imgs: Vec<String>,
+    din_nome: String,
+    din_de: String, // o papel dinâmico de que din_nome é o nome
+    secs: Vec<SecDados>,
+}
+struct FundoEstado {
+    dados: Option<FundoDados>,
+    /// a entrada dos dados acima e quando ficaram prontos (None: só o cache do disco, ainda sem varredura)
+    de: Option<(FundoEntrada, std::time::Instant)>,
+    rodando: bool,
+    disco_lido: bool,
+}
+static FUNDO: std::sync::Mutex<FundoEstado> = std::sync::Mutex::new(FundoEstado { dados: None, de: None, rodando: false, disco_lido: false });
+fn fundo_cache_arq() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("WacOS").join("ajustes-papeis.json")
+}
+/// uma pasta foi adicionada ou removida: a próxima montagem da página varre de novo (o que já se tem fica à mostra)
+fn invalidar_fundo() {
+    if let Ok(mut st) = FUNDO.lock() {
+        st.de = None;
+    }
+}
+fn slide_folders_de(pastas: &str, slideshow: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in pastas.split('|').chain(std::iter::once(slideshow)) {
+        let p = part.trim().trim_end_matches(['\\', '/']);
+        if !p.is_empty() && std::path::Path::new(p).is_dir() && !out.iter().any(|x| x.eq_ignore_ascii_case(p)) {
+            out.push(p.to_string());
+        }
+    }
+    out
+}
+/// a varredura (thread própria). `completo`: com os papéis dinâmicos (Interativos, pastas adicionadas, Wallpaper
+/// Engine, Lively), os mais lentos
+fn varrer_fundo(e: &FundoEntrada, completo: bool) -> FundoDados {
+    let slide = e.slideshow.trim().trim_end_matches(['\\', '/']);
+    let slide_dir = (!slide.is_empty() && std::path::Path::new(slide).is_dir()).then(|| slide.to_string());
+    let slide_imgs = slide_dir.as_deref().map(|d| list_images(d).into_iter().take(4).collect()).unwrap_or_default();
+    // o registro, não o IDesktopWallpaper (COM ao Explorador, que pode não voltar): o COM confere depois (conferir_com)
+    let cur = sys::wallpaper_alvo_rapido();
+    FundoDados {
+        secs: build_secs(e, &cur, completo),
+        cur,
+        fit: sys::wallpaper_fit_rapido(),
+        slide_imgs,
+        slide_dir,
+        din_nome: dinamico_nome(&e.din_atual),
+        din_de: e.din_atual.clone(),
+    }
+}
+/// publica o que a thread montou; refaz a página se mudou alguma coisa e no fim de cada varredura (uma vez: se os
+/// ajustes mudaram durante ela, a página pede outra; se não, ela está fresca e não pede nada, sem laço)
+fn publicar_fundo(d: FundoDados, de: Option<FundoEntrada>) {
+    let mudou = {
+        let mut st = FUNDO.lock().unwrap();
+        let mudou = st.dados.as_ref() != Some(&d) || de.is_some();
+        st.dados = Some(d);
+        if let Some(e) = de {
+            st.de = Some((e, std::time::Instant::now()));
+        }
+        mudou
+    };
+    if mudou {
+        rebuild();
+    }
+}
+fn iniciar_varredura(e: FundoEntrada) {
+    {
+        let mut st = FUNDO.lock().unwrap();
+        if st.rodando {
+            return;
+        }
+        st.rodando = true;
+    }
+    let ok = std::thread::Builder::new()
+        .name("papeis-de-parede".into())
+        .spawn(move || {
+            let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let t0 = std::time::Instant::now();
+            // 1) a última varredura guardada no disco (a página abre com ela enquanto a de agora não chega)
+            let ler_disco = {
+                let mut st = FUNDO.lock().unwrap();
+                !std::mem::replace(&mut st.disco_lido, true) && st.dados.is_none()
+            };
+            if ler_disco {
+                if let Some(d) = std::fs::read(fundo_cache_arq()).ok().and_then(|b| serde_json::from_slice::<FundoDados>(&b).ok()) {
+                    publicar_fundo(d, None);
+                }
+            }
+            // 2) as fotos (as pastas do macOS, as suas, as de slides); 3) com os papéis dinâmicos
+            let rapido = varrer_fundo(&e, false);
+            let t1 = t0.elapsed().as_millis();
+            publicar_fundo(rapido.clone(), None);
+            let mut tudo = rapido;
+            tudo.secs = build_secs(&e, &tudo.cur, true);
+            let _ = std::fs::create_dir_all(fundo_cache_arq().parent().unwrap());
+            if let Ok(j) = serde_json::to_vec(&tudo) {
+                let _ = std::fs::write(fundo_cache_arq(), j);
+            }
+            crate::sentinela::log_linha(&format!("papéis de parede: fotos em {t1} ms, tudo em {} ms (thread)", t0.elapsed().as_millis()));
+            if com.is_ok() {
+                unsafe { CoUninitialize() };
+            }
+            // livre antes de publicar: a página refeita pelo publicar já pode pedir outra varredura
+            FUNDO.lock().unwrap().rodando = false;
+            publicar_fundo(tudo, Some(e.clone()));
+            conferir_com(e);
+        })
+        .is_ok();
+    if !ok {
+        FUNDO.lock().unwrap().rodando = false;
+    }
+}
+/// o papel e o ajuste pelo IDesktopWallpaper (o que o Explorador mostra de fato), numa thread à parte: se o Explorador
+/// não responder, só esta thread fica esperando (a varredura e a interface seguem)
+fn conferir_com(e: FundoEntrada) {
+    static CONFERINDO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if CONFERINDO.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("papel-explorador".into()).spawn(move || {
+        let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let t0 = std::time::Instant::now();
+        let (cur, fit) = (sys::wallpaper_alvo(), sys::wallpaper_fit());
+        let ms = t0.elapsed().as_millis();
+        if ms >= 1000 {
+            crate::sentinela::log_linha(&format!("papéis de parede: o Explorador (IDesktopWallpaper) levou {ms} ms"));
+        }
+        if com.is_ok() {
+            unsafe { CoUninitialize() };
+        }
+        CONFERINDO.store(false, std::sync::atomic::Ordering::SeqCst);
+        let d = {
+            let st = FUNDO.lock().unwrap();
+            match (&st.dados, &st.de) {
+                (Some(d), Some((de, _))) if *de == e && !cur.is_empty() && (d.cur != cur || d.fit != fit) => Some(FundoDados { cur, fit, ..d.clone() }),
+                _ => None,
+            }
+        };
+        if let Some(d) = d {
+            publicar_fundo(d, None);
+        }
+    });
+}
+/// escolheram um papel (sys::set_wallpaper): a página já o marca, sem esperar o Explorador nem a varredura
+pub(crate) fn papel_escolhido(p: &str) {
+    if let Ok(mut st) = FUNDO.lock() {
+        if let Some(d) = st.dados.as_mut() {
+            d.cur = p.to_string();
+        }
+    }
+}
+/// o que a página mostra agora: na foto, varre na hora (ela desenha uma vez só); na janela, nunca espera
+fn dados_fundo() -> FundoDados {
+    let e = FundoEntrada::agora();
+    if crate::modo_foto() {
+        let d = varrer_fundo(&e, true);
+        FUNDO.lock().unwrap().dados = Some(d.clone());
+        return d;
+    }
+    let (dados, fresco) = {
+        let st = FUNDO.lock().unwrap();
+        let fresco = matches!(&st.de, Some((de, at)) if *de == e && at.elapsed().as_secs() < 30);
+        (st.dados.clone(), fresco)
+    };
+    if !fresco {
+        iniciar_varredura(e.clone());
+    }
+    dados.unwrap_or_else(|| FundoDados { fit: DWPOS_FILL.0, ..Default::default() })
+}
 static OPEN_SECS: Global<BTreeSet<String>> = Global::new(BTreeSet::new());
 fn list_images(dir: &str) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir)
@@ -1484,7 +1758,7 @@ fn pair_up(items: Vec<Item>) -> Vec<Item> {
     }
     out
 }
-fn build_secs() -> Vec<Sec> {
+fn build_secs(e: &FundoEntrada, cur: &str, completo: bool) -> Vec<SecDados> {
     // na pasta Pictures do perfil (fora do OneDrive); se não existir, na pasta Imagens do Windows
     let mut mac_dir = std::env::var("USERPROFILE").map(|p| format!("{p}\\Pictures\\Wallpapers macOS")).unwrap_or_default();
     if mac_dir.is_empty() || !std::path::Path::new(&mac_dir).exists() {
@@ -1506,21 +1780,21 @@ fn build_secs() -> Vec<Sec> {
     }
     dyn_.extend(rest);
     if !dyn_.is_empty() {
-        secs.push(Sec { title: "Papéis de Parede Dinâmicos".into(), folder: None, items: Rc::new(dyn_) });
+        secs.push(SecDados { title: "Papéis de Parede Dinâmicos".into(), folder: None, items: dyn_, traduzir: false });
     }
     // suas fotos: as outras pastas de papel de parede (sem as do macOS); "Adicionar Foto…" é o primeiro quadro
     let mut mine = vec![Item { path: "*adicionar*".into(), label: "Adicionar Foto…".into(), dark: None, collage: Vec::new() }];
     let md = mac_dir.to_lowercase();
-    for f in sys::wallpaper_choices() {
+    for f in sys::wallpaper_choices(cur) {
         if mac_dir.is_empty() || !f.to_lowercase().starts_with(&md) {
             mine.push(Item { label: file_stem(&f), path: f, dark: None, collage: Vec::new() });
         }
     }
-    secs.push(Sec { title: "Suas Fotos".into(), folder: None, items: Rc::new(pair_up(mine)) });
+    secs.push(SecDados { title: "Suas Fotos".into(), folder: None, items: pair_up(mine), traduzir: false });
     for c in ["Paisagem", "Cidades", "Debaixo d'Água", "Terra"] {
         let a: Vec<Item> = pair_up(list_images(&format!("{mac_dir}\\Aerials\\{c}")).into_iter().map(|f| Item { label: file_stem(&f), path: f, dark: None, collage: Vec::new() }).collect());
         if !a.is_empty() {
-            secs.push(Sec { title: c.into(), folder: None, items: Rc::new(a) });
+            secs.push(SecDados { title: c.into(), folder: None, items: a, traduzir: false });
         }
     }
     let mut mac = Vec::new();
@@ -1544,40 +1818,48 @@ fn build_secs() -> Vec<Sec> {
         mac.push(Item { path: f, label: nice.join(" "), dark: None, collage: Vec::new() });
     }
     if !mac.is_empty() {
-        secs.push(Sec { title: "Mac".into(), folder: None, items: Rc::new(mac) });
+        secs.push(SecDados { title: "Mac".into(), folder: None, items: mac, traduzir: false });
     }
     // pastas de fotos adicionadas pelo usuário (como no Ajustes do macOS: 1º quadro = colagem 2×2 com Embaralhar)
-    for dir in slide_folders() {
+    for dir in slide_folders_de(&e.pastas, &e.slideshow) {
         let imgs = list_images(&dir);
         let mut items = Vec::with_capacity(imgs.len() + 1);
         items.push(Item {
             path: format!("*shuffle*{dir}"),
-            label: tr("Embaralhar"),
+            label: "Embaralhar".into(), // traduzido na thread da interface
             dark: None,
             collage: imgs.iter().take(4).cloned().collect(),
         });
         for f in imgs {
             items.push(Item { label: file_stem(&f), path: f, dark: None, collage: Vec::new() });
         }
-        secs.push(Sec { title: folder_display_name(&dir), folder: Some(dir), items: Rc::new(items) });
+        secs.push(SecDados { title: folder_display_name(&dir), folder: Some(dir), items, traduzir: false });
+    }
+    if !completo {
+        return secs;
     }
     // os papéis interativos que vêm com o WacOS (bin\papeis: páginas que reagem ao mouse e ao clique)
     let papeis = [comum::exe_dir().join("papeis"), comum::install_dir().join("bin").join("papeis")].into_iter().find(|p| p.is_dir());
     if let Some(dir) = papeis {
-        let it: Vec<Item> = itens_da_pasta(&dir.to_string_lossy()).into_iter().map(|(p, t, pv)| Item { path: format!("*dinamico*{p}"), label: tr(&t), dark: None, collage: if pv.is_empty() { Vec::new() } else { vec![pv] } }).collect();
+        let it: Vec<Item> = itens_da_pasta(&dir.to_string_lossy()).into_iter().map(|(p, t, pv)| Item { path: format!("*dinamico*{p}"), label: t, dark: None, collage: if pv.is_empty() { Vec::new() } else { vec![pv] } }).collect();
         if !it.is_empty() {
-            secs.push(Sec { title: "Interativos do WacOS".into(), folder: None, items: Rc::new(it) });
+            secs.push(SecDados { title: "Interativos do WacOS".into(), folder: None, items: it, traduzir: true });
         }
     }
     // as pastas adicionadas no papel dinâmico (Wallpaper Engine, Lively, vídeos): uma seção cada, com Remover
-    for dir in pastas_dinamicas() {
+    for dir in e.din_pastas.split('|').map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && std::path::Path::new(s).is_dir()) {
         let it: Vec<Item> = itens_da_pasta(&dir).into_iter().map(|(p, t, pv)| Item { path: format!("*dinamico*{p}"), label: t, dark: None, collage: if pv.is_empty() { Vec::new() } else { vec![pv] } }).collect();
-        secs.push(Sec { title: folder_display_name(&dir), folder: Some(format!("*dinamica*{dir}")), items: Rc::new(it) });
+        secs.push(SecDados { title: folder_display_name(&dir), folder: Some(format!("*dinamica*{dir}")), items: it, traduzir: false });
     }
-    // os projetos do Wallpaper Engine e do Lively instalados: um clique vira o papel de parede dinâmico
-    let proj: Vec<Item> = projetos_dinamicos().into_iter().map(|(p, t, pv)| Item { path: format!("*dinamico*{p}"), label: t, dark: None, collage: if pv.is_empty() { Vec::new() } else { vec![pv] } }).collect();
+    // os projetos do Wallpaper Engine e os papéis do Lively instalados: um clique vira o papel de parede dinâmico
+    let item = |(p, t, pv): (String, String, String)| Item { path: format!("*dinamico*{p}"), label: t, dark: None, collage: if pv.is_empty() { Vec::new() } else { vec![pv] } };
+    let proj: Vec<Item> = projetos_dinamicos().into_iter().map(item).collect();
     if !proj.is_empty() {
-        secs.push(Sec { title: "Wallpaper Engine e Lively".into(), folder: None, items: Rc::new(proj) });
+        secs.push(SecDados { title: "Wallpaper Engine".into(), folder: None, items: proj, traduzir: false });
+    }
+    let lively: Vec<Item> = projetos_lively().into_iter().map(item).collect();
+    if !lively.is_empty() {
+        secs.push(SecDados { title: "Lively Wallpaper".into(), folder: None, items: lively, traduzir: false });
     }
     secs
 }
@@ -1617,15 +1899,17 @@ pub fn fundo() -> Page {
     if sys::WALL_ALVO.load(std::sync::atomic::Ordering::Relaxed) as usize > mons.len() || mons.len() < 2 {
         sys::WALL_ALVO.store(0, std::sync::atomic::Ordering::Relaxed);
     }
-    let cur = sys::wallpaper_alvo();
-    let slide_dir = active_slideshow();
-    let slide_imgs: Rc<Vec<String>> = Rc::new(slide_dir.as_deref().map(|d| list_images(d).into_iter().take(4).collect()).unwrap_or_default());
+    // o papel atual, o ajuste, a pasta de slides e as seções vêm da thread (dados_fundo): nada de disco nem de COM aqui
+    let dados = dados_fundo();
+    let cur = dados.cur.clone();
+    let slide_dir = dados.slide_dir.clone();
+    let slide_imgs: Rc<Vec<String>> = Rc::new(dados.slide_imgs.clone());
     let slide_idx = slide_min_index();
     let slide_rand = setting("fundo_slide_rand", "1") != "0";
     // o ajuste (Preencher, Ajustar...) lido aqui, ao montar a página: no desenho ele era uma chamada COM ao Explorador
     // (IDesktopWallpaper) a cada quadro, que processa mensagens enquanto espera e deixava outro desenho começar no meio
     // deste: a página Papel de Parede piscava (02/12/2026)
-    let fit_atual = sys::wallpaper_fit();
+    let fit_atual = dados.fit;
     // como no macOS 26: a imagem atual (ou colagem 2×2 de embaralhar) à esquerda; à direita, numa caixa, nome + ajuste
     // (e a linha Embaralhar quando uma pasta estiver ativa), e embaixo os botões
     let (c1, sd1, si1) = (cur.clone(), slide_dir.clone(), slide_imgs.clone());
@@ -1677,7 +1961,7 @@ pub fn fundo() -> Page {
         let inn = |r: RectF| p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
         if inn(lo.row_fit) {
             let opts: Vec<String> = FIT_NAMES.iter().map(|s| s.to_string()).collect();
-            let k = menu(rf(lo.row_fit.right - 160.0, lo.row_fit.top, lo.row_fit.right, lo.row_fit.bottom), &opts, sys::wallpaper_fit());
+            let k = menu(rf(lo.row_fit.right - 160.0, lo.row_fit.top, lo.row_fit.right, lo.row_fit.bottom), &opts, fit_atual);
             if k >= 0 {
                 sys::set_wallpaper_fit(k);
                 rebuild();
@@ -1715,14 +1999,25 @@ pub fn fundo() -> Page {
         p.groups.push(g(vec![alvo], "", "Escolha um monitor para ele ter um papel de parede só dele. \"Todos os monitores\" volta a usar o mesmo em todos."));
     }
     // papel de parede dinâmico próprio: vídeo, GIF, HEIC do macOS, Wallpaper Engine, Lively
-    p.groups.extend(dinamico_grupos());
+    p.groups.extend(dinamico_grupos(if dados.din_de == setting("papel_dinamico", "") { &dados.din_nome } else { "" }));
     // seções como no Ajustes do macOS 26: Papéis de Parede Dinâmicos, Suas Fotos, os Aerials por categoria, Mac e Pastas
-    let now = unsafe { GetTickCount() };
-    let fresh = matches!(SECS.get(), Some((_, at)) if now.wrapping_sub(*at) <= 30000);
-    if !fresh {
-        *SECS.get() = Some((build_secs(), now));
-    }
-    let secs = SECS.get().as_ref().unwrap().0.clone();
+    let secs: Vec<Sec> = dados
+        .secs
+        .into_iter()
+        .map(|s| {
+            let items = s
+                .items
+                .into_iter()
+                .map(|mut it| {
+                    if s.traduzir || it.path.starts_with("*shuffle*") {
+                        it.label = tr(&it.label);
+                    }
+                    it
+                })
+                .collect();
+            Sec { title: s.title, folder: s.folder, items: Rc::new(items) }
+        })
+        .collect();
     use crate::wallpaper_grid::{Grid, GAP, HEAD, LABEL};
     for s in secs {
         let per_row = 4usize;
@@ -1832,7 +2127,7 @@ pub fn fundo() -> Page {
                         if let Some(d) = dir.strip_prefix("*dinamica*") {
                             let v: Vec<String> = pastas_dinamicas().into_iter().filter(|x| !x.eq_ignore_ascii_case(d)).collect();
                             grava_pastas_dinamicas(&v);
-                            *SECS.get() = None;
+                            invalidar_fundo();
                         } else {
                             remove_slide_folder(dir);
                         }
@@ -2546,7 +2841,12 @@ pub fn experimental() -> Page {
             "Reserves space for the buttons on the left of standard title bars. Apps with custom title bars keep their original controls. Reopen windows to apply.",
         ),
     );
-    let mut linhas = vec![tit, propria, direita, integrada, cantos];
+    // os controles do Windows dentro dos apps (botões, abas, campos, listas...) no visual do Mac: a WacOSWindow.dll relê
+    // o ajustes.txt sozinha e troca o desenho na hora, sem reabrir os apps
+    let controles = toggle("Controles do Mac dentro dos apps", || setting("controles_mac", "1") != "0", |v| {
+        set_setting("controles_mac", if v { "1" } else { "0" });
+    }, "Botões, caixas de seleção, abas, menus suspensos, campos, listas e barras dos programas do Windows ficam como no Mac, no tema e na cor de destaque escolhidos. Ao desligar, os apps voltam ao desenho do Windows na hora.");
+    let mut linhas = vec![tit, propria, direita, integrada, controles, cantos];
     if setting("cantos_dwm", "0") == "1" {
         linhas.push(maxi);
     }
@@ -2907,4 +3207,22 @@ mod shortcut_validation_tests {
         assert!(!super::atalho_reservado("ctrl+win+76"));
         assert!(!super::atalho_reservado("win+75"));
     }
+}
+
+/// Ajustes > "Velocidade das animações" (animacoes_velocidade): 0,5× (mais lenta) a 2× (mais rápida), 1× = como sempre,
+/// parando nas marcas 0,5 / 0,75 / 1 / 1,25 / 1,5 / 2. Vale para todas as animações do WacOS (as molas e as de tempo),
+/// na hora; com Reduzir movimento as animações já não rodam. Substitui o anim_velocidade (% da duração) de antes
+pub fn velocidade_animacoes() -> Row {
+    const MARCAS: [f32; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+    let mut r = def(
+        slider("Velocidade das animações", 0.5, 2.0, || comum::liquido::velocidade(), |v| {
+            let m = MARCAS.iter().copied().min_by(|a, b| (a - v).abs().total_cmp(&(b - v).abs())).unwrap_or(1.0);
+            set_setting("animacoes_velocidade", &format!("{m}"));
+            comum::liquido::recarregar();
+        }, "Mais lenta", "Mais rápida"),
+        1.0,
+    );
+    r.slider_readout = Some(std::rc::Rc::new(|v: f32| format!("{}×", format!("{v:.2}").trim_end_matches('0').trim_end_matches('.').replace('.', if matches!(comum::idioma::code(), "en" | "ja" | "ko" | "zh" | "zh_tw") { "." } else { "," }))));
+    r.enabled = setting("reduzir_movimento", "0") != "1";
+    r
 }

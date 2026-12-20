@@ -473,10 +473,10 @@ fn paint_golden() {
         bar_button(tg);
     }
     let d = recuo_dir();
-    let srch = rf(w_ - 8.0 - d - 224.5, 8.0, w_ - 8.0 - d, 44.0);
+    let srch = rf(w_ - CAMPO_BARRA_DIR - d - 224.5, 8.0, w_ - CAMPO_BARRA_DIR - d, 44.0);
     let grp = rf(srch.left - 7.0 - 110.0, 8.0, srch.left - 7.0, 44.0);
     glass_button(grp, dark, false);
-    glass_button(srch, dark, false);
+    glass_field(srch, dark); // campo, não botão: não incha no toque
     bar_button(grp);
     bar_button(srch);
     {
@@ -1174,9 +1174,9 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 return LRESULT(0);
             }
             WM_MOUSEWHEEL => {
-                a().scroll = (a().scroll - wheel_delta(w_) / 120.0 * 60.0).max(0.0);
                 let max_s = a().rows.last().map(|r| (r.bottom + a().scroll - size().height + 20.0).max(0.0)).unwrap_or(0.0);
-                a().scroll = a().scroll.min(max_s);
+                // rolagem com mola e elástico (Animações líquidas); desligado, na hora como antes
+                comum::liquido::rolar_campo(&mut a().scroll, -wheel_delta(w_) / 120.0 * 60.0, max_s, h);
                 if !app2d::s().field.h.0.is_null() {
                     field_close();
                 }

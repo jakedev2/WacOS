@@ -1,0 +1,15 @@
+[package]
+name = "wacos-photobooth"
+version = "0.1.0"
+edition = "2021"
+description = "Photo Booth (câmera, fotos e vídeos; sem efeitos)"
+publish = false
+build = "../../recursos/build.rs"
+
+[[bin]]
+name = "WacOSPhotoBooth"
+path = "src/main.rs"
+
+[dependencies]
+comum = { package = "wacos-comum", path = "../../comum" }
+windows-core = "0.58"

@@ -381,7 +381,13 @@ fn try_sort_off_thread(entries: Vec<Entry>, job: &ListJob) -> (Vec<Entry>, bool)
     sort_off_thread(entries, job.group_by, job.sort_col, job.sort_asc, false)
 }
 
+/// foto --exemplo: o espaço livre mostrado na barra de status
+pub const EXEMPLO_LIVRE: u64 = 412_600_000_000;
+
 fn folder_free_bytes(folder: &str) -> Option<u64> {
+    if crate::foto_exemplo() {
+        return Some(EXEMPLO_LIVRE); // foto --exemplo: o espaço livre de exemplo, não o do disco da pessoa
+    }
     let fw = wz(folder);
     let mut fr = 0u64;
     unsafe { GetDiskFreeSpaceExW(pc(&fw), Some(&mut fr), None, None).is_ok().then_some(fr) }

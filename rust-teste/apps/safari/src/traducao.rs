@@ -221,7 +221,7 @@ fn microsoft(chave: &str, regiao: &str, textos: &[String], destino: &str) -> Opt
 }
 
 /// POST por HTTPS (WinHTTP); devolve o corpo só com resposta 2xx
-fn post(host: &str, caminho: &str, cabecalhos: &str, corpo: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn post(host: &str, caminho: &str, cabecalhos: &str, corpo: &[u8]) -> Option<Vec<u8>> {
     unsafe {
         let ses = WinHttpOpen(w!("Safari"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
         if ses.is_null() {

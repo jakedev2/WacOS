@@ -1891,6 +1891,7 @@ pub fn quit(why: &str) {
         return;
     }
     if why != "reiniciar" {
+        comum::cantos_dwm::pedir_parada(0); // o WacOSCantos devolve o raio do Windows e sai (sem esperar)
         sai_por_inteiro();
         crate::sem_windows::devolver_tudo(); // os valores do registro de antes (telas do Windows, DontShowUI)
         gestos::sair(); // o touchpad volta a ter o gesto do Windows
@@ -3092,22 +3093,41 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                         janelas::recolher_processos();
                         slideshow_wallpaper();
                     }
+                    let t = crate::anim::now();
                     check_fullscreen();
+                    crate::anim::lento("tique: check_fullscreen", t);
                     // Window events still refresh immediately. Only slow the fallback scan
                     // while a foreground game covers the only display.
                     let gaming = tela_cheia() && jogo::vidro_pausado() && jogo::na_frente();
                     if app_refresh_due(tick, gaming, GetSystemMetrics(SM_CMONITORS)) {
+                        let t = crate::anim::now();
                         changed();
+                        crate::anim::lento("tique: changed (apps)", t);
                     }
+                    let t = crate::anim::now();
                     hide_taskbars();
+                    crate::anim::lento("tique: hide_taskbars", t);
+                    let t = crate::anim::now();
                     apply_work_area();
-                    if shell::setting("finder_reserva", "1") == "1" {
-                        ensure_reserve();
-                    } else if let Ok(spare) = FindWindowW(w!("ArquivosJanela"), w!("\u{200B}ArquivosReserva")) {
-                        // Finder checks its state again when it handles this message.
-                        let _ = PostMessageW(spare, WM_APP + 8, WPARAM(0), LPARAM(0));
+                    crate::anim::lento("tique: apply_work_area", t);
+                    let t = crate::anim::now();
+                    // a reserva do Finder e a Captura residente conferidas numa thread (procurar as janelas e abrir os
+                    // processos não passam pela thread da interface); uma de cada vez
+                    static CONFERINDO: AtomicBool = AtomicBool::new(false);
+                    if !CONFERINDO.swap(true, Ordering::SeqCst) {
+                        let reserva = shell::setting("finder_reserva", "1") == "1";
+                        std::thread::spawn(move || {
+                            if reserva {
+                                ensure_reserve();
+                            } else if let Ok(spare) = FindWindowW(w!("ArquivosJanela"), w!("\u{200B}ArquivosReserva")) {
+                                // Finder checks its state again when it handles this message.
+                                let _ = PostMessageW(spare, WM_APP + 8, WPARAM(0), LPARAM(0));
+                            }
+                            ensure_screenshot();
+                            CONFERINDO.store(false, Ordering::SeqCst);
+                        });
                     }
-                    ensure_screenshot();
+                    crate::anim::lento("tique: reserva do Finder e Captura", t);
                 }
                 2 => tray::keepalive(),
                 _ => {}
@@ -3470,6 +3490,9 @@ pub fn rodar(args: &[String]) -> i32 {
                     shell::set_setting("cantos_dwm", "0");
                 }
             });
+        } else if shell::setting("cantos_dwm", "0") == "1" {
+            // o vigia sai junto com o Shell: abre de novo pela tarefa (sem UAC); já rodando, não faz nada
+            let _ = std::thread::Builder::new().name("cantos_dwm".into()).spawn(comum::cantos_dwm::iniciar);
         }
         boot::progress(0.2);
         let ok = menubar::create(hi) && dock::create(hi) && launchpad::create(hi) && missioncontrol::create(hi) && central::create(hi) && spotlight::create(hi) && alertas::create(hi) && sobre::create(hi) && seletor::create(hi) && som::create(hi);
@@ -3545,7 +3568,7 @@ pub fn rodar(args: &[String]) -> i32 {
         gestos::sync();
         crate::mouse_atalhos::start(hi);
         boot::progress(0.7);
-        tray::start(Box::new(menubar::update));
+        tray::start(Box::new(menubar::bandeja_mudou));
         mesa::start(hi, g_msg);
         mesa::vigia_partida_pronta();
         menus::start();
@@ -3613,7 +3636,25 @@ pub fn rodar(args: &[String]) -> i32 {
             sentinela::ULTIMA_MSG.store(m.message, Ordering::Relaxed);
             sentinela::ULTIMA_JANELA.store(m.hwnd.0 as isize, Ordering::Relaxed);
             let _ = TranslateMessage(&m);
+            let t0 = crate::anim::now();
             DispatchMessageW(&m);
+            // o que segura a thread da interface (os trancos da Ilha e da Central, 18/12): toda mensagem que levou
+            // mais de 25 ms, com a janela e o timer, no log (as 60 primeiras e depois uma a cada 20)
+            let ms = crate::anim::now() - t0;
+            if ms > 25.0 {
+                static LENTAS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let n = LENTAS.fetch_add(1, Ordering::Relaxed);
+                if n < 60 || n % 20 == 0 {
+                    let mut c = [0u16; 64];
+                    let k = GetClassNameW(m.hwnd, &mut c).max(0) as usize;
+                    log!(
+                        "interface: mensagem 0x{:04X} (w {}) em {} levou {ms:.0} ms",
+                        m.message,
+                        if m.message == WM_TIMER { m.wParam.0 } else { 0 },
+                        if m.hwnd.0.is_null() { "(thread)".to_string() } else { String::from_utf16_lossy(&c[..k]) }
+                    );
+                }
+            }
         }
         let _ = WTSUnRegisterSessionNotification(g_msg);
         restore();

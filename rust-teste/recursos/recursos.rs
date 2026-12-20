@@ -33,7 +33,7 @@ fn recursos() {
         let nome_res = if *dll && x86 { format!("{nome}32") } else { nome.clone() };
         if !*dll {
             let mut m = vec![raiz.join("app.manifest")];
-            if nome == "WacOSFinder" || nome == "MenuTeste" {
+            if nome == "WacOSFinder" || nome == "MenuTeste" || nome == "WacOSControlesTeste" {
                 m.push(raiz.join("comctl6.manifest"));
             }
             println!("cargo:rustc-link-arg-bin={nome}=/MANIFEST:EMBED");

@@ -21,6 +21,7 @@ pub const EXE_APPSTORE: &str = "WacOSAppStore.exe";
 pub const EXE_SAFARI: &str = "WacOSSafari.exe";
 pub const EXE_CONTACTS: &str = "WacOSContacts.exe";
 pub const EXE_PHOTOS: &str = "WacOSPhotos.exe";
+pub const EXE_PHOTOBOOTH: &str = "WacOSPhotoBooth.exe";
 pub const EXE_TIMEMACHINE: &str = "WacOSTimeMachine.exe";
 pub const EXE_MUSIC: &str = "WacOSMusic.exe";
 pub const EXE_QUICKTIME: &str = "WacOSQuickTime.exe";

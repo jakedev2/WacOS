@@ -849,8 +849,21 @@ fn load_info(p: &str) {
                 .unwrap_or(0);
             st.info = format!("{} · {}{}", st.kind, n, tr(if n == 1 { " item" } else { " itens" }));
         } else {
-            let mut sfi = SHFILEINFOW::default();
-            st.kind = if SHGetFileInfoW(pc(&wz(p)), FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut sfi), std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_TYPENAME) != 0 && sfi.szTypeName[0] != 0 { from_w(&sfi.szTypeName) } else { tr("Documento") };
+            // o tipo pela extensão, sem tocar no arquivo (SHGFI_USEFILEATTRIBUTES), guardado por extensão: o arquivo num
+            // disco ocupado não segura a abertura da Visualização Rápida
+            static TIPOS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+            let ext = std::path::Path::new(p).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let guardado = TIPOS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|x| x.0 == ext).map(|x| x.1.clone());
+            st.kind = match guardado {
+                Some(k) => k,
+                None => {
+                    let mut sfi = SHFILEINFOW::default();
+                    let nome = format!("x.{ext}");
+                    let k = if SHGetFileInfoW(pc(&wz(&nome)), FILE_ATTRIBUTE_NORMAL, Some(&mut sfi), std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES) != 0 && sfi.szTypeName[0] != 0 { from_w(&sfi.szTypeName) } else { tr("Documento") };
+                    TIPOS.lock().unwrap_or_else(|e| e.into_inner()).push((ext, k.clone()));
+                    k
+                }
+            };
             st.info = format!("{} · {}", st.kind, size_text(((fa.nFileSizeHigh as u64) << 32) | fa.nFileSizeLow as u64));
         }
         st.date = format!("{}{}", tr("Modificado: "), date_text(&fa.ftLastWriteTime));

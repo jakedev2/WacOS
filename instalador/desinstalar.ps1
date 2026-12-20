@@ -16,6 +16,7 @@ function Ajudante([string[]]$lista) {
     foreach ($e in $lista) {
         if (-not (Test-Path $e)) { continue }
         $b = [IO.File]::ReadAllBytes($e)
+        if ([Text.Encoding]::ASCII.GetString($b).Contains('--desfazer-janelas')) { return (Resolve-Path $e).Path }
         foreach ($o in 0, 1) { if ([Text.Encoding]::Unicode.GetString($b, $o, $b.Length - $o).Contains('--desfazer-janelas')) { return (Resolve-Path $e).Path } }
     }
     return $null

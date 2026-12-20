@@ -22,9 +22,10 @@ co-author credit. Contributors who fall below this bar may be removed from the h
 
 - One topic per pull request, with a short description of what changed and how you tested it.
 - New options start **off by default** unless they fix a bug.
-- WacOS is Rust only since build-63: send changes to the code in `rust-teste/` (see Build in the README). The old
+- WacOS is Rust only since build-63: send changes to the code in `rust-teste/`. The old
   C++ code in `src/` is frozen and pull requests to it are closed.
-- Build it with `rust-teste\build-rust.ps1 -Unica` and test it on your PC before opening the pull request.
+- Build it with `rust-teste\build-rust.ps1 -Unica` (needs [Rust](https://rustup.rs) with the MSVC toolchain plus
+  `rustup target add i686-pc-windows-msvc`, and Visual Studio 2022 Build Tools with the Windows SDK) and test it on your PC before opening the pull request.
 - Don't add third-party code, icons, fonts or sounds without saying where they come from and under which license.
 - By sending a pull request you agree that it is released under the WacOS license (see [LICENSE](LICENSE)).
 

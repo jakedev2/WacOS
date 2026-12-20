@@ -228,7 +228,7 @@ fn curve(sec: f32) -> f32 {
     if st.closing && st.closing_for_switch {
         return desk_switch_close_progress(sec, st.dur_ms, false);
     }
-    if liquid::on() && comum::liquido::ligado() {
+    if comum::liquido::em_tudo() {
         // "Animações líquidas": as janelas e a faixa de Mesas nas molas do popup do rust-glass (abrir 0,36 / 0,80;
         // fechar 0,30 / 0,95, sem passar)
         return if st.closing { (anim::spring(sec, 0.30, 0.95) / 0.999).min(1.0) } else { anim::spring(sec, 0.36, 0.80) };
@@ -952,7 +952,7 @@ fn update_thumbs() {
     }
     let main_op = if st.dragging && st.drag_desk_win.is_some() && st.drop_target == DropTarget::Desk(st.cur) { 215 } else { 255 };
     // "Animações líquidas": a janela apertada incha e estica para o dedo (PressEffect do rust-glass na miniatura)
-    let liq = comum::liquido::ligado() && !st.dragging && !st.closing;
+    let liq = comum::liquido::em_tudo() && !st.dragging && !st.closing;
     for (i, w) in st.wins.iter().enumerate() {
         let mut dst = current(w);
         if liq {
@@ -1193,7 +1193,7 @@ unsafe fn draw(dc: &ID2D1DeviceContext, k: f32) {
             for i in 0..st.desks.len() {
                 // "Animações líquidas": a Mesa apertada incha, estica para o dedo e acende (PressEffect do rust-glass)
                 let r0 = desk_thumb_rect(i, k);
-                let (r, luz_mesa) = if comum::liquido::ligado() && !st.dragging {
+                let (r, luz_mesa) = if comum::liquido::em_tudo() && !st.dragging {
                     let rt_: ID2D1RenderTarget = dc.cast().unwrap();
                     comum::kit::aperto_em_vidro(&rt_, r0).unwrap_or((r0, 0.0))
                 } else {
@@ -2182,7 +2182,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
                 st.scrub_last_ms = now;
                 let next;
                 let parou;
-                if comum::liquido::ligado() && !anim::reduce_motion() {
+                if comum::liquido::em_tudo() && !anim::reduce_motion() {
                     // "Animações líquidas": a mola do rust-glass recebe a velocidade do dedo ao soltar (SMOOTH)
                     let mut m = comum::liquido::Spring::new(st.scrub_p);
                     m.velocity = st.scrub_vel;

@@ -22,7 +22,7 @@ use crate::{a, Tema};
 
 /// as animações líquidas valem agora (ajuste ligado, tema de vidro, o shader não falhou)
 pub fn ligado() -> bool {
-    liquido::ligado() && a().tema != Tema::Sequoia && !comum::liquido_gpu::falhou() && !app2d::modo_foto()
+    liquido::ligado() && a().ajustes.liquid_glass && !crate::ui::escalando() && a().tema != Tema::Sequoia && !comum::liquido_gpu::falhou() && !app2d::modo_foto()
 }
 /// alguma mola ainda se mexe: o timer de animação da janela pede outro quadro
 fn mais_um_quadro() {
@@ -40,14 +40,15 @@ pub fn capsula(r: RectF, escuro: bool) -> bool {
     if !ligado() {
         return false;
     }
-    unsafe { comum::kit::vidro_liquido(rt(), r, (r.bottom - r.top) / 2.0, escuro, Material::REGULAR, true) }
+    // sobre a barra de vidro: preenchimento que incha e acende (Button do rust-glass sobre vidro), não vidro sobre vidro
+    unsafe { comum::kit::botao_em_vidro(rt(), r, (r.bottom - r.top) / 2.0, escuro) }
 }
 /// um botão de vidro com canto `rad` (as faixas de busca e tradução, os botões dos Ajustes)
 pub fn botao(r: RectF, rad: f32, escuro: bool) -> bool {
     if !ligado() {
         return false;
     }
-    unsafe { comum::kit::vidro_liquido(rt(), r, rad, escuro, Material::REGULAR, true) }
+    unsafe { comum::kit::botao_em_vidro(rt(), r, rad, escuro) }
 }
 
 // ------------------------------------------------------------------ o campo de endereço
@@ -195,7 +196,9 @@ pub fn gota(alvo: RectF, segurada: bool, dt: f32) -> Option<(RectF, f32)> {
     s.gota_y = (alvo.top + alvo.bottom) / 2.0;
     let k = (h / 30.0).max(0.5);
     let flex = ThumbFlex::BLOB.liquid(Material::BLOB.liquidity);
-    let f = s.gota.step_flex(dt, cx, Tuning::new(0.30, 0.90), segurada, v2(w, h), v2(w * 1.07 + 4.0 * k, h * 1.34), flex);
+    // levantada cresce pouco na altura: a aba do Safari é larga e baixa (a do rust-glass é uma pílula quase redonda) e a
+    // gota não pode sair da barra de abas
+    let f = s.gota.step_flex(dt, cx, Tuning::new(0.30, 0.90), segurada, v2(w, h), v2(w + 6.0 * k, h * 1.12), flex);
     if f.movendo {
         mais_um_quadro();
     }
@@ -203,27 +206,39 @@ pub fn gota(alvo: RectF, segurada: bool, dt: f32) -> Option<(RectF, f32)> {
     s.quadro = Some((r, f));
     Some((r, f.lift.clamp(0.0, 1.0)))
 }
-/// a lente da gota levantada (Material::BLOB da TabBar), por cima dos títulos: o que está embaixo dobra dentro dela
-pub fn lente_da_gota(escuro: bool) {
-    let Some((r, f)) = ABAS.get().as_ref().and_then(|s| s.quadro) else { return };
+/// a lente da gota levantada (Material::BLOB da TabBar) sobre os títulos, dentro de `barra` (nada vaza para a página).
+/// Devolve onde a gota está, para quem chamou desenhar o título dela nítido por cima (como os rótulos dentro da gota
+/// do rust-glass); None = não há lente agora
+pub fn lente_da_gota(escuro: bool, barra: RectF) -> Option<RectF> {
+    let (r, f) = ABAS.get().as_ref().and_then(|s| s.quadro)?;
     let lift = f.lift.clamp(0.0, 1.0);
     if lift < 0.003 || !ligado() {
-        return;
+        return None;
     }
-    let Some(dc) = dc() else { return };
+    let dc = dc()?;
     let veu = liquido::veu_da_bolha();
     let mut m = Material::BLOB;
-    m.refraction *= 1.0 - 0.55 * veu;
-    m.pinch *= 1.0 - 0.6 * veu;
-    m.dispersion *= 1.0 - 0.7 * veu;
+    // a ótica da gota é medida para uma pílula de ~60 px: numa aba larga e baixa ela puxa a imagem de longe e
+    // estica tudo em faixas. Aqui ela dobra só a beirada, na escala da altura da aba
+    let alto = ((r.bottom - r.top) / 44.0).clamp(0.35, 1.0);
+    m.refraction *= 0.45 * alto * (1.0 - 0.55 * veu);
+    m.depth *= 0.6;
+    m.pinch = 0.0;
+    m.dispersion *= 0.35 * (1.0 - 0.7 * veu);
+    m.corner_dispersion *= 0.3;
+    m.shadow *= 0.7;
+    m.shadow_radius *= 0.6;
+    m.shadow_y *= 0.5;
     m.inner_glow += 0.10 * veu;
     let mut g = Vidro::new(r, Corner::Stretched { base: f.base, power: liquido::lerp(2.18, 2.3, lift) }, m).presence(lift).darkness(escuro as u32 as f32);
     g.light_bend = f.bend;
+    // (sem g.clip: o shader escreve sem mistura e o recorte deixaria um buraco transparente; a gota baixa e a sombra
+    // curta já ficam dentro da barra)
+    let _ = barra;
     comum::liquido_gpu::base(if escuro { [0.16, 0.16, 0.17] } else { [0.97, 0.97, 0.98] });
-    unsafe {
-        let _ = comum::liquido_gpu::desenhar(&dc, &g, comum::liquido_gpu::Fundo::Alvo, 0);
-    }
+    let ok = unsafe { comum::liquido_gpu::desenhar(&dc, &g, comum::liquido_gpu::Fundo::Alvo, 0) };
     comum::liquido_gpu::base([0.0; 3]);
+    ok.then_some(r)
 }
 
 // ------------------------------------------------------------------ a Visão de Abas

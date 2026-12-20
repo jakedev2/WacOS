@@ -47,6 +47,11 @@ pub fn wide_toolbar() -> bool {
     }
 }
 const Z: RectF = RectF { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 };
+/// janela estreita (como o Finder do macOS, que manda os botões que não cabem para o »): Compartilhar e Etiquetas
+/// somem da barra para o título não ficar por baixo dos botões
+pub fn barra_compacta() -> bool {
+    client_dip().0 - reserva_luzes() - s().lay.sidebar_w < 560.0
+}
 /// semaforos_direita=1: largura (pt) que a barra deixa livre na ponta direita para os três botões da janela
 pub fn reserva_luzes() -> f32 {
     if !semaforo::direita() {
@@ -113,15 +118,16 @@ pub fn tool_rect(k: usize) -> RectF {
         if k == TB_ACTION {
             return action;
         }
+        let compacta = barra_compacta();
         let tag = bx(action.left, 33.0, b);
         if k == TB_TAG {
-            return tag;
+            return if compacta { Z } else { tag };
         }
         let share = bx(tag.left, 33.0, b);
         if k == TB_SHARE {
-            return share;
+            return if compacta { Z } else { share };
         }
-        let group = bx(share.left - g_, 47.0, b);
+        let group = bx(if compacta { action.left } else { share.left } - g_, 47.0, b);
         if k == TB_GROUP {
             return group;
         }
@@ -153,16 +159,17 @@ pub fn tool_rect(k: usize) -> RectF {
         if k == TB_ACTION {
             return action;
         }
+        let compacta = barra_compacta();
         let tag = bx(action.left, b - 2.0, b);
         if k == TB_TAG {
-            return tag;
+            return if compacta { Z } else { tag };
         }
         let share = bx(tag.left, b - 2.0, b);
         if k == TB_SHARE {
-            return share;
+            return if compacta { Z } else { share };
         }
         // 47 como no golden: em 36 a seta caía em cima da grade
-        let group = bx(share.left - g_, 47.0, b);
+        let group = bx(if compacta { action.left } else { share.left } - g_, 47.0, b);
         if k == TB_GROUP {
             return group;
         }
@@ -187,18 +194,19 @@ pub fn tool_rect(k: usize) -> RectF {
     if k == TB_ACTION {
         return action;
     }
+    let compacta = barra_compacta();
     let tag = boxr(action.left - 12.2, 34.0);
     if k == TB_TAG {
-        return tag;
+        return if compacta { Z } else { tag };
     }
     if k == TB_TRASH {
         return Z;
     }
     let share = boxr(tag.left - 6.9, 34.0);
     if k == TB_SHARE {
-        return share;
+        return if compacta { Z } else { share };
     }
-    let group = boxr(share.left - 10.2, 46.0);
+    let group = boxr(if compacta { action.left - 12.2 } else { share.left - 10.2 }, 46.0);
     if k == TB_GROUP {
         return group;
     }
@@ -864,6 +872,7 @@ pub fn navigate_sync(path: &str, push: bool, select_name: &str, keep_columns: bo
     s().items.clear();
     apply_filter();
     s().nav_ms = t0.elapsed().as_millis() as i32;
+    crate::pasta_abriu();
     set_scroll(0.0);
     s().focus = -1;
     s().anchor = -1;

@@ -188,10 +188,25 @@ fn vigia() {
     }
     RODANDO.store(false, Ordering::SeqCst);
 }
-/// o alerta na thread da interface (menos o Explorador, que volta sozinho, e o próprio WerFault)
+/// um programa do WacOS (WacOS*.exe) rodando fora da instalação (%LOCALAPPDATA%\Programs\WacOS): uma build de teste
+/// (a pasta de um desenvolvedor, o target do cargo), que não é o que o usuário abriu
+pub fn wacos_fora_da_instalacao(exe: &str, localappdata: &str) -> bool {
+    let base = exe.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
+    if !base.starts_with("wacos") || !base.ends_with(".exe") {
+        return false;
+    }
+    let dir = format!("{}\\programs\\wacos\\", localappdata.trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase());
+    !exe.replace('/', "\\").to_lowercase().starts_with(&dir)
+}
+/// o alerta na thread da interface (menos o Explorador, que volta sozinho, o próprio WerFault e as builds de teste do
+/// WacOS fora da instalação)
 fn avisa(exe: String, origem: &str) {
     let base = exe.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
     if exe.is_empty() || base == "explorer.exe" || base == "werfault.exe" {
+        return;
+    }
+    if wacos_fora_da_instalacao(&exe, &std::env::var("LOCALAPPDATA").unwrap_or_default()) {
+        log!("falhas: {exe} caiu ({origem}), mas é do WacOS fora da instalação (build de teste); sem alerta");
         return;
     }
     let nome = apps::exe_name(&exe);
@@ -300,7 +315,17 @@ pub fn sync() {
 
 #[cfg(test)]
 mod testes {
-    use super::{dado_do_evento, pid_da_falha, pid_do_evento};
+    use super::{dado_do_evento, pid_da_falha, pid_do_evento, wacos_fora_da_instalacao};
+
+    #[test]
+    fn build_de_teste_do_wacos() {
+        let la = "C:\\Users\\x\\AppData\\Local";
+        assert!(!wacos_fora_da_instalacao("C:\\Users\\x\\AppData\\Local\\Programs\\WacOS\\bin\\WacOSShell.exe", la));
+        assert!(!wacos_fora_da_instalacao("c:/users/x/appdata/local/programs/wacos/WacOSFinder.exe", la));
+        assert!(wacos_fora_da_instalacao("C:\\Users\\x\\AppData\\Local\\Temp\\scratchpad\\target\\release\\WacOSShell.exe", la));
+        assert!(wacos_fora_da_instalacao("C:\\Users\\x\\AppData\\Local\\Programs\\WacOS-teste\\WacOSShell.exe", la));
+        assert!(!wacos_fora_da_instalacao("C:\\Program Files\\App\\app.exe", la));
+    }
 
     #[test]
     fn evento_1000() {

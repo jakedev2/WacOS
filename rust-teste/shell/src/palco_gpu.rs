@@ -71,6 +71,7 @@ impl SmSpring {
     }
 
     pub fn step(&mut self, dt_sec: f32) -> f32 {
+        let dt_sec = dt_sec * anim::rapidez(); // a velocidade das animações
         if anim::reduce_motion() {
             self.snap(self.target);
             return self.value;
@@ -79,7 +80,7 @@ impl SmSpring {
         if dt <= 0.0 {
             return self.value;
         }
-        if comum::liquido::ligado() {
+        if comum::liquido::em_tudo() {
             // "Animações líquidas": a mola do rust-glass com o mesmo período e o amortecimento SMOOTH (0,86): a faixa
             // do Palco e o destaque passam um pouco do ponto e assentam como as superfícies do rust-glass
             let mut m = comum::liquido::Spring::new(self.value);

@@ -1,0 +1,3 @@
+# Gancho das abas do Chrome
+
+Chrome novo sem linha no `G_GANCHOS` (rust-teste/janelas/src/mj4.rs): rode `python -I medir.py "C:\Program Files\Google\Chrome\Application\<versão>\chrome.dll"` (só leitura, sem .pdb), confira que a função e o ponteiro são únicos e o slot é 123, cole a linha impressa na tabela (com um comentário da versão e da data, e aumente o tamanho do array), confira ao vivo num Chrome de teste com `--user-data-dir` temporário e `--wacos-teste-abas`, e anote a versão em rust-teste/janelas/MATRIZ-APPS.md. Fora disso (assinatura ausente, dois ponteiros, outro slot): `simbolos.py` / `desmonta.py` com o chrome.dll.pdb.

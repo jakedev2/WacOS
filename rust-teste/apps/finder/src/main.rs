@@ -8,6 +8,7 @@
 //! e embutido (MacDialogo.dll) do C++ ficaram com a barra nativa, abandonada (não entram no build).
 //!
 //!   WacOSFinder.exe [pasta|arquivo] [--lista|--colunas|--galeria] [--grupos] [--opcoes] [--info] [--aba <pasta>]
+//!                   [--selecionar <caminho>: a pasta de cima com o item selecionado; a janela que já mostra a pasta é reusada]
 //!                   [--new-instance] [--ql <arquivo>] [--buscar <texto>] [--buscar-aqui <texto>] [--spotlight] [--etiqueta <n>]
 //!                   [--escolher abrir|salvar|pasta --tipos "Texto|*.txt||Todos|*.*" --nome x --resultado arq --pai hwnd]
 //!                   [--marcar <arquivo> <cor>] [--padrao on|off|status [--quieto]] [--info-admin <caminho> x y]
@@ -136,6 +137,7 @@ struct Tema {
 static TEMA: Global<Option<Tema>> = Global::new(None);
 static FOTO: AtomicBool = AtomicBool::new(false);
 static FOTO_ESCURO: AtomicBool = AtomicBool::new(false);
+static FOTO_EXEMPLO: AtomicBool = AtomicBool::new(false);
 fn ler_tema(m: &BTreeMap<String, String>) -> Tema {
     let v = |k: &str| m.get(k).map(String::as_str).unwrap_or("");
     let liquid = v("liquid_glass") == "1";
@@ -151,6 +153,10 @@ fn tema() -> &'static Tema {
 }
 pub fn modo_foto() -> bool {
     FOTO.load(Ordering::Relaxed)
+}
+/// foto --exemplo: a barra lateral sem nada da pessoa (sem a pasta pessoal, discos, nuvens e rede), para prints públicos
+pub fn foto_exemplo() -> bool {
+    modo_foto() && FOTO_EXEMPLO.load(Ordering::Relaxed)
 }
 pub fn foto_escuro() -> Option<bool> {
     modo_foto().then(|| FOTO_ESCURO.load(Ordering::Relaxed))
@@ -197,6 +203,45 @@ pub fn accent(dark: bool) -> Cor {
 }
 pub fn rgb_u32(c: u32) -> Cor {
     col(((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0, 1.0)
+}
+thread_local! {
+    /// quando a pasta aberta mudou (now_ms): o conteúdo entra numa mola
+    static NAV_EM: std::cell::Cell<f64> = const { std::cell::Cell::new(-1e9) };
+}
+/// "Animações líquidas": quanto a entrada da pasta aberta já andou (0 → 1, a mola do popup); 1 desligado ou parado
+pub fn entrada_pasta_e() -> f32 {
+    let t = ((now_ms() - NAV_EM.with(|n| n.get())) / 1000.0) as f32;
+    if !comum::liquido::em_tudo() || comum::liquido::reduzir_movimento() || !(0.0..0.9).contains(&t) {
+        return 1.0;
+    }
+    invalidate();
+    comum::liquido_mola(t, 0.36, 0.80)
+}
+/// a pasta mudou (abriu, voltou): "Animações líquidas" faz o conteúdo entrar
+pub fn pasta_abriu() {
+    NAV_EM.with(|n| n.set(now_ms()));
+}
+/// "Animações líquidas": o conteúdo da pasta aberta entra crescendo de 97 % na mola do popup do rust-glass (0,36 /
+/// 0,80), com a opacidade subindo; desligado, aparece como antes
+unsafe fn entrada_pasta(rt: &ID2D1RenderTarget, sw: f32, w_: f32, h: f32, f: &mut dyn FnMut()) {
+    let t = ((now_ms() - NAV_EM.with(|n| n.get())) / 1000.0) as f32;
+    if !comum::liquido::em_tudo() || comum::liquido::reduzir_movimento() || !(0.0..0.9).contains(&t) {
+        f();
+        return;
+    }
+    let e = comum::liquido_mola(t, 0.36, 0.80);
+    let k = 0.97 + 0.03 * e;
+    let mut old = Default::default();
+    rt.GetTransform(&mut old);
+    let (cx, cy) = ((sw + w_) / 2.0, h / 2.0);
+    rt.SetTransform(&mat::mul(&mat::scale(k, k, cx, cy), &old));
+    let op = comum::liquido::popup_presence(comum::liquido_mola(t, 0.30, 1.0));
+    let lp = D2D1_LAYER_PARAMETERS { contentBounds: rf(-1e7, -1e7, 1e7, 1e7), geometricMask: std::mem::ManuallyDrop::new(None), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: mat::ident(), opacity: op, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS_NONE };
+    rt.PushLayer(&lp, None);
+    f();
+    rt.PopLayer();
+    rt.SetTransform(&old);
+    invalidate(); // o próximo quadro
 }
 pub fn now_ms() -> f64 {
     static T0: Global<Option<std::time::Instant>> = Global::new(None);
@@ -569,7 +614,7 @@ unsafe fn render_gfx(dc: &ID2D1DeviceContext) -> Result<()> {
         // Tahoe: o conteúdo rola por baixo da barra de ferramentas, desfocado e sumindo (sem faixa opaca)
         let irt: ID2D1RenderTarget = idc.cast().unwrap();
         ITEMS_SCENE.store(true, Ordering::Relaxed);
-        cover::draw_items(&irt, &pal, &b);
+        entrada_pasta(&irt, sw, w_, h, &mut || cover::draw_items(&irt, &pal, &b));
         ITEMS_SCENE.store(false, Ordering::Relaxed);
         comum::tahoe::scene_end(0);
         comum::tahoe::scene_draw(dc, 0, rf(sw, 0.0, w_, h - s().lay.footer_h), s().lay.toolbar_h + 10.0, col(pal.content.r, pal.content.g, pal.content.b, 0.9));
@@ -577,7 +622,7 @@ unsafe fn render_gfx(dc: &ID2D1DeviceContext) -> Result<()> {
             cover::draw_list_header(&rt, &pal, &b);
         }
     } else {
-        cover::draw_items(&rt, &pal, &b);
+        entrada_pasta(&rt, sw, w_, h, &mut || cover::draw_items(&rt, &pal, &b));
         b.SetColor(&pal.bar); // tema escuro: barra um tom mais clara que a lista
         rt.FillRectangle(&rf(sw, 0.0, w_, s().lay.toolbar_h), &b);
     }
@@ -2358,17 +2403,17 @@ unsafe fn on_wheel(h: HWND, w: WPARAM, l: LPARAM) {
         return;
     }
     if s().ql && !s().ql_closing && s().ql_text_shown {
-        s().ql_text_scroll = (s().ql_text_scroll - notches * 51.0).clamp(0.0, s().ql_text_max); // texto do Quick Look
+        comum::liquido::rolar_campo(&mut s().ql_text_scroll, -notches * 51.0, s().ql_text_max, h); // texto do Quick Look (mola e elástico)
         invalidate();
         return;
     }
     if p.x < s().lay.sidebar_w {
-        s().side_scroll = (s().side_scroll - notches * 52.0).clamp(0.0, side_max_scroll()); // sobre a barra lateral: rola só ela
+        comum::liquido::rolar_campo(&mut s().side_scroll, -notches * 52.0, side_max_scroll(), h); // sobre a barra lateral: rola só ela (mola e elástico)
         invalidate();
         return;
     }
     if s().view == View::Gallery {
-        s().gallery_x = (s().gallery_x - notches * 80.0).clamp(0.0, gallery_max_x()); // a roda passa as miniaturas
+        comum::liquido::rolar_campo(&mut s().gallery_x, -notches * 80.0, gallery_max_x(), h); // a roda passa as miniaturas (mola e elástico)
         invalidate();
         return;
     }
@@ -2393,7 +2438,16 @@ unsafe fn on_wheel(h: HWND, w: WPARAM, l: LPARAM) {
         }
     }
     let notched = delta.abs() >= WHEEL_DELTA as i32 && delta.abs() % WHEEL_DELTA as i32 == 0;
-    scroll_by(-notches * 90.0, notched); // touchpad: segue o dedo sem animação
+    if comum::liquido::ligado() && notched {
+        // "Animações líquidas": a lista e os ícones rolam numa mola do rust-glass com elástico nas pontas
+        s().scroll_anim = false;
+        comum::liquido::rolar_campo(&mut s().scroll, -notches * 90.0, max_scroll(), h);
+        s().scroll_target = (s().scroll_target - notches * 90.0).clamp(0.0, max_scroll());
+        s().scroll_shown_at = GetTickCount();
+        set_timer(T_SCROLLBAR, 50);
+    } else {
+        scroll_by(-notches * 90.0, notched); // touchpad: segue o dedo sem animação
+    }
     if s().drag == Drag::Band {
         update_band(cursor_dip());
     }
@@ -2539,7 +2593,7 @@ unsafe fn on_timer(h: HWND, id: usize) {
             invalidate();
         }
         T_QL => {
-            if !s().ql || (!s().ql_closing && GetTickCount().wrapping_sub(s().ql_opened_at) > 260) {
+            if !s().ql || (!s().ql_closing && GetTickCount().wrapping_sub(s().ql_opened_at) > if comum::liquido::em_tudo() { 900 } else { 260 }) {
                 let _ = KillTimer(h, T_QL);
             }
             invalidate();
@@ -2581,6 +2635,8 @@ struct Launch {
     search_arg: String,
     ql_arg: String,
     select_arg: String,
+    /// --selecionar <caminho completo>: abre a pasta de cima com o item selecionado ("Mostrar no Finder")
+    revelar: String,
     start_tag: i32,
     search_scope: i32,
     extra_tabs: Vec<String>,
@@ -2623,6 +2679,11 @@ fn args_da_linha(cmd: &str) -> Vec<String> {
 }
 /// A reserva recebe um pedido: vira um Finder de verdade com aquela linha de comando
 unsafe fn on_launch_request(cd: &COPYDATASTRUCT) -> LRESULT {
+    if cd.dwData == COPY_REVELAR && !cd.lpData.is_null() {
+        let w16 = std::slice::from_raw_parts(cd.lpData as *const u16, cd.cbData as usize / 2);
+        let caminho = String::from_utf16_lossy(w16).trim_end_matches('\0').to_string();
+        return if revelar_aqui(&caminho) { LRESULT(comum::windows::Win32::System::Threading::GetCurrentProcessId() as isize) } else { LRESULT(0) };
+    }
     if (cd.dwData != COPY_LAUNCH && cd.dwData != COPY_REPETIDO) || cd.lpData.is_null() {
         return LRESULT(0);
     }
@@ -2696,7 +2757,7 @@ unsafe fn garante_aberta(h: HWND) {
 fn forward_to_reserve() -> Option<i32> {
     let cmd = unsafe { comum::windows::Win32::System::Environment::GetCommandLineW().to_string().unwrap_or_default() };
     // --teste-comprimir também: repassado, a reserva abria uma janela do Finder com a pasta do teste em vez de comprimir
-    if ["--reserva", "--marcar", "--padrao", "--info-admin", "--info-arquivo", "--foto", "--info-foto", "--teste-busca", "--teste-comprimir"].iter().any(|k| cmd.contains(k)) {
+    if ["--reserva", "--marcar", "--padrao", "--info-admin", "--info-arquivo", "--info-arquivos", "--foto", "--info-foto", "--teste-busca", "--teste-comprimir"].iter().any(|k| cmd.contains(k)) {
         return None; // administrador: nunca a reserva (ela não é elevada); foto e testes: sem janela
     }
     let escolher = cmd.contains("--escolher"); // Abrir/Salvar: sempre uma janela própria, sem fila nem repetição
@@ -2706,6 +2767,12 @@ fn forward_to_reserve() -> Option<i32> {
             if repetido_em_outra_janela(&cmd) {
                 soltar_trava();
                 return Some(0);
+            }
+            if let Some(c) = revelar_do_pedido(&args_da_linha(&cmd)) {
+                if revelar_em_janela_aberta(&c) {
+                    soltar_trava();
+                    return Some(0);
+                }
             }
         }
         // sem reserva: segue normal, ainda com a trava (solta quando a janela aparecer)
@@ -2804,6 +2871,77 @@ fn soltar_trava() {
         }
     }
 }
+// ---- "Mostrar no Finder" (--selecionar <caminho>) com a pasta já aberta numa janela: como no Mac, é ela que vem para a
+// frente com o item selecionado, em vez de abrir outra janela igual
+const COPY_REVELAR: usize = 0x4152_5153; // 'ARQS'
+/// o caminho do --selecionar (só o caminho inteiro: o --selecionar=<nome> é para a pasta pedida junto)
+fn revelar_do_pedido(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        let v = if a.eq_ignore_ascii_case("--selecionar") {
+            i += 1;
+            args.get(i).cloned().unwrap_or_default()
+        } else if let Some(v) = a.strip_prefix("--selecionar=") {
+            v.to_string()
+        } else {
+            String::new()
+        };
+        if v.contains('\\') {
+            return Some(v);
+        }
+        i += 1;
+    }
+    None
+}
+/// esta janela mostra a pasta do item? Então seleciona o item e vem para a frente
+unsafe fn revelar_aqui(caminho: &str) -> bool {
+    let h = s().hwnd;
+    if em_reserva() || s().pick.on || h.0.is_null() || !IsWindowVisible(h).as_bool() || s().tag_view >= 0 || s().searching || s().view == View::Columns {
+        return false;
+    }
+    let Some((pasta, nome)) = split_revelar(caminho) else { return false };
+    if s().loading || !same_path(&pasta, &s().folder) {
+        return false;
+    }
+    if nome.is_empty() {
+        clear_sel();
+    } else if let Some(i) = s().items.iter().position(|e| same_path(&e.name, &nome)) {
+        select_only(i as i32);
+    } else {
+        navigate(&pasta, false, &nome, false); // item novo (a lista ainda não o tem): relê a pasta e seleciona
+    }
+    if IsIconic(h).as_bool() {
+        let _ = ShowWindow(h, SW_RESTORE);
+    }
+    bring_to_front(h);
+    invalidate();
+    // quem pediu (o Shell, trocando o Explorador) confere com COPY_REPETIDO que o pedido foi atendido aqui
+    marcar_pedido(&["--selecionar".to_string(), caminho.to_string()]);
+    eprintln!("revelar: {caminho} na janela já aberta");
+    true
+}
+/// pergunta a cada janela visível do Finder se ela já mostra a pasta do item
+unsafe fn revelar_em_janela_aberta(caminho: &str) -> bool {
+    let w16 = wz(caminho);
+    let mut o = FindWindowExW(None, None, w!("ArquivosJanela"), PCWSTR::null()).unwrap_or_default();
+    let mut n = 0;
+    while !o.0.is_null() && n < 64 {
+        n += 1;
+        if IsWindowVisible(o).as_bool() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(o, Some(&mut pid));
+            let _ = AllowSetForegroundWindow(pid);
+            let cd = COPYDATASTRUCT { dwData: COPY_REVELAR, cbData: (w16.len() * 2) as u32, lpData: w16.as_ptr() as *mut _ };
+            let mut r = 0usize;
+            if SendMessageTimeoutW(o, WM_COPYDATA, WPARAM(0), LPARAM(&cd as *const _ as isize), SMTO_ABORTIFHUNG, 500, Some(&mut r)).0 != 0 && r != 0 {
+                return true;
+            }
+        }
+        o = FindWindowExW(None, o, w!("ArquivosJanela"), PCWSTR::null()).unwrap_or_default();
+    }
+    false
+}
 /// pergunta a cada janela visível do Finder se ela acabou de atender este mesmo pedido
 unsafe fn repetido_em_outra_janela(cmd: &str) -> bool {
     let w16 = wz(cmd);
@@ -2884,9 +3022,22 @@ fn parse_launch(args: &[String]) -> Launch {
             "--ext" => s().pick.ext = next(&mut a),
             "--resultado" => s().pick.result = next(&mut a),
             "--pai" => s().pick.owner = HWND(next(&mut a).parse::<usize>().unwrap_or(0) as *mut c_void),
+            "--selecionar" => {
+                let v = next(&mut a);
+                if v.contains('\\') {
+                    l.revelar = v;
+                } else {
+                    l.select_arg = v;
+                }
+            }
             _ => {
                 if let Some(v) = args[a].strip_prefix("--selecionar=") {
-                    l.select_arg = v.into();
+                    // só o nome (na pasta pedida) ou o caminho inteiro
+                    if v.contains('\\') {
+                        l.revelar = v.into();
+                    } else {
+                        l.select_arg = v.into();
+                    }
                 } else if !args[a].starts_with("--") {
                     l.start = args[a].clone();
                 }
@@ -2894,7 +3045,40 @@ fn parse_launch(args: &[String]) -> Launch {
         }
         a += 1;
     }
+    if let Some((pasta, nome)) = split_revelar(&l.revelar) {
+        l.start = pasta;
+        l.select_arg = nome;
+    }
     l
+}
+/// "C:\x\y.txt" -> ("C:\x", "y.txt"); "C:\x.txt" -> ("C:\", "x.txt"); a raiz de um disco abre ela mesma
+fn split_revelar(caminho: &str) -> Option<(String, String)> {
+    let c = caminho.trim().trim_matches('"');
+    if c.is_empty() {
+        return None;
+    }
+    let sem_barra = c.trim_end_matches('\\');
+    let Some(k) = sem_barra.rfind('\\') else {
+        // "D:" ou "D:\": o disco
+        return Some((format!("{sem_barra}\\"), String::new()));
+    };
+    let mut pasta = sem_barra[..k].to_string();
+    if pasta.len() == 2 && pasta.ends_with(':') {
+        pasta.push('\\');
+    }
+    if pasta.is_empty() || pasta == "\\" {
+        return None; // "\\servidor" sozinho: nada a separar
+    }
+    Some((pasta, sem_barra[k + 1..].to_string()))
+}
+#[test]
+fn split_revelar_separa_pasta_e_nome() {
+    assert_eq!(split_revelar(r"C:\x\y.txt"), Some((r"C:\x".into(), "y.txt".into())));
+    assert_eq!(split_revelar(r"C:\y.txt"), Some((r"C:\".into(), "y.txt".into())));
+    assert_eq!(split_revelar(r"C:\x\pasta\"), Some((r"C:\x".into(), "pasta".into())));
+    assert_eq!(split_revelar(r"D:\"), Some((r"D:\".into(), String::new())));
+    assert_eq!(split_revelar(r"\\srv\share\a.txt"), Some((r"\\srv\share".into(), "a.txt".into())));
+    assert_eq!(split_revelar(""), None);
 }
 /// false: não é pasta nossa (pasta especial etc.) e foi repassado ao Explorador
 fn resolve_start(l: &mut Launch) -> bool {
@@ -3242,6 +3426,21 @@ fn main() {
         app2d::run();
         return;
     }
+    if let Some(i) = args.iter().position(|a| a == "--info-arquivos") {
+        // vários itens (as Propriedades do Windows de uma seleção, propriedades.rs do Shell): uma janela por item, em
+        // cascata a partir do lugar da folha, como o Cmd+I do Finder com vários selecionados
+        let lista: Vec<String> = args.get(i + 1).map(|v| v.split('|').filter(|p| !p.is_empty()).map(|p| p.to_string()).collect()).unwrap_or_default();
+        let x = args.get(i + 2).and_then(|v| v.parse::<i32>().ok()).unwrap_or(i32::MIN);
+        let y = args.get(i + 3).and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+        let fam = pick_family(&["SF Pro Text", "Inter", "Segoe UI Variable Text", "Segoe UI"]);
+        info::avulsa();
+        for (k, p) in lista.iter().take(10).enumerate() {
+            let d = 24 * k as i32;
+            info::show(p, HWND::default(), &fam, app2d::dark(), false, if x == i32::MIN { x } else { x + d }, y + d);
+        }
+        app2d::run();
+        return;
+    }
     if let Some(i) = args.iter().position(|a| a == "--info-arquivo") {
         // só o Obter Informações de um item (o Shell, no lugar da folha Propriedades do Windows: propriedades_mac=1);
         // o processo sai quando a janela fecha
@@ -3304,6 +3503,7 @@ fn main() {
     if foto_out.is_some() {
         FOTO.store(true, Ordering::Relaxed);
         FOTO_ESCURO.store(tem("--escuro"), Ordering::Relaxed);
+        FOTO_EXEMPLO.store(tem("--exemplo"), Ordering::Relaxed);
         // o tema da foto fica na memória (nada do ajustes.txt é gravado)
         let mut m = ajustes::ler_padrao();
         if let Some(t) = val("--tema=") {

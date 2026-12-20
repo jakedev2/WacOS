@@ -134,8 +134,10 @@ struct S {
     on_yes: Option<Box<dyn FnOnce()>>,
     /// pergunta de três respostas do próprio Shell (escolher): 1 = o botão azul, 2 = o terceiro, 0 = Cancelar
     on_choice: Option<Box<dyn FnOnce(i32)>>,
-    /// o alerta largo do Finder (Substituir: 404 de largura, semáforo, ícone à esquerda, três botões) em todos os temas
-    largo: bool,
+    /// o 1º quadro desta abertura (paint em show_em): sem o fundo do vidro real montado, abre já com o fosco
+    abrindo: bool,
+    /// o quadro seguinte ao 1º: monta o fundo do vidro real (fora do 1º quadro) e troca o fosco por ele
+    montar_vidro: bool,
     /// contagem regressiva (o Desligar do Mac): o fim (anim::now) e o texto com {n}; no zero, o botão azul
     contagem_fim: f64,
     contagem_txt: String,
@@ -211,9 +213,6 @@ fn tahoe() -> bool {
 fn golden() -> bool {
     liquid::golden()
 }
-fn golden_wide() -> bool {
-    (golden() || g().largo) && g().id_third != 0 && !leo() && g().mais.is_empty()
-}
 fn buttons() -> i32 {
     if g().single {
         1
@@ -248,7 +247,7 @@ fn ordem() -> Vec<usize> {
 /// como no Mac, ficam empilhados de borda a borda (confirmar em cima). Só no Sequoia e no Golden Gate; o Tahoe já empilha.
 fn empilha2() -> bool {
     let st = g();
-    if st.single || st.id_third != 0 || !st.mais.is_empty() || leo() || golden_wide() || (tahoe() && !golden()) {
+    if st.single || st.id_third != 0 || !st.mais.is_empty() || leo() || (tahoe() && !golden()) {
         return false;
     }
     let (pad, gap) = if golden() { (G_BM, G_GAP) } else { (S_BORDA, AGAP) };
@@ -256,18 +255,9 @@ fn empilha2() -> bool {
     let f = fmt(13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, false);
     [0usize, 1].iter().any(|&i| ui::text_width(&f, &label(i)) + 16.0 > bw)
 }
-/// largura dos três botões do alerta largo: 85,5 de piso, e os rótulos compridos (vietnamita, polonês...) alargam todos
-/// por igual em vez de passar por cima do vizinho
-fn wide_bw() -> f32 {
-    let f = fmt(13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, false);
-    let n = if g().id_third != 0 { 3 } else { 2 };
-    (0..n).map(|i| ui::text_width(&f, &label(i)) + 20.0).fold(85.5f32, f32::max)
-}
 fn aw() -> f32 {
     if leo() {
         L_W
-    } else if golden_wide() {
-        404.0f32.max(12.5 + 3.0 * wide_bw() + 2.0 * 8.5 + 12.5)
     } else {
         AW0
     }
@@ -275,8 +265,6 @@ fn aw() -> f32 {
 fn alert_r() -> f32 {
     if leo() {
         6.0
-    } else if golden_wide() {
-        16.0
     } else if tahoe() {
         26.0
     } else {
@@ -292,9 +280,6 @@ fn panel_h() -> f32 {
     if leo() {
         let bloco = if empilhado() { nb * 20.0 + (nb - 1.0) * 8.0 } else { 20.0 };
         return (L_TOP + 64.0).max(L_TOP + 2.0 + st.title_h + info(8.0)) + 18.0 + ex + bloco + 18.0;
-    }
-    if golden_wide() {
-        return 120.0f32.max(34.0 + st.title_h + info(2.0) + 14.0 + ex + 19.5 + 13.0);
     }
     if golden() {
         let rows = if empilhado() {
@@ -556,8 +541,6 @@ fn coluna() -> (f32, f32) {
     let w_ = aw();
     if leo() {
         (L_TX, w_ - 20.0)
-    } else if golden_wide() {
-        (62.0, w_ - 14.0)
     } else if golden() {
         (G_PAD, w_ - G_PAD)
     } else if tahoe() {
@@ -767,55 +750,6 @@ unsafe fn paint_leopard(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, h: f
         pill(2, rf(L_TX, by, L_TX + w2, by + 20.0), false);
     }
 }
-/// macOS 27, três botões (o "já existe" do Finder): janela opaca de 404 com os botões da janela e três botões cinza
-unsafe fn paint_golden_wide(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, h: f32) {
-    let st = g();
-    let w_ = aw();
-    let dark = ui::dark();
-    let rt: ID2D1RenderTarget = dc.cast().unwrap();
-    let text = if dark { col(1.0, 1.0, 1.0, 0.92) } else { col(0.0, 0.0, 0.0, 0.88) };
-    for k in 0..3 {
-        // botões da janela: só o do meio aceso (como na captura)
-        let c_ = pt(16.0 + k as f32 * 23.0, 16.0);
-        br.SetColor(&if k == 1 {
-            col(0.996, 0.737, 0.18, 1.0)
-        } else if dark {
-            col(1.0, 1.0, 1.0, 0.20)
-        } else {
-            col(0.86, 0.86, 0.86, 1.0)
-        });
-        dc.FillEllipse(&ell(c_, 7.0, 7.0), br);
-        comum::semaforo::gloss(&rt, c_, 7.0, br);
-    }
-    draw_icone(dc, rf(20.0, 36.0, 52.0, 68.0));
-    let ti = fmt(13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-    br.SetColor(&text);
-    let mut y = 34.0;
-    txt(dc, br, &st.title, &ti, rf(62.0, y, w_ - 14.0, y + st.title_h));
-    y += st.title_h + 2.0;
-    if st.info_h > 0.0 {
-        info_txt(dc, br, &ti, rf(62.0, y, w_ - 14.0, y + st.info_h));
-    }
-    let tbtn = fmt(13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, false);
-    let order = [2usize, 0, 1]; // da esquerda: o terceiro, Cancelar, o de confirmar
-    let (bw, gap, by) = (wide_bw(), 8.5, h - 13.0 - 19.5);
-    paint_extras(dc, br, by - extras_h(), text);
-    let mut x = w_ - 12.5 - 3.0 * bw - 2.0 * gap;
-    for &i in &order {
-        let r = rf(x, by, x + bw, by + 19.5);
-        st.btn[i] = r;
-        let down = st.press == i as i32 && st.hover == i as i32;
-        let hv = st.hover == i as i32;
-        br.SetColor(&if dark { col(1.0, 1.0, 1.0, if down { 0.24 } else if hv { 0.18 } else { 0.13 }) } else { col(0.0, 0.0, 0.0, if down { 0.16 } else if hv { 0.12 } else { 0.085 }) });
-        dc.FillRoundedRectangle(&rr(r, 5.5, 5.5), br);
-        if st.focus == i as i32 {
-            focus_ring(dc, br, r, 5.5);
-        }
-        br.SetColor(&text);
-        txt(dc, br, &label(i), &tbtn, r);
-        x += bw + gap;
-    }
-}
 /// os botões em cápsula do Tahoe e do Golden Gate (o de confirmar em azul)
 unsafe fn capsule(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, i: usize, r: RectF, bh: f32, azul: Cor, azul_down: Cor, text: Cor, tbtn: &IDWriteTextFormat, base_a: (f32, f32)) {
     let st = g();
@@ -997,8 +931,6 @@ fn tint() -> (Cor, f32) {
     let dark = ui::dark();
     if leo() {
         (col(232.0 / 255.0, 232.0 / 255.0, 232.0 / 255.0, 1.0), 0.0) // opaca
-    } else if golden_wide() {
-        (if dark { col(0.16, 0.16, 0.17, 0.98) } else { col(1.0, 1.0, 1.0, 0.98) }, 30.0)
     } else if golden() {
         (if dark { col(0.15, 0.15, 0.16, 0.88) } else { col(0.97, 0.96, 0.95, 0.86) }, 30.0)
     } else if tahoe() {
@@ -1024,7 +956,7 @@ fn paint() {
         let rt: ID2D1RenderTarget = dc.cast().unwrap();
         st.btn = [rf(0.0, 0.0, 0.0, 0.0); MAX_BTN];
         if st.foto && !leo() {
-            backdrop::foto_vidro_piso(&dc, rf(0.0, 0.0, aw(), h), if golden_wide() { 16.0 } else { r_ }, tint().0);
+            backdrop::foto_vidro_piso(&dc, rf(0.0, 0.0, aw(), h), r_, tint().0);
         }
         if leo() {
             paint_leopard(&dc, &br, h, r_);
@@ -1038,9 +970,7 @@ fn paint() {
                     dc.DrawRoundedRectangle(&rr(rf(0.5, 0.5, aw() - 0.5, h - 0.5), r_ - 0.5, r_ - 0.5), &br, 1.0, None);
                 }
             }
-            if golden_wide() {
-                paint_golden_wide(&dc, &br, h);
-            } else if golden() {
+            if golden() {
                 paint_golden(&dc, &br, h);
             } else if tahoe() {
                 paint_tahoe(&dc, &br, h);
@@ -1056,29 +986,25 @@ fn paint() {
     }
     let (tn, frost) = tint();
     if st.glass {
-        backdrop::set_pieces(st.back, wpx as f32, hpx as f32, &[backdrop::Piece { r: rf(0.0, 0.0, wpx as f32, hpx as f32), radius: if golden_wide() { 16.0 } else { r_ } * k, piso: tn.a, ..Default::default() }], tn, frost);
+        // sem o fundo do vidro real montado o painel saía vazio (transparente, o texto direto sobre as janelas): no 1º
+        // quadro fica o fosco com a tinta do piso, sem esperar a montagem; no quadro seguinte monta e troca
+        let montar = std::mem::take(&mut st.montar_vidro);
+        backdrop::set_pieces_alerta(st.back, wpx as f32, hpx as f32, &[backdrop::Piece { r: rf(0.0, 0.0, wpx as f32, hpx as f32), radius: r_ * k, piso: tn.a, ..Default::default() }], tn, frost, st.abrindo, montar);
     }
     let mo = abertura(anim::now() - st.open_at);
     // "Animações líquidas": o alerta é uma folha que cresce da barra de título (a borda de cima) nas molas do popup do
     // rust-glass, em vez de crescer do meio
-    let cy = if comum::liquido::ligado() && tahoe() { 0.0 } else { hpx as f32 / 2.0 };
+    let cy = if comum::liquido::em_tudo() && !anim::reduce_motion() { 0.0 } else { hpx as f32 / 2.0 };
     ui::gpu_motion(&st.s, mo.scale, wpx as f32 / 2.0, cy, mo.fade);
     if st.glass {
         backdrop::fade(st.back, mo.fade, mo.scale, wpx as f32 / 2.0, cy);
     }
     sombra_alfa(st.shadow, mo.fade);
 }
-/// como o alerta aparece: no Sequoia, como no Mac, só um esmaecimento curto (60 ms), sem crescer; com a mola comum o
-/// vidro de trás surgia maior, com a borda clara, e a sombra já vinha inteira, e o alerta parecia abrir em duas etapas
-fn abertura(ms: f64) -> anim::Panel {
-    if comum::liquido::ligado() && tahoe() {
-        return anim::painel_barra(ms);
-    }
-    if golden_wide() || golden() || tahoe() {
-        return anim::panel_in(ms);
-    }
-    let u = (ms / 60.0).clamp(0.0, 1.0) as f32;
-    anim::Panel { fade: 1.0 - (1.0 - u).powi(3), scale: 1.0, done: ms >= 60.0 }
+/// como o alerta aparece: na hora, inteiro já no 1º quadro, em todos os temas (pedido de 18/12/2026: o esmaecimento e
+/// a mola faziam o alerta parecer atrasado)
+fn abertura(_ms: f64) -> anim::Panel {
+    anim::Panel { fade: 1.0, scale: 1.0, done: true }
 }
 /// opacidade da janela da sombra, acompanhando a do cartão
 fn sombra_alfa(h: HWND, a: f32) {
@@ -1195,7 +1121,6 @@ fn close() {
     st.target = HWND::default();
     st.on_yes = None;
     st.on_choice = None;
-    st.largo = false;
     st.contagem_fim = 0.0;
     st.contagem_txt.clear();
     unsafe {
@@ -1437,7 +1362,6 @@ pub fn perguntar(p: Pergunta, alvo: HWND, centro: Option<(i32, i32)>, f: Box<dyn
     st.detalhes = p.detalhes;
     st.det_aberto = false;
     st.opcoes = p.opcoes;
-    st.largo = false;
     st.on_yes = None;
     st.on_choice = None;
     st.on_resp = Some(f);
@@ -2327,8 +2251,6 @@ fn lido(k: isize, r: Option<Lido>) {
 fn formatos() -> (f32, IDWriteTextFormat, IDWriteTextFormat) {
     let inner = if leo() {
         L_W - L_TX - 20.0
-    } else if golden_wide() {
-        aw() - 62.0 - 14.0
     } else if golden() {
         aw() - 2.0 * G_PAD
     } else if tahoe() {
@@ -2340,7 +2262,7 @@ fn formatos() -> (f32, IDWriteTextFormat, IDWriteTextFormat) {
         (leo_fmt(13.0, DWRITE_FONT_WEIGHT_BOLD), leo_fmt(11.0, DWRITE_FONT_WEIGHT_NORMAL))
     } else {
         let al = if golden() { DWRITE_TEXT_ALIGNMENT_LEADING } else { DWRITE_TEXT_ALIGNMENT_CENTER };
-        (fmt(13.0, if golden_wide() { DWRITE_FONT_WEIGHT_NORMAL } else { DWRITE_FONT_WEIGHT_BOLD }, al, true), fmt(if golden() { 13.0 } else { 11.0 }, DWRITE_FONT_WEIGHT_NORMAL, al, true))
+        (fmt(13.0, DWRITE_FONT_WEIGHT_BOLD, al, true), fmt(if golden() { 13.0 } else { 11.0 }, DWRITE_FONT_WEIGHT_NORMAL, al, true))
     };
     (inner, tt, ti)
 }
@@ -2415,8 +2337,11 @@ fn show_em(mut cx: i32, mut cy: i32, animar: bool) {
         // instante como ficou na última vez (inteiro) e só depois a animação começava do zero; o alerta parecia abrir,
         // fechar e abrir de novo
         let _ = SetWindowPos(st.back, st.wnd, x, y, wpx, hpx, SWP_NOACTIVATE);
-        st.open_at = if animar && st.target.0.is_null() { anim::now() } else { anim::now() - 1000.0 };
+        let _ = animar;
+        st.open_at = anim::now() - 1000.0;
+        st.abrindo = true;
         paint();
+        st.abrindo = false;
         let _ = SetWindowPos(st.back, st.wnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         shadow_show(x, y, wpx, hpx, k, alert_r());
         let _ = ShowWindow(st.wnd, SW_SHOW);
@@ -2460,26 +2385,15 @@ pub fn confirm(titulo: &str, texto: &str, botao: &str, ok: Box<dyn FnOnce()>, ic
 /// pergunta do próprio Shell com três respostas (o conflito de cópia: Substituir, Ignorar, Parar; o Desligar do
 /// Windows: Desligar, Reiniciar, Cancelar). `f` recebe 1 (`sim`, o botão azul), 2 (`terceiro`) ou 0 (`nao`, Esc).
 /// Devolve false (e não chama `f`) se já houver um alerta na tela.
+/// Todas no alerta padrão, o mesmo do Esvaziar Lixeira (painel, ícone, texto, botões e vidro de cada tema): o "fechou
+/// inesperadamente", o Desligar, o Substituir da cópia.
 pub fn escolher(titulo: &str, texto: &str, sim: &str, nao: &str, terceiro: &str, f: Box<dyn FnOnce(i32)>, icone: &str) -> bool {
-    escolher_em(false, titulo, texto, sim, nao, terceiro, f, icone)
-}
-/// o mesmo, no formato largo do Finder (o conflito de cópia, como o "Substituir" do Mac)
-pub fn escolher_largo(titulo: &str, texto: &str, sim: &str, nao: &str, terceiro: &str, f: Box<dyn FnOnce(i32)>, icone: &str) -> bool {
-    escolher_em(true, titulo, texto, sim, nao, terceiro, f, icone)
-}
-fn escolher_em(largo: bool, titulo: &str, texto: &str, sim: &str, nao: &str, terceiro: &str, f: Box<dyn FnOnce(i32)>, icone: &str) -> bool {
     let st = g();
     if aberto() {
         return false;
     }
-    st.largo = largo;
     st.title = titulo.into();
     st.info = texto.into();
-    if largo && !texto.is_empty() {
-        // no alerta largo do Finder a pergunta é um parágrafo só
-        st.title = format!("{titulo} {texto}");
-        st.info.clear();
-    }
     st.yes = sim.into();
     st.no = nao.into();
     st.third = terceiro.into();
@@ -2828,6 +2742,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
         WM_AL_FRAME => {
             ui::frame_ack(h, WM_AL_FRAME);
             if aberto() {
+                st.montar_vidro = true;
                 paint();
             }
             if !aberto() || abertura(anim::now() - st.open_at).done {
@@ -3064,7 +2979,7 @@ pub fn stop() {
 pub fn foto(tela_w: f32, tela_h: f32, tres: bool) {
     foto_de(tela_w, tela_h, if tres { "tres" } else { "" });
 }
-/// --painel=alerta[:tres|desligar|conflito]: o Desligar do Windows (desligar.rs) e o Substituir ou Ignorar
+/// --painel=alerta[:tres|desligar|conflito|falha]: o Desligar do Windows (desligar.rs) e o Substituir ou Ignorar
 /// (progresso.rs) no alerta do Mac
 pub fn foto_de(tela_w: f32, tela_h: f32, qual: &str) {
     let st = g();
@@ -3087,14 +3002,22 @@ pub fn foto_de(tela_w: f32, tela_h: f32, qual: &str) {
         st.no = tr("Cancelar");
         set_icon("sym:pc");
     } else if qual == "conflito" {
-        st.title = format!("{}relatorio.pdf{} {}", tr("Já existe um item chamado “"), tr("” neste local."), tr("Deseja substituí-lo pelo que você está copiando?"));
-        st.info.clear();
+        st.title = format!("{}relatorio.pdf{}", tr("Já existe um item chamado “"), tr("” neste local."));
+        st.info = tr("Deseja substituí-lo pelo que você está copiando?");
         st.yes = tr("Substituir");
         st.no = tr("Parar");
         st.third = tr("Ignorar");
         st.id_third = 7;
-        st.largo = true;
         set_icon("doc:relatorio.pdf");
+    } else if qual == "falha" {
+        // o "fechou inesperadamente" (falhas.rs): os mesmos textos e botões, com o ícone do Shell
+        st.title = tr("{app} fechou inesperadamente.").replace("{app}", "WacOSShell");
+        st.info = tr("Clique em Reabrir para abrir o aplicativo de novo. Clique em Relatar para ver os detalhes.");
+        st.yes = tr("Reabrir");
+        st.no = tr("Ignorar");
+        st.third = tr("Relatar…");
+        st.id_third = 7;
+        set_icon(&std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
     } else if qual == "task" || qual == "opcoes" {
         // --painel=alerta:task: um TaskDialog com cinco botões, escolhas, caixa de seleção, detalhes e ajuda;
         // --painel=alerta:opcoes: uma caixa de mensagem com caixa de seleção e Ajuda

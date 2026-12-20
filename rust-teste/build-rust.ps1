@@ -7,7 +7,7 @@
 # -Unica (01/12/2026, o usuário decidiu publicar só o Rust): compila como a edição única (comum::edicao::UNICA:
 # Programs\WacOS, tarefa "WacOS", atualiza pelo GitHub), numa pasta de compilação à parte (target-unica, para não
 # misturar com o beta), saída em dist\WacOS-Unica\bin, sem o WacOSTroca. Com -Zip sai o pacote da release.
-param([switch]$SemRecursos, [switch]$Debug, [switch]$Zip, [string]$Versao, [switch]$Unica, [switch]$Arm64)
+param([switch]$SemRecursos, [switch]$Debug, [switch]$Zip, [string]$Versao, [switch]$Unica, [switch]$Arm64, [switch]$SemSafari)
 $ErrorActionPreference = 'Stop'
 $aqui = $PSScriptRoot
 $repo = Split-Path $aqui -Parent
@@ -82,9 +82,22 @@ $t32 = Join-Path $tgt "i686-pc-windows-msvc\$sdll"
 $bin = Join-Path $dist 'bin'
 New-Item -ItemType Directory -Force $bin | Out-Null
 # fora da release (-Unica): o WacOSTroca (não há outra edição para trocar) e os apps que ainda não estão prontos.
-# O Safari (07/12/2026, decisão do usuário) fica fora até ficar pronto; para voltar, tire-o de $foraDaRelease.
-$foraDaRelease = @('WacOSTroca.exe', 'WacOSSafari.exe', 'WacOSKitGallery.exe')
+# O Safari voltou ao pacote em 18/12/2026 (pronto para a build 72, pedido do usuário); a janela de teste dos controles fica fora.
+$foraDaRelease = @('WacOSTroca.exe', 'WacOSKitGallery.exe', 'WacOSControlesTeste.exe', 'WacOSLiquidoTeste.exe')
+# -SemSafari (19/12/2026): a build 72 sai sem o Safari (o usuário ainda não liberou); a instalação do PC continua com ele.
+if ($SemSafari) { $foraDaRelease += 'WacOSSafari.exe' }
 Get-ChildItem $t64 -Filter 'WacOS*.exe' | Where-Object { -not ($Unica -and $foraDaRelease -contains $_.Name) } | Copy-Item -Destination $bin -Force
+# os PDBs dos .exe e das DLLs guardados FORA do pacote (nem no zip da release nem na instalação), um por commit: com eles
+# as pilhas dos travou-*.dmp e do 'sentinela:' do shell.log viram nomes de função. Fica com os 6 mais recentes
+$pdbRaiz = Join-Path (Split-Path $dist -Parent) ('pdb-' + (Split-Path $dist -Leaf))
+$pdbCommit = (& git -C $aqui rev-parse --short=8 HEAD 2>$null)
+if (-not $pdbCommit) { $pdbCommit = Get-Date -Format 'yyyyMMdd-HHmmss' }
+$pdbDir = Join-Path $pdbRaiz $pdbCommit
+New-Item -ItemType Directory -Force $pdbDir | Out-Null
+Get-ChildItem $t64 -Filter '*.pdb' | Where-Object { $_.BaseName -like 'WacOS*' -or $_.BaseName -eq 'DialogoMac' } | Copy-Item -Destination $pdbDir -Force
+Get-ChildItem $t64 -Filter 'WacOS*.exe' | Copy-Item -Destination $pdbDir -Force # o .exe junto: o depurador confere o PDB por ele
+Get-ChildItem $pdbRaiz -Directory | Sort-Object LastWriteTime -Descending | Select-Object -Skip 6 | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+Write-Host "pdb: $pdbDir"
 if ($Unica) { foreach ($n in $foraDaRelease) { Remove-Item (Join-Path $bin $n) -Force -ErrorAction SilentlyContinue } }
 Copy-Item (Join-Path $d64 'WacOSWindow.dll') $bin -Force
 Copy-Item (Join-Path $d64 'DialogoMac.dll') $bin -Force
@@ -119,7 +132,9 @@ foreach ($d in @(@("$cpp\icones", 'icones'), @("$repo\icones", 'icones'), @("$pr
     $alvo = Join-Path $dist $d[1]
     if (Test-Path $d[0]) {
         New-Item -ItemType Directory -Force $alvo | Out-Null
-        robocopy $d[0] $alvo /E /XO /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+        # icones\simbolos (os .svg dos SF Symbols da Apple) não vai mais no pacote: os símbolos vêm da SF Pro do
+        # usuário ou dos desenhos próprios (comum::simbolo_vetor), mesmo que a instalação antiga ainda tenha a pasta
+        robocopy $d[0] $alvo /E /XO /XD simbolos /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
     }
 }
 # Limpeza: cada mudança de feature do crate windows gera uma cópia nova (~600 MB) em <perfil>\build\windows\<hash>

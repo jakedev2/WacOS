@@ -7,7 +7,11 @@
 #                   espera o download e pega o .zip mais novo da pasta Downloads que tenha o arrowS.cur.
 # Sai em cada pasta o que deu certo; nada é instalado aqui (quem instala e anota para o desinstalar é o instalar.ps1).
 # -Procurar <pasta> e -SemAbrir: para testar a parte do cursor sem abrir o site (procura nessa pasta em vez de Downloads)
-param([string]$Fontes = '', [string]$Sons = '', [string]$Cursor = '', [string]$Procurar = '', [switch]$SemAbrir)
+# -SoSimbolos: com -Fontes, só a SF-Pro.ttf (a fonte variável com os SF Symbols que o Shell desenha); o Shell chama
+#              assim, em segundo plano, depois de uma atualização, quando ela falta no PC. -SemWinget: não instala
+#              o 7-Zip sozinho (sem ele, sai sem baixar e o Shell tenta de novo mais tarde)
+param([string]$Fontes = '', [string]$Sons = '', [string]$Cursor = '', [string]$Procurar = '', [switch]$SemAbrir,
+      [switch]$SoSimbolos, [switch]$SemWinget)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'  # a barra de progresso deixa o download muito lento
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -17,6 +21,7 @@ New-Item -ItemType Directory -Force $tmp | Out-Null
 function SeteZip {
     $c = @("$env:ProgramFiles\7-Zip\7z.exe", "${env:ProgramFiles(x86)}\7-Zip\7z.exe") | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
     if ($c) { return $c }
+    if ($SemWinget) { Write-Host '  O 7-Zip abre o .dmg da Apple e não está instalado (sem -SemWinget, o winget instala).'; return $null }
     Write-Host '  O 7-Zip abre o .dmg da Apple e não está instalado. Instalando pelo winget (instalador oficial do Windows)...'
     try { & winget install --id 7zip.7zip -e --silent --accept-package-agreements --accept-source-agreements | Out-Null } catch {}
     $c = @("$env:ProgramFiles\7-Zip\7z.exe", "${env:ProgramFiles(x86)}\7-Zip\7z.exe") | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
@@ -29,7 +34,7 @@ if ($Fontes) {
     $7z = SeteZip
     if ($7z) {
         New-Item -ItemType Directory -Force $Fontes | Out-Null
-        foreach ($nome in 'SF-Pro', 'SF-Mono') {
+        foreach ($nome in $(if ($SoSimbolos) { @('SF-Pro') } else { @('SF-Pro', 'SF-Mono') })) {
             try {
                 $dmg = Join-Path $tmp "$nome.dmg"
                 Write-Host "  Baixando $nome.dmg do site da Apple..."
@@ -42,14 +47,16 @@ if ($Fontes) {
                 $q = Join-Path $tmp "$nome-payload"
                 foreach ($pl in Get-ChildItem $p -Recurse -File | Where-Object { $_.Name -like 'Payload*' }) { & $7z x $pl.FullName "-o$q" -y | Out-Null }
                 foreach ($pl in Get-ChildItem $q -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'Payload*' }) { & $7z x $pl.FullName "-o$q\2" -y | Out-Null }
-                # as mesmas famílias e pesos que o pacote completo leva (Text, Display, Rounded, Mono; sem Ultralight, Thin, Black).
-                # Issue #18: o SF-Pro.ttf (variável, família "SF Pro") também vai: é a família que a tela de bloqueio (AuthUX.dll)
-                # pede para os símbolos; sem ela as setas e ícones viravam quadrados vazios. Só o itálico variável fica de fora
+                # as mesmas famílias e pesos que o pacote completo leva (Text, Display, Rounded, Mono; sem Ultralight, Thin, Black)
+                # e a SF-Pro.ttf variável, que tem os SF Symbols da Central e dos menus (só no PC do usuário: o
+                # empacotar.ps1 continua deixando ela fora do pacote)
                 $n = 0
                 Get-ChildItem $q -Recurse -File -Include *.otf, *.ttf -ErrorAction SilentlyContinue | Where-Object {
                     $f = $_.Name
-                    $f -match '^SF' -and $f -notmatch '^SF-Pro-Italic\.ttf$' -and $f -notmatch '(?i)ultralight|thin|black' -and
-                    ($f -notmatch '(?i)italic' -or $f -match '^SF-Pro-Text')
+                    if ($SoSimbolos) { $f -eq 'SF-Pro.ttf' } else {
+                        $f -match '^SF' -and $f -notmatch '^SF-Pro-Italic\.ttf$' -and $f -notmatch '(?i)ultralight|thin|black' -and
+                        ($f -notmatch '(?i)italic' -or $f -match '^SF-Pro-Text')
+                    }
                 } | ForEach-Object { if (-not (Test-Path (Join-Path $Fontes $_.Name))) { Copy-Item $_.FullName $Fontes; $n++ } }
                 Write-Host "  $nome`: $n fonte(s)"
             } catch { Write-Host "  $nome`: não deu ($($_.Exception.Message))" }

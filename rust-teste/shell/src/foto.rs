@@ -33,6 +33,8 @@ pub fn rodar(out: &str, args: &[String]) -> Result<()> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     shell::set_foto();
+    // os SF Symbols da fonte da Apple (se estiver no PC) antes do primeiro desenho
+    comum::sf_simbolos::esperar(std::time::Duration::from_secs(60));
     EXEMPLO.store(args.iter().any(|a| a == "--exemplo"), std::sync::atomic::Ordering::Relaxed);
     if let Some(p) = val(args, "--papel=").filter(|p| std::path::Path::new(p).exists()) {
         *PAPEL.lock().unwrap() = Some(p.to_string());
@@ -138,6 +140,11 @@ pub fn rodar(out: &str, args: &[String]) -> Result<()> {
         let (nome, extra) = p.split_once(':').unwrap_or((p, ""));
         if nome == "notificacoes" || nome == "banner" {
             crate::notificacoes::foto(w, h, nome == "banner");
+        } else if nome == "espelhar" {
+            // --painel=espelhar[:semmiracast|nenhum|procurando|wifi]: o Espelhamento de Tela da Central com telas de
+            // exemplo (nada é procurado nem conectado)
+            crate::espelhar::exemplo(extra);
+            crate::central::foto(w, Some("espelhar"), false);
         } else if nome == "central" {
             crate::central::foto(w, if extra.is_empty() || extra == "editar" { None } else { Some(extra) }, extra == "editar");
         } else if nome == "boot" {
@@ -241,6 +248,7 @@ pub fn rodar(out: &str, args: &[String]) -> Result<()> {
         let mut partes = painel.split(':').skip(1);
         let estilo = partes.next().unwrap_or("notch");
         let modo = partes.next().unwrap_or("musica");
+        crate::ilha::foto_progresso(val(args, "--ilha-progresso=").and_then(|v| v.parse::<f32>().ok()));
         crate::ilha::foto(w, estilo, modo);
     }
     };
@@ -262,7 +270,7 @@ pub fn rodar(out: &str, args: &[String]) -> Result<()> {
         let mut linha = format!("{painel}\t{}\tmin {:.2} ms\tmediana {:.2} ms\tp95 {:.2} ms", v.len(), q(0.0), q(0.5), q(0.95));
         // só o desenho de novo (sem refazer a lista de apps, a busca etc.), nos painéis que sabem
         let repinta: Option<fn()> = match painel.split(':').next().unwrap_or("") {
-            "central" => Some(crate::central::foto_repinta),
+            "central" | "espelhar" => Some(crate::central::foto_repinta),
             "missioncontrol" => Some(crate::missioncontrol::foto_repinta),
             "launchpad" => Some(crate::launchpad::foto_repinta),
             "spotlight" => Some(crate::spotlight::foto_repinta),

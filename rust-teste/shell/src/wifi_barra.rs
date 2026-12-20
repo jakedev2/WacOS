@@ -1,7 +1,8 @@
 //! Painel de Wi-Fi da barra de menus (Kind::Net): painel de vidro no estilo do macOS Sequoia/Tahoe,
 //! com chave liga/desliga, rede conectada, redes conhecidas, outras redes com sinal/cadeado, campo
 //! de senha embutido e fallback limpo quando a permissão de localização do Windows 11 24H2+ bloqueia
-//! a varredura (`ERROR_ACCESS_DENIED`), abrindo a lista nativa do Windows (`ms-availablenetworks:`).
+//! a varredura (`ERROR_ACCESS_DENIED`): uma folha do Mac explica e abre a Privacidade (Localização), no lugar da lista
+//! do Windows (`ms-availablenetworks:`); "Outro…" é a folha "Conectar a Outra Rede" do Mac (rede oculta).
 #![allow(dead_code)]
 
 use std::ffi::c_void;
@@ -514,6 +515,106 @@ fn connect_wifi_sync(net: &WifiNet, password: &str) -> (bool, Option<GUID>) {
     }
 }
 
+/// a lista de redes bloqueada pela Localização do Windows 11 (24H2+): a folha do Mac explica e leva à Privacidade
+fn folha_localizacao() {
+    use crate::folha::{self, Ctl, Evento, Folha, Icone};
+    let f = Folha {
+        titulo: tr("O Wi‑Fi precisa da Localização para mostrar as redes próximas."),
+        texto: tr("A partir do Windows 11 24H2, a lista de redes Wi‑Fi só fica disponível para outros apps com o Serviço de Localização ligado. Ligue “Serviços de localização” e “Permitir que apps da área de trabalho acessem sua localização” em Privacidade e Segurança."),
+        icone: Icone::Simbolo("location.fill".into()),
+        ctls: vec![Ctl::Texto(tr("Você ainda pode conectar a uma rede pelo nome com “Outra Rede…”."))],
+        botoes: vec![tr("Cancelar"), tr("Abrir Privacidade e Segurança")],
+        botoes_esq: vec![tr("Outra Rede…")],
+        esc: 0,
+        ..Default::default()
+    };
+    folha::abrir(
+        f,
+        Box::new(|e, _| {
+            match e {
+                Evento::Botao(1) => shell::abrir_simples("ms-settings:privacy-location", ""),
+                Evento::Botao(100) => {
+                    shell::na_interface(Box::new(folha_outra_rede));
+                }
+                Evento::Mudou(_) | Evento::Duplo(_) => return false,
+                _ => {}
+            }
+            true
+        }),
+    );
+}
+/// "Outro…": o "Conectar a Outra Rede" do Mac (nome, segurança e senha), para redes ocultas ou sem a lista
+fn folha_outra_rede() {
+    use crate::folha::{self, Ctl, Evento, Folha, Icone};
+    let seg = vec![tr("Nenhuma"), "WPA2 Pessoal".to_string(), "WPA3 Pessoal".to_string(), "WPA/WPA2 Pessoal".to_string()];
+    let f = Folha {
+        titulo: tr("Encontrar e conectar a uma rede Wi‑Fi."),
+        texto: tr("Digite o nome e a segurança da rede que deseja conectar."),
+        icone: Icone::Simbolo("wifi".into()),
+        ctls: vec![Ctl::campo(&tr("Nome da Rede:"), "", ""), Ctl::Popup { rotulo: tr("Segurança:"), opcoes: seg, sel: 1 }, Ctl::Senha { rotulo: tr("Senha:"), campo: Default::default() }],
+        botoes: vec![tr("Cancelar"), tr("Conectar")],
+        esc: 0,
+        rotulos: 110.0,
+        ..Default::default()
+    };
+    folha::abrir(
+        f,
+        Box::new(|e, f| {
+            match e {
+                Evento::Botao(1) => {
+                    let ssid = f.ctls[0].texto().trim().to_string();
+                    if ssid.is_empty() {
+                        return false;
+                    }
+                    let (sg, senha) = (f.ctls[1].escolha(), f.ctls[2].texto());
+                    std::thread::spawn(move || {
+                        let ok = conecta_oculta(&ssid, sg, &senha);
+                        crate::log!("wifi: rede oculta \"{ssid}\" ({})", if ok { "conectando" } else { "falhou" });
+                    });
+                    true
+                }
+                Evento::Botao(_) => true,
+                _ => false,
+            }
+        }),
+    );
+}
+/// perfil de rede oculta (nonBroadcast) na primeira placa de Wi-Fi e conecta. seg: 0 aberta, 1 WPA2, 2 WPA3, 3 WPA
+fn conecta_oculta(ssid: &str, seg: usize, senha: &str) -> bool {
+    unsafe {
+        let (mut ver, mut h) = (0u32, HANDLE::default());
+        if WlanOpenHandle(2, None, &mut ver, &mut h) != 0 {
+            return false;
+        }
+        let mut ok = false;
+        let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+        if WlanEnumInterfaces(h, None, &mut list) == 0 && !list.is_null() {
+            if (*list).dwNumberOfItems > 0 {
+                let g = (*list).InterfaceInfo[0].InterfaceGuid;
+                let au = ["open", "WPA2PSK", "WPA3SAE", "WPAPSK"][seg.min(3)];
+                let enc = if seg == 0 { "none" } else { "AES" };
+                let mut x = format!(
+                    "<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>{0}</name><SSIDConfig><SSID><name>{0}</name></SSID><nonBroadcast>true</nonBroadcast></SSIDConfig><connectionType>ESS</connectionType><connectionMode>auto</connectionMode><MSM><security><authEncryption><authentication>{au}</authentication><encryption>{enc}</encryption><useOneX>false</useOneX></authEncryption>",
+                    xml_escape(ssid)
+                );
+                if seg != 0 {
+                    x += &format!("<sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{}</keyMaterial></sharedKey>", xml_escape(senha));
+                }
+                x += "</security></MSM></WLANProfile>";
+                let xw = wz(&x);
+                let mut reason = 0u32;
+                if WlanSetProfile(h, &g, 0, pc(&xw), PCWSTR::null(), true, None, &mut reason) == 0 {
+                    let pw = wz(ssid);
+                    let p = WLAN_CONNECTION_PARAMETERS { wlanConnectionMode: wlan_connection_mode_profile, strProfile: pc(&pw), dot11BssType: dot11_BSS_type_infrastructure, ..Default::default() };
+                    ok = WlanConnect(h, &g, &p, None) == 0;
+                }
+            }
+            WlanFreeMemory(list as *const c_void);
+        }
+        WlanCloseHandle(h, None);
+        ok
+    }
+}
 fn query_connection_state(adapter: GUID) -> (bool, bool, String) {
     unsafe {
         let (mut ver, mut h) = (0u32, HANDLE::default());
@@ -1267,8 +1368,8 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, fade: f32) {
         text(dc, &br, &msg, rf(PAD, ly + 2.0, mw - PAD, ly + 40.0), &tf[3], p.text2);
         ly += 42.0;
 
-        // botão 1: abre o painel nativo de Wi-Fi do Windows (`ms-availablenetworks:`), que funciona mesmo com localização desligada
-        draw_row(dc, &br, &tr("Lista de Wi‑Fi do Windows…"), true, false, None, None, HitId::WinFlyout, ly, &mut st.hits);
+        // botão 1: a folha do Mac que explica a Localização (no lugar da lista de Wi-Fi do Windows)
+        draw_row(dc, &br, &tr("Mostrar Redes Wi‑Fi…"), true, false, None, None, HitId::WinFlyout, ly, &mut st.hits);
         ly += ROW_H;
 
         // botão 2: abre Permissões de Localização do Windows
@@ -1656,7 +1757,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
                 }
                 Some(HitId::WinFlyout) => {
                     fechar();
-                    shell::abrir_simples("ms-availablenetworks:", "");
+                    folha_localizacao();
                 }
                 Some(HitId::OutrasAbre) => {
                     st.outras_fechadas = !st.outras_fechadas;
@@ -1665,7 +1766,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
                 }
                 Some(HitId::Outro) => {
                     fechar();
-                    shell::abrir_simples("ms-availablenetworks:", "");
+                    folha_outra_rede();
                 }
                 Some(HitId::LocationSet) => {
                     fechar();

@@ -409,7 +409,56 @@ pub fn erro() -> String {
     ESTADO.with(|e| e.borrow().erro.clone())
 }
 
+/// os shaders compilados do processo (o código não depende do dispositivo): compilados uma vez, numa thread, logo na
+/// abertura (aquecer). Antes o primeiro vidro de cada thread compilava os cinco na hora (dezenas de ms: o tranco
+/// da primeira abertura do Alt+Tab, da Central e dos menus)
+static COMPILADOS: std::sync::Mutex<Vec<(String, std::result::Result<Vec<u8>, String>)>> = std::sync::Mutex::new(Vec::new());
+const ENTRADAS: [(&str, &str); 5] = [("vs", "vs_4_0"), ("ps_vidro", "ps_4_0"), ("ps_copia", "ps_4_0"), ("ps_tenda", "ps_4_0"), ("ps_medida", "ps_4_0")];
+/// compila os shaders do vidro numa thread agora (a primeira peça já os acha prontos)
+pub fn aquecer() {
+    static FEITO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if FEITO.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("liquido-shaders".into()).spawn(|| {
+        let t0 = std::time::Instant::now();
+        for (e, p) in ENTRADAS {
+            let _ = compilar(e, p);
+        }
+        let _ = RECUSADO.with(|r| r.borrow_mut().take());
+        AQUECIDO_MS.store(t0.elapsed().as_millis() as u32 + 1, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+static AQUECIDO_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// quanto a compilação dos shaders levou (ms), quando já acabou
+pub fn aquecido_ms() -> Option<u32> {
+    let v = AQUECIDO_MS.load(std::sync::atomic::Ordering::Relaxed);
+    (v > 0).then(|| v - 1)
+}
 fn compilar(entrada: &str, perfil: &str) -> Result<Vec<u8>> {
+    let chave = format!("{entrada}/{perfil}");
+    let mut cache = COMPILADOS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, r)) = cache.iter().find(|(k, _)| *k == chave) {
+        return match r {
+            Ok(b) => Ok(b.clone()),
+            Err(m) => {
+                RECUSADO.with(|r| *r.borrow_mut() = Some(m.clone()));
+                Err(E_FAIL.into())
+            }
+        };
+    }
+    let r = compilar_cru(entrada, perfil);
+    match &r {
+        Ok(b) => cache.push((chave, Ok(b.clone()))),
+        Err(_) => {
+            if let Some(m) = RECUSADO.with(|r| r.borrow().clone()) {
+                cache.push((chave, Err(m))); // recusado pelo compilador: não muda nesta sessão
+            }
+        }
+    }
+    r
+}
+fn compilar_cru(entrada: &str, perfil: &str) -> Result<Vec<u8>> {
     static FN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let f = FN.get_or_init(|| unsafe {
         let m = LoadLibraryW(w!("d3dcompiler_47.dll")).ok()?;
@@ -456,6 +505,8 @@ struct Gpu {
     ps_medida: Option<ID3D11PixelShader>,
     samp: Option<ID3D11SamplerState>,
     cb: Option<ID3D11Buffer>,
+    /// o rasterizador das passadas: sem corte de faces e sem recorte (o do contexto pode ser de outro)
+    rs: Option<ID3D11RasterizerState>,
     /// 0: a cópia do alvo; 1: a cadeia com os mipmaps; 2: a saída; 3: o miolo em meia resolução; 4: o fundo desenhado
     tex: [Option<Tex>; 5],
     /// o segundo contexto do D2D para desenhar o fundo (Fundo::Desenhar)
@@ -518,6 +569,8 @@ unsafe fn preparar(g: &mut Gpu, d3d: &ID3D11Device) -> Result<()> {
         ..Default::default()
     };
     d3d.CreateSamplerState(&sd, Some(&mut g.samp))?;
+    let rd = D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, DepthClipEnable: TRUE, ..Default::default() };
+    d3d.CreateRasterizerState(&rd, Some(&mut g.rs))?;
     let bd = D3D11_BUFFER_DESC { ByteWidth: std::mem::size_of::<Consts>().div_ceil(16) as u32 * 16, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() };
     d3d.CreateBuffer(&bd, None, Some(&mut g.cb))?;
     g.dev = Some(d3d.clone());
@@ -568,7 +621,27 @@ unsafe fn tex(g: &mut Gpu, d3d: &ID3D11Device, i: usize, w: u32, h: u32, fmt: DX
     Ok(())
 }
 
+/// O contexto imediato é do processo inteiro (o dispositivo compartilhado): o Mission Control (palco_gpu) e o gênio
+/// deixam nele a mistura pré-multiplicada e o rasterizador deles, e qualquer outro usuário pode deixar recorte
+/// (scissor), corte de faces, profundidade ou estágios de geometria. Com a mistura ligada a saída acumulava o quadro
+/// anterior; com recorte ou corte de faces as passadas não escreviam nada e desenhar() dizia "desenhado" sobre uma
+/// textura vazia (a Central sem vidro, 18/12). Cada passada põe o estado inteiro de que precisa.
+unsafe fn estado_limpo(ctx: &ID3D11DeviceContext, g: &Gpu) {
+    ctx.OMSetBlendState(None, None, 0xFFFF_FFFF);
+    ctx.OMSetDepthStencilState(None, 0);
+    ctx.RSSetState(g.rs.as_ref());
+    ctx.IASetInputLayout(None);
+    ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx.GSSetShader(None, None);
+    ctx.HSSetShader(None, None);
+    ctx.DSSetShader(None, None);
+    ctx.SOSetTargets(0, None, None);
+    ctx.VSSetShader(g.vs.as_ref(), None);
+    ctx.PSSetSamplers(0, Some(&[g.samp.clone()]));
+    ctx.PSSetConstantBuffers(0, Some(&[g.cb.clone()]));
+}
 unsafe fn passada(ctx: &ID3D11DeviceContext, g: &Gpu, ps: &ID3D11PixelShader, src: &[Option<ID3D11ShaderResourceView>], dst: &ID3D11RenderTargetView, x: f32, y: f32, w: f32, h: f32, k: &Consts) {
+    estado_limpo(ctx, g);
     ctx.OMSetRenderTargets(Some(&[None]), None);
     ctx.UpdateSubresource(g.cb.as_ref().unwrap(), 0, None, k as *const Consts as *const _, 0, 0);
     ctx.PSSetShaderResources(0, Some(src));
@@ -625,10 +698,10 @@ pub unsafe fn desenhar(dc: &ID2D1DeviceContext, v: &Vidro, mut fundo: Fundo, cha
     if s <= 0.0 {
         return false;
     }
-    // a forma no mesmo lugar da área que o desenho lê e escreve (`cobre` + `o`): com V2::ZERO ela ficava `o` px para
-    // cima e para a esquerda. Numa superfície da Composição o BeginDraw devolve um lugar do atlas a cada desenho: perto
-    // do canto (o ≈ 1,2) o vidro saía certo; mais para dentro (o = 626) a forma caía fora da área e o vidro sumia.
-    // Cada redesenho (o vidro mexendo ou mudando de forma) sorteava um lugar: o vidro piscava (issue #646)
+    // as formas em pixels do ALVO: com o deslocamento do contexto (instancia subtrai a origem: px = x·s − o). Antes ia
+    // V2::ZERO e o vidro saía sem o deslocamento: nas superfícies da Composição, que ficam num atlas e mudam de lugar
+    // nele, o vidro do Dock caía fora da própria superfície (sumia) ou subia junto (a faixa de cima), conforme o
+    // lugar no atlas a cada redesenho (o Dock piscando, 18/12)
     let Some(mut inst) = instancia(v, s, V2 { x: -o.x, y: -o.y }) else { return true };
     let r = ESTADO.with(|e| {
         let mut e = e.borrow_mut();
@@ -655,6 +728,24 @@ pub unsafe fn desenhar(dc: &ID2D1DeviceContext, v: &Vidro, mut fundo: Fundo, cha
     r.is_ok()
 }
 
+/// ID3D11Multithread::Enter até o fim do escopo (reentrante: o D2D entra de novo nos Flush)
+struct Trava(Option<ID3D11Multithread>);
+impl Trava {
+    unsafe fn nova(d3d: &ID3D11Device) -> Self {
+        let m = d3d.cast::<ID3D11Multithread>().ok().filter(|m| m.GetMultithreadProtected().as_bool());
+        if let Some(m) = &m {
+            m.Enter();
+        }
+        Trava(m)
+    }
+}
+impl Drop for Trava {
+    fn drop(&mut self) {
+        if let Some(m) = &self.0 {
+            unsafe { m.Leave() };
+        }
+    }
+}
 #[allow(clippy::too_many_arguments)]
 unsafe fn desenhar_em(e: &mut Estado, dc: &ID2D1DeviceContext, inst: &mut Inst, s: f32, o: V2, v: &Vidro, fundo: &mut Fundo, chave: u64) -> Result<()> {
     // o alvo do contexto e a textura dele
@@ -663,6 +754,9 @@ unsafe fn desenhar_em(e: &mut Estado, dc: &ID2D1DeviceContext, inst: &mut Inst, 
     let alvo_tex: ID3D11Texture2D = sf.cast()?;
     let d3d: ID3D11Device = sf.GetDevice()?;
     let ctx = d3d.GetImmediateContext()?;
+    // a sequência inteira de uma vez: a captura das janelas e o Media Engine usam o mesmo contexto de outras threads,
+    // e entre duas chamadas nossas eles trocavam o alvo ou o shader
+    let _trava = Trava::nova(&d3d);
     let mut ad = D3D11_TEXTURE2D_DESC::default();
     alvo_tex.GetDesc(&mut ad);
     preparar(&mut e.gpu, &d3d)?;

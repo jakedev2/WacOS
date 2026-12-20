@@ -35,7 +35,7 @@ const RESPONSE: f32 = 0.42;
 const DAMPING: f32 = 0.95;
 /// "Animações líquidas": as janelas saem e voltam na mola do rust-glass (SMOOTH, 0,86: passa um pouco e assenta)
 fn amortecimento() -> f32 {
-    if comum::liquido::ligado() {
+    if comum::liquido::em_tudo() {
         comum::liquido::Tuning::SMOOTH.damping
     } else {
         DAMPING
@@ -372,17 +372,23 @@ fn show_overlay(k: f32) {
     let o = st.ov_rect;
     unsafe {
         let _ = SetWindowPos(st.ov, HWND_TOPMOST, o.left, o.top, o.right - o.left, o.bottom - o.top, SWP_NOACTIVATE);
+        // papel de parede dinâmico na tela (papel_din.rs): a mesa entra na camada pela miniatura do DWM, que continua
+        // tocando, e só ele e a mesa transparente por cima. A foto parava o vídeo durante o deslize (engasgava e pulava
+        // ao sumir) e saía sem o vídeo (a janela dele é uma swap chain), deixando à mostra o papel de parede antigo do
+        // Explorador (Progman/WorkerW) que fica embaixo: o Win+D e o clique na mesa piscavam a imagem antiga
+        let vivo = crate::papel_din::mostrando();
         // a mesa: as janelas da área de trabalho, de baixo para cima
         let mut desk = Vec::new();
         let mut h = GetTopWindow(None).unwrap_or_default();
         while !h.0.is_null() {
-            if mesa::is_desk_class(&shell::class_name(h)) && IsWindowVisible(h).as_bool() {
+            let c = shell::class_name(h);
+            if mesa::is_desk_class(&c) && IsWindowVisible(h).as_bool() && (!vivo || c == "SequoiaMesa" || crate::papel_din::e_classe(&c)) {
                 desk.push(h);
             }
             h = GetWindow(h, GW_HWNDNEXT).unwrap_or_default();
         }
         desk.reverse();
-        *COMP_ON.get() = shell::setting("revelar_motor", "composicao") == "composicao" && comp_init() && comp_show(&desk, k);
+        *COMP_ON.get() = !vivo && shell::setting("revelar_motor", "composicao") == "composicao" && comp_init() && comp_show(&desk, k);
         if *COMP_ON.get() {
             let _ = ShowWindow(st.ov, SW_SHOWNOACTIVATE);
             dock::raise();
@@ -471,7 +477,7 @@ fn k_mola(t: f32) -> (f32, f32) {
     (m.value, m.velocity)
 }
 fn liq() -> bool {
-    comum::liquido::ligado() && !anim::reduce_motion()
+    comum::liquido::em_tudo() && !anim::reduce_motion()
 }
 fn progress() -> f32 {
     anim::spring(((anim::now() - s().t0) / 1000.0) as f32, RESPONSE, amortecimento()).min(1.0)
@@ -581,6 +587,7 @@ fn reveal() {
     }
     st.revealed = true;
     mesa::settings_changed();
+    crate::papel_din::mesa_vai_aparecer(); // o papel dinâmico pausado (ou dormindo) volta a tocar já
     st.from_k = 0.0;
     st.vel0 = 0.0;
     show_overlay(0.0);

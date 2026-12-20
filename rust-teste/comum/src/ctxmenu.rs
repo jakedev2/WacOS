@@ -156,6 +156,10 @@ pub(crate) fn log_pub(s: &str) {
 static FONT: Global<String> = Global::new(String::new());
 static INIT: Global<bool> = Global::new(false);
 static FADE_MS: AtomicI32 = AtomicI32::new(160);
+/// o fade de saída na velocidade das animações (Ajustes > "Velocidade das animações": 2× = metade do tempo)
+fn fade_ms() -> i32 {
+    ((FADE_MS.load(Ordering::SeqCst) as f32) / crate::liquido::velocidade()).round() as i32
+}
 static DEMO: Global<bool> = Global::new(false);
 static GLASS: Global<Glass> = Global::new(Glass { liquid: false, golden: false, leopard: false, system1: false, alpha: None });
 static GLASS_SET: Global<bool> = Global::new(false);
@@ -1382,7 +1386,7 @@ fn vidro_msg_id() -> u32 {
 }
 fn vidro_param(l: &Level, code: i32, dark: bool) -> LPARAM {
     let mut r = (code & 3) as usize | if dark { 4 } else { 0 } | ((l.margin as usize & 0xFFF) << 4) | (((card_r() * l.scale).round() as usize & 0xFFF) << 16);
-    r |= (FADE_MS.load(Ordering::SeqCst) as usize & 0xFFF) << 28;
+    r |= (fade_ms() as usize & 0xFFF) << 28;
     LPARAM(r as isize)
 }
 fn ask_shell_glass(l: &Level, dark: bool) -> bool {
@@ -1625,7 +1629,7 @@ fn open_level(items: *mut Vec<MItem>, anchor: POINT, parent_win: Option<RECT>, i
                 let (cx, cy) = ((c.x as f32 - ox).clamp(d, (l.mw - d).max(d)), (c.y as f32 - oy).clamp(d, (l.mh - d).max(d)));
                 l.origem = rf(cx - d, cy - d, cx + d, cy + d);
                 l.liq = true;
-                SetTimer(l.hwnd, T_LIQ, 16, None);
+                SetTimer(l.hwnd, T_LIQ, crate::liquido::QUADRO_MS, None);
             }
             if let Some(b) = &l.back_v {
                 let _ = b.SetIsVisible(false);
@@ -2095,8 +2099,10 @@ unsafe fn paint_body(rt: &ID2D1RenderTarget, l: &Level, dk: bool, begin: bool, c
         let cy = (r.top + r.bottom) / 2.0;
         if m.icon != 0 && !m.checked && cjk::icon_glyph_ok(app2d::dw(), m.icon) {
             if let Some(ti) = &l.tf_icon {
-                // ícone do Tahoe na coluna da esquerda
-                rt.DrawText(&[m.icon], ti, &rf((icon_cx() - 10.0) * sc, r.top, (icon_cx() + 10.0) * sc, r.bottom), fg, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                // ícone do Tahoe na coluna da esquerda: o SF Symbol do macOS quando a SF Pro está no PC
+                if !crate::simbolo::segoe(rt, m.icon, (icon_cx() * sc, cy), 13.0 * sc, &fg.cast().unwrap()) {
+                    rt.DrawText(&[m.icon], ti, &rf((icon_cx() - 10.0) * sc, r.top, (icon_cx() + 10.0) * sc, r.bottom), fg, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                }
             }
         }
         if m.img != 0 && !m.checked {
@@ -2236,7 +2242,7 @@ fn draw_level(li: usize) {
         if let Err(e) = rt.EndDraw(None, None) {
             log(&format!("  aviso: EndDraw falhou (hr=0x{:08X}), repintando", e.code().0 as u32));
             l.rt = None;
-            SetTimer(l.hwnd, 2, 16, None);
+            SetTimer(l.hwnd, 2, crate::liquido::QUADRO_MS, None);
             return;
         }
         // cópia direta para a janela: os bytes de alfa vão junto e o DWM compõe sobre o acrílico
@@ -2277,7 +2283,7 @@ fn opacity_anim(l: &Level) -> bool {
         let a = c.wc.CreateScalarKeyFrameAnimation()?;
         let e = c.wc.CreateCubicBezierEasingFunction(v2(0.3, 0.0), v2(0.6, 1.0))?;
         a.InsertKeyFrameWithEasingFunction(1.0, 0.0, &e)?;
-        a.SetDuration(TimeSpan { Duration: FADE_MS.load(Ordering::SeqCst) as i64 * 10_000 })?;
+        a.SetDuration(TimeSpan { Duration: fade_ms() as i64 * 10_000 })?;
         root.StartAnimation(&HSTRING::from("Opacity"), &a)?;
         Ok(())
     })()
@@ -2301,7 +2307,7 @@ fn fade_out_async() -> bool {
             i += 1;
         }
     }
-    let fade = FADE_MS.load(Ordering::SeqCst) as u32;
+    let fade = fade_ms() as u32;
     for l in s.levels.drain(..) {
         opacity_anim(&l);
         tell_shell_glass(&l, 2); // o vidro do Shell some junto
@@ -2319,7 +2325,7 @@ fn fade_out() {
     if system1() {
         return; // System 1: o menu some na hora, sem fade
     }
-    let fade = FADE_MS.load(Ordering::SeqCst);
+    let fade = fade_ms();
     if !s.levels.is_empty() && s.levels[0].comp {
         // composição: a opacidade anima sozinha
         for l in &s.levels {

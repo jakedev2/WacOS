@@ -17,7 +17,7 @@ pub fn ligado() -> bool {
 /// as quatro topologias, na ordem do Win+P do Windows (id do menu = índice + 1)
 const TOPOLOGIAS: [SET_DISPLAY_CONFIG_FLAGS; 4] = [SDC_TOPOLOGY_INTERNAL, SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_EXTERNAL];
 /// o modo de agora (0..3) pela topologia que o Windows guardou; None se não souber
-fn atual() -> Option<usize> {
+pub fn atual() -> Option<usize> {
     unsafe {
         let (mut np, mut nm) = (0u32, 0u32);
         if GetDisplayConfigBufferSizes(QDC_DATABASE_CURRENT, &mut np, &mut nm).is_err() {
@@ -38,7 +38,7 @@ fn atual() -> Option<usize> {
         })
     }
 }
-fn monitores() -> i32 {
+pub fn monitores() -> i32 {
     unsafe { GetSystemMetrics(SM_CMONITORS) }
 }
 /// como o "Espelhar Tela" da Central de Controle do Mac: os modos com o símbolo da tela e o visto no atual, e
@@ -69,7 +69,13 @@ pub fn abrir() {
         shell::open_settings("ms-settings:display");
     }
     if (1..=4).contains(&id) {
-        let r = unsafe { SetDisplayConfig(None, None, TOPOLOGIAS[id as usize - 1] | SDC_APPLY) };
-        log!("projetar: modo {} pelo menu do Mac (resultado {r})", id - 1);
+        aplicar(id as usize - 1);
     }
+}
+/// um dos quatro modos (0 só a tela do PC, 1 duplicar, 2 estender, 3 só a segunda) pelo SetDisplayConfig; também o
+/// Espelhamento de Tela da Central (espelhar.rs)
+pub fn aplicar(modo: usize) {
+    let Some(t) = TOPOLOGIAS.get(modo) else { return };
+    let r = unsafe { SetDisplayConfig(None, None, *t | SDC_APPLY) };
+    log!("projetar: modo {modo} (resultado {r})");
 }

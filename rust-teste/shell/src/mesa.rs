@@ -1474,6 +1474,52 @@ fn reveal_frame(m: &mut Mon) -> bool {
     true
 }
 
+/// a data de modificação do papel de parede: Some(data) do cache (relida numa thread a cada 5 s); None = ainda não
+/// lida (a thread lê e recarrega a mesa)
+fn data_do_papel(path: &str) -> Option<Option<std::time::SystemTime>> {
+    static DATAS: Mutex<Vec<(String, Option<std::time::SystemTime>, u64)>> = Mutex::new(Vec::new());
+    static LENDO: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    if path.is_empty() || shell::foto() || path == PONTILHADO_S1 {
+        return Some(if path.is_empty() || path == PONTILHADO_S1 { None } else { std::fs::metadata(path).and_then(|m| m.modified()).ok() });
+    }
+    let agora = unsafe { GetTickCount64() };
+    let achado = DATAS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|x| x.0 == path).map(|x| (x.1, x.2));
+    let vencido = achado.is_none_or(|(_, em)| agora.saturating_sub(em) > 5000);
+    if vencido {
+        let mut l = LENDO.lock().unwrap_or_else(|e| e.into_inner());
+        if !l.iter().any(|x| x == path) {
+            l.push(path.to_string());
+            let p = path.to_string();
+            let primeira = achado.is_none();
+            std::thread::spawn(move || {
+                let d = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+                let mudou = {
+                    let mut v = DATAS.lock().unwrap_or_else(|e| e.into_inner());
+                    let em = unsafe { GetTickCount64() };
+                    match v.iter_mut().find(|x| x.0 == p) {
+                        Some(x) => {
+                            let m = x.1 != d;
+                            (x.1, x.2) = (d, em);
+                            m
+                        }
+                        None => {
+                            v.push((p.clone(), d, em));
+                            true
+                        }
+                    }
+                };
+                LENDO.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| *x != p);
+                if mudou || primeira {
+                    shell::na_interface(Box::new(load_wallpapers));
+                }
+            });
+        }
+    }
+    achado.map(|(d, _)| d)
+}
+/// os papéis de parede decodificados numa thread (chave, largura, altura, pixels) e os que estão sendo lidos
+static PAPEL_PRONTO: Mutex<Vec<(String, i32, i32, Vec<u32>)>> = Mutex::new(Vec::new());
+static PAPEL_LENDO: Mutex<Vec<(String, i32, i32)>> = Mutex::new(Vec::new());
 fn load_wallpapers() {
     if workspace_transition_deferred() {
         return;
@@ -1496,13 +1542,47 @@ fn load_wallpapers() {
         if liquid::system1_pontilhado() {
             wm.path = PONTILHADO_S1.into(); // System 1: a mesa pontilhada (o papel do Windows continua o mesmo)
         }
-        let modified = std::fs::metadata(&wm.path).and_then(|m| m.modified()).ok();
+        // a data do arquivo numa thread (cache de 5 s): na thread da interface o papel num disco ocupado travava
+        let Some(modified) = data_do_papel(&wm.path) else { continue };
         let key = normalize_wall_key(&wm.path, wm.style, wm.tile, wm.bg, modified);
         if m.reveal.as_ref().is_some_and(|r| r.target_id == key) {
             continue;
         }
         if m.reveal.is_none() && m.wall_id == key {
             continue;
+        }
+        // a imagem decodificada numa thread (um JPG de 4096 px levava ~0,8 s na thread da interface: o primeiro
+        // desenho da mesa, e qualquer troca); até chegar fica o papel de antes (ou a cor sólida da mesa)
+        if !shell::foto() && !key.is_empty() && !wall_cache.iter().any(|c| c.key == key && c.w == ww && c.h == hh) {
+            let pronto = {
+                let mut v = PAPEL_PRONTO.lock().unwrap_or_else(|e| e.into_inner());
+                v.iter().position(|x| x.0 == key && x.1 == ww && x.2 == hh).map(|i| v.remove(i).3)
+            };
+            match pronto {
+                Some(px) => {
+                    let _ = wall_cache_get_or_insert(&mut wall_cache, &key, ww, hh, || px);
+                }
+                None => {
+                    let mut lendo = PAPEL_LENDO.lock().unwrap_or_else(|e| e.into_inner());
+                    if !lendo.iter().any(|x| x.0 == key && x.1 == ww && x.2 == hh) {
+                        lendo.push((key.clone(), ww, hh));
+                        let (k2, w2) = (key.clone(), wm.clone());
+                        std::thread::spawn(move || {
+                            unsafe {
+                                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                            }
+                            let mut data = build_wall_px(ww, hh, &w2);
+                            for c in data.iter_mut() {
+                                *c |= 0xFF00_0000;
+                            }
+                            PAPEL_PRONTO.lock().unwrap_or_else(|e| e.into_inner()).push((k2.clone(), ww, hh, data));
+                            PAPEL_LENDO.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| !(x.0 == k2 && x.1 == ww && x.2 == hh));
+                            shell::na_interface(Box::new(load_wallpapers));
+                        });
+                    }
+                    continue;
+                }
+            }
         }
         let (nb, nb_px) = build_wall_cached(ww, hh, &wm, m.wall_dc, &key, &mut wall_cache);
         if nb.is_invalid() {
@@ -2044,6 +2124,43 @@ fn display_name(path: &str, fallback: &str) -> String {
     }
     fallback.to_string()
 }
+/// o nome de exibição de um item da mesa (SHGetFileInfo) pelo cache; sem ele, o nome do arquivo agora e o de verdade
+/// lido numa thread (a mesa se refaz quando chega). Na thread da interface, uma pasta num disco ocupado travava
+pub fn nome_na_mesa(path: &str, fname: &str) -> String {
+    static NOMES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+    static PEDIDOS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    if shell::foto() {
+        return display_name(path, fname);
+    }
+    if let Some(n) = NOMES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(path)) {
+        return n.clone();
+    }
+    let mut p = PEDIDOS.lock().unwrap_or_else(|e| e.into_inner());
+    if !p.iter().any(|x| x == path) {
+        let primeiro = p.is_empty();
+        p.push(path.to_string());
+        if primeiro {
+            std::thread::spawn(|| {
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                }
+                loop {
+                    let lote: Vec<String> = std::mem::take(&mut *PEDIDOS.lock().unwrap_or_else(|e| e.into_inner()));
+                    if lote.is_empty() {
+                        break;
+                    }
+                    for caminho in lote {
+                        let nome_arq = caminho.rsplit('\\').next().unwrap_or(&caminho).to_string();
+                        let n = display_name(&caminho, &nome_arq);
+                        NOMES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(caminho, n);
+                    }
+                }
+                post_ctl(WM_MS_CHANGED);
+            });
+        }
+    }
+    fname.to_string()
+}
 pub fn show_hidden() -> bool {
     shell::setting("mesa_ocultos", "0") == "1"
 }
@@ -2079,7 +2196,7 @@ fn reload() {
             }
             let path = format!("{dir}\\{fname}");
             let mut it = Item { key: lower(&path), dir: md.is_dir(), hidden, mtime: md.last_write_time(), col: -1, row: -1, kind: -1, ..Default::default() };
-            it.name = display_name(&path, &fname);
+            it.name = nome_na_mesa(&path, &fname);
             it.path = path;
             // o item renomeado agora há pouco herda a miniatura do antigo (sem ela, a prévia sumia até recarregar)
             let chave = if old.contains_key(&it.key) {
@@ -2106,7 +2223,17 @@ fn reload() {
     // GitHub #10: os discos na frente (sem lugar guardado, ficam no topo da grade da direita, como no Mac)
     DISCOS_AJ.store(discos_aj(), Ordering::Relaxed);
     if DISCOS_SUJO.load(Ordering::Relaxed) {
-        ler_discos();
+        // numa thread: GetVolumeInformationW, o \\.\X: do disco na USB e o nome de exibição tocam em cada disco, e um
+        // disco ocupado (uma cópia grande no F:) segurava a thread da interface por segundos (18/12: 8,6 s). A mesa
+        // fica com a lista de antes e se refaz quando a nova chega
+        static LENDO: AtomicBool = AtomicBool::new(false);
+        if !LENDO.swap(true, Ordering::SeqCst) {
+            std::thread::spawn(|| {
+                ler_discos();
+                LENDO.store(false, Ordering::SeqCst);
+                post_ctl(WM_MS_CHANGED);
+            });
+        }
     }
     let discos: Vec<Item> = DISCOS
         .lock()

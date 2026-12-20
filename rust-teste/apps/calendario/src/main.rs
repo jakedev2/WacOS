@@ -710,7 +710,30 @@ fn mini_month(x0: f32, bottom: f32, dark: bool, text_c: Cor) {
 }
 
 /// o conteúdo (Ano, Mês ou a grade) deslocado em x0
+/// o conteúdo; com as "Animações líquidas" o mês/semana novo entra deslizando 48 pt no sentido da troca, na mola do
+/// popup do rust-glass (0,36 / 0,80)
 fn paint_content(x0: f32, sz: (f32, f32), dark: bool, text_c: Cor, gray: Cor, rems: &[RemItem]) {
+    let (dir, quando) = NAV_LIQ.with(|n| n.get());
+    let t = quando.map(|q| q.elapsed().as_secs_f32()).unwrap_or(9.0);
+    if !comum::liquido::em_tudo() || comum::liquido::reduzir_movimento() || t >= 0.8 {
+        paint_content_cru(x0, sz, dark, text_c, gray, rems);
+        return;
+    }
+    let e = comum::liquido_mola(t, 0.36, 0.80);
+    let mut old = comum::util::mat::ident();
+    unsafe {
+        app2d::rt().GetTransform(&mut old);
+        app2d::rt().PushAxisAlignedClip(&rf(x0, 0.0, sz.0, sz.1), comum::windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED);
+        app2d::rt().SetTransform(&comum::util::mat::mul(&comum::util::mat::trans(dir as f32 * 48.0 * (1.0 - e), 0.0), &old));
+    }
+    paint_content_cru(x0, sz, dark, text_c, gray, rems);
+    unsafe {
+        app2d::rt().SetTransform(&old);
+        app2d::rt().PopAxisAlignedClip();
+    }
+    invalidate();
+}
+fn paint_content_cru(x0: f32, sz: (f32, f32), dark: bool, text_c: Cor, gray: Cor, rems: &[RemItem]) {
     let csz = (sz.0 - x0, sz.1);
     unsafe {
         app2d::rt().SetTransform(&mat::trans(x0, 0.0));
@@ -1078,7 +1101,14 @@ fn ev_menu(id: i32, scr: POINT) {
         invalidate();
     }
 }
+thread_local! {
+    /// "Animações líquidas": a última troca de mês/semana (direção e quando) para a página nova entrar deslizando
+    static NAV_LIQ: std::cell::Cell<(i32, Option<std::time::Instant>)> = const { std::cell::Cell::new((0, None)) };
+}
 fn nav(dir: i32) {
+    if dir != 0 {
+        NAV_LIQ.with(|n| n.set((dir, Some(std::time::Instant::now()))));
+    }
     let a = a();
     if dir == 0 {
         a.anchor = day_start(now_min());
@@ -1528,7 +1558,7 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 let maximum = sidebar_scroll_max(height, golden);
                 let py = point.y as f32 / scale;
                 if a().side && point.x >= 0 && (point.x as f32 / scale) < a().side_w && py >= top && py < bottom && maximum > 0.0 {
-                    a().calendar_scroll = (a().calendar_scroll - d * 48.0).clamp(0.0, maximum);
+                    comum::liquido::rolar_campo(&mut a().calendar_scroll, -d * 48.0, maximum, h); // mola e elástico
                     invalidate();
                     return LRESULT(0);
                 }
@@ -1536,7 +1566,7 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     nav(if d > 0.0 { -1 } else { 1 });
                 } else {
                     let mx = (24.0 * HOUR - (size().height - a().tb - WEEKHEAD - ALLDAY)).max(0.0);
-                    a().scroll_h = (a().scroll_h - d * 60.0).clamp(0.0, mx);
+                    comum::liquido::rolar_campo(&mut a().scroll_h, -d * 60.0, mx, h); // mola e elástico
                     invalidate();
                 }
                 return LRESULT(0);

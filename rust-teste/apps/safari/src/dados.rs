@@ -9,10 +9,39 @@ pub fn pasta() -> PathBuf {
     let _ = std::fs::create_dir_all(&p);
     p
 }
+/// o que sobrou do bloqueador de anúncios, do Somente HTTPS e do DNS seguro (tirados do Safari): as listas baixadas,
+/// os sites de exceção e as linhas dessas opções no ajustes.txt
+pub fn limpar_restos_antigos() {
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        let _ = std::fs::remove_dir_all(PathBuf::from(base).join("WacOS").join("Safari").join("Listas"));
+    }
+    let raiz = pasta();
+    let _ = std::fs::remove_file(raiz.join("bloqueador_excecoes.txt"));
+    if let Ok(rd) = std::fs::read_dir(raiz.join("perfis")) {
+        for e in rd.flatten() {
+            let _ = std::fs::remove_file(e.path().join("bloqueador_excecoes.txt"));
+        }
+    }
+    // o bloqueio de rastreadores passou a vir desligado (pedido do usuário): quem tinha o 1 gravado pelo padrão antigo
+    // fica desligado uma vez; ligar de novo depois vale (a marca impede de repetir)
+    let marca = raiz.join("rastreio_padrao_desligado.txt");
+    if !marca.exists() {
+        let mut aj = ajustes();
+        if aj.bloquear_rastreadores {
+            aj.bloquear_rastreadores = false;
+            salvar_ajustes(&aj);
+        }
+        let _ = std::fs::write(&marca, "1");
+    }
+    let txt = std::fs::read_to_string(raiz.join("ajustes.txt")).unwrap_or_default();
+    if txt.lines().any(|l| l.starts_with("bloquear_anuncios=") || l.starts_with("so_https=") || l.starts_with("dns=")) {
+        salvar_ajustes(&ajustes());
+    }
+}
 /// o perfil em uso: favoritos, histórico, Lista de Leitura, abas fixadas, sessão, privacidade e o vínculo com o
 /// Chrome são de cada perfil (o "Personal" fica na raiz, como antes; os outros em perfis\<nome>)
 static PERFIL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-const DO_PERFIL: &[&str] = &["ext_verificado.txt", "grupos.txt", "abas_sem_grupo.txt", "permissoes.txt", "zoom_sites.txt", "leitor_sites.txt", "favoritos.txt", "leitura.txt", "historico.txt", "fixadas.txt", "sessao.txt", "privacidade.txt", "chrome.txt", "extensoes.txt", "extensoes_pendentes.txt", "extensoes_ocultas.txt", "senhas_nunca.txt", "senhas_apagadas.txt", "bloqueador_excecoes.txt"];
+const DO_PERFIL: &[&str] = &["ext_verificado.txt", "grupos.txt", "abas_sem_grupo.txt", "permissoes.txt", "zoom_sites.txt", "leitor_sites.txt", "favoritos.txt", "leitura.txt", "historico.txt", "fixadas.txt", "sessao.txt", "privacidade.txt", "chrome.txt", "extensoes.txt", "extensoes_pendentes.txt", "extensoes_ocultas.txt", "senhas_nunca.txt", "senhas_apagadas.txt", "limpar_pendente.txt", "destaques.txt"];
 
 pub fn usar_perfil(p: &str) {
     *PERFIL.lock().unwrap() = p.to_string();
@@ -418,6 +447,11 @@ pub struct Ajustes {
     /// separado | compacto
     pub layout: String,
     pub barra_lateral: bool,
+    /// Ajustes > Abas > Aparência > Barra lateral: ao lado da página (false, o padrão) ou sobre ela (true, a página
+    /// ocupa a largura toda e o vidro da barra mostra a página por baixo)
+    pub lateral_sobre: bool,
+    /// o botão de Ajustes (engrenagem) na cápsula da direita da barra de ferramentas
+    pub botao_ajustes: bool,
     pub cor_na_barra: bool,
     pub sempre_barra_abas: bool,
     pub barra_favoritos: bool,
@@ -426,14 +460,25 @@ pub struct Ajustes {
     pub inicial_privacidade: bool,
     pub inicial_leitura: bool,
     pub bloquear_rastreadores: bool,
-    /// bloqueador de anúncios (EasyList e EasyPrivacy, bloqueador.rs)
-    pub bloquear_anuncios: bool,
     /// Tradução (traducao.rs): oferecer quando a página está em outro idioma; serviço "" | deepl | microsoft; região
     /// do Microsoft Translator (a chave fica cifrada em traducao.dat)
     pub traduzir_oferecer: bool,
     /// Sincronizar entre computadores (sincronia.rs): a pasta da nuvem ("" = desligado) e as senhas junto
     pub sync_pasta: String,
     pub sync_senhas: bool,
+    /// Privacidade: o nível de prevenção de rastreio do motor (basico | equilibrado | estrito) e apagar cookies e dados
+    /// dos sites ao fechar
+    pub rastreio: String,
+    pub limpar_ao_fechar: bool,
+    /// Economia de memória: suspender as abas de fundo paradas há N minutos (0 = nunca)
+    pub suspender_min: i64,
+    /// Picture in Picture automático ao sair de uma aba com vídeo tocando
+    pub pip_auto: bool,
+    /// Ajustes > Abas > Aparência: o Liquid Glass do Safari (o vidro do rust-glass com as molas). Desligado, o vidro fosco
+    /// de antes, mesmo com as Animações líquidas do sistema ligadas. Não mexe nos argumentos do motor
+    pub liquid_glass: bool,
+    /// quem faz o Resumo da página: auto | claude_code | codex | api | local
+    pub resumo_servico: String,
     pub traducao_servico: String,
     pub traducao_regiao: String,
     pub zoom: f64,
@@ -474,6 +519,8 @@ impl Default for Ajustes {
             motor: "google".into(),
             layout: "separado".into(),
             barra_lateral: false,
+            lateral_sobre: false,
+            botao_ajustes: true,
             cor_na_barra: true,
             sempre_barra_abas: false,
             barra_favoritos: false,
@@ -481,11 +528,16 @@ impl Default for Ajustes {
             inicial_frequentes: true,
             inicial_privacidade: true,
             inicial_leitura: true,
-            bloquear_rastreadores: true,
-            bloquear_anuncios: true,
+            bloquear_rastreadores: false,
             traduzir_oferecer: true,
             sync_pasta: String::new(),
             sync_senhas: false,
+            rastreio: "equilibrado".into(),
+            limpar_ao_fechar: false,
+            suspender_min: 30,
+            pip_auto: true,
+            liquid_glass: true,
+            resumo_servico: "auto".into(),
             traducao_servico: String::new(),
             traducao_regiao: String::new(),
             zoom: 1.0,
@@ -522,6 +574,8 @@ pub fn ajustes() -> Ajustes {
             "motor" => a.motor = v.trim().into(),
             "layout" => a.layout = v.trim().into(),
             "barra_lateral" => a.barra_lateral = b,
+            "lateral_sobre" => a.lateral_sobre = b,
+            "botao_ajustes" => a.botao_ajustes = b,
             "cor_na_barra" => a.cor_na_barra = b,
             "sempre_barra_abas" => a.sempre_barra_abas = b,
             "barra_favoritos" => a.barra_favoritos = b,
@@ -530,10 +584,15 @@ pub fn ajustes() -> Ajustes {
             "inicial_privacidade" => a.inicial_privacidade = b,
             "inicial_leitura" => a.inicial_leitura = b,
             "bloquear_rastreadores" => a.bloquear_rastreadores = b,
-            "bloquear_anuncios" => a.bloquear_anuncios = b,
             "traduzir_oferecer" => a.traduzir_oferecer = b,
             "sync_pasta" => a.sync_pasta = v.trim().into(),
             "sync_senhas" => a.sync_senhas = b,
+            "rastreio" => a.rastreio = v.trim().into(),
+            "limpar_ao_fechar" => a.limpar_ao_fechar = b,
+            "suspender_min" => a.suspender_min = v.trim().parse().unwrap_or(30),
+            "pip_auto" => a.pip_auto = b,
+            "liquid_glass" => a.liquid_glass = b,
+            "resumo_servico" => a.resumo_servico = v.trim().into(),
             "traducao_servico" => a.traducao_servico = v.trim().into(),
             "traducao_regiao" => a.traducao_regiao = v.trim().into(),
             "zoom" => a.zoom = v.trim().parse().unwrap_or(1.0),
@@ -571,6 +630,8 @@ pub fn salvar_ajustes(a: &Ajustes) {
             format!("motor={}", a.motor),
             format!("layout={}", a.layout),
             format!("barra_lateral={}", b(a.barra_lateral)),
+            format!("lateral_sobre={}", b(a.lateral_sobre)),
+            format!("botao_ajustes={}", b(a.botao_ajustes)),
             format!("cor_na_barra={}", b(a.cor_na_barra)),
             format!("sempre_barra_abas={}", b(a.sempre_barra_abas)),
             format!("barra_favoritos={}", b(a.barra_favoritos)),
@@ -579,10 +640,15 @@ pub fn salvar_ajustes(a: &Ajustes) {
             format!("inicial_privacidade={}", b(a.inicial_privacidade)),
             format!("inicial_leitura={}", b(a.inicial_leitura)),
             format!("bloquear_rastreadores={}", b(a.bloquear_rastreadores)),
-            format!("bloquear_anuncios={}", b(a.bloquear_anuncios)),
             format!("traduzir_oferecer={}", b(a.traduzir_oferecer)),
             format!("sync_pasta={}", limpa(&a.sync_pasta)),
             format!("sync_senhas={}", b(a.sync_senhas)),
+            format!("rastreio={}", a.rastreio),
+            format!("limpar_ao_fechar={}", b(a.limpar_ao_fechar)),
+            format!("suspender_min={}", a.suspender_min),
+            format!("pip_auto={}", b(a.pip_auto)),
+            format!("liquid_glass={}", b(a.liquid_glass)),
+            format!("resumo_servico={}", a.resumo_servico),
             format!("traducao_servico={}", a.traducao_servico),
             format!("traducao_regiao={}", limpa(&a.traducao_regiao)),
             format!("zoom={}", a.zoom),
@@ -638,6 +704,10 @@ pub fn para_url(texto: &str, motor: &str) -> String {
     // um caminho do Windows
     if t.len() > 2 && t.as_bytes()[1] == b':' && (t.as_bytes()[2] == b'\\' || t.as_bytes()[2] == b'/') {
         return format!("file:///{}", t.replace('\\', "/"));
+    }
+    // "@w gato": os atalhos de busca do campo (rapido.rs)
+    if let Some((_, url)) = crate::rapido::atalho_de(t) {
+        return url;
     }
     let tem_espaco = t.contains(' ');
     let host = t.split(['/', '?', '#']).next().unwrap_or("");
@@ -977,19 +1047,32 @@ pub fn salvar_grupos(v: &[(String, Vec<String>)]) {
     gravar("grupos.txt", &v.iter().map(|(n, us)| std::iter::once(limpa(n)).chain(us.iter().map(|u| limpa(u))).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>());
 }
 
-/// Bloqueador de conteúdo: os sites em que ele fica desligado (Visualizar > Bloqueadores de Conteúdo Neste Site)
-pub fn bloqueador_excecoes() -> Vec<String> {
-    ler("bloqueador_excecoes.txt").into_iter().filter(|x| !x.trim().is_empty()).collect()
+/// "Apagar cookies e dados dos sites ao fechar": marcado ao fechar a última janela, feito na próxima abertura (o motor
+/// já fechou quando a janela some)
+pub fn limpeza_pendente() -> bool {
+    arq("limpar_pendente.txt").exists()
 }
-pub fn alternar_bloqueador_excecao(site: &str) {
-    let mut v = bloqueador_excecoes();
-    if let Some(i) = v.iter().position(|x| x == site) {
-        v.remove(i);
-    } else {
-        v.push(limpa(site));
+/// Destaques: trechos marcados nas páginas (endereço, texto); voltam marcados ao abrir a página de novo
+pub fn destaques() -> Vec<(String, String)> {
+    ler("destaques.txt").iter().filter_map(|l| l.split_once('\t').map(|(u, t)| (u.to_string(), t.to_string()))).collect()
+}
+pub fn guardar_destaque(url: &str, texto: &str) {
+    let mut v = ler("destaques.txt");
+    let linha = format!("{}\t{}", limpa(url), limpa(texto));
+    if !v.contains(&linha) {
+        v.insert(0, linha);
+        v.truncate(500);
+        gravar("destaques.txt", &v);
     }
-    gravar("bloqueador_excecoes.txt", &v);
 }
+pub fn marcar_limpeza(sim: bool) {
+    if sim {
+        gravar("limpar_pendente.txt", &["1".to_string()]);
+    } else {
+        let _ = std::fs::remove_file(arq("limpar_pendente.txt"));
+    }
+}
+
 
 /// Senhas: os sites em que o usuário pediu para nunca salvar
 pub fn senha_nunca(site: &str) -> bool {

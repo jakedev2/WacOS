@@ -83,6 +83,24 @@ pub fn tamanho(r: RectF) -> V2 {
 pub fn de_centro(c: V2, s: V2) -> RectF {
     RectF { left: c.x - s.x * 0.5, top: c.y - s.y * 0.5, right: c.x + s.x * 0.5, bottom: c.y + s.y * 0.5 }
 }
+/// `r` dentro de `lim`: desliza para dentro e, se for maior que `lim`, encolhe para caber. Para o que a mola estica,
+/// incha ou leva além do repouso não passar da borda da janela (onde seria cortado)
+pub fn caber_em(r: RectF, lim: RectF) -> RectF {
+    let caber = |a: f32, b: f32, lo: f32, hi: f32| -> (f32, f32) {
+        if b - a >= hi - lo {
+            (lo, hi)
+        } else if a < lo {
+            (lo, lo + (b - a))
+        } else if b > hi {
+            (hi - (b - a), hi)
+        } else {
+            (a, b)
+        }
+    };
+    let (left, right) = caber(r.left, r.right, lim.left, lim.right);
+    let (top, bottom) = caber(r.top, r.bottom, lim.top, lim.bottom);
+    RectF { left, top, right, bottom }
+}
 pub fn expandir(r: RectF, d: f32) -> RectF {
     RectF { left: r.left - d, top: r.top - d, right: r.right + d, bottom: r.bottom + d }
 }
@@ -107,33 +125,108 @@ const F_LIGADO: u32 = 1;
 const F_REDUZIR_MOV: u32 = 2;
 const F_REDUZIR_TRANSP: u32 = 4;
 const F_CONTRASTE: u32 = 8;
+/// "Onde usar: Em tudo" (vidro_animacoes_escopo=tudo)
+const F_EM_TUDO: u32 = 16;
 
 fn flags() -> u32 {
     let f = FLAGS.load(Ordering::Relaxed);
     if f != NAO_LIDO {
         return f;
     }
+    // a primeira leitura; depois uma thread relê a cada 2 s (a lista "Sem animações líquidas em…", o interruptor e a
+    // velocidade valem no app aberto sem reiniciar). Antes quem pedia releia aqui mesmo a cada 2 s: o arquivo de
+    // ajustes e o SystemParametersInfo do alto contraste na thread da interface, que travou o Shell por 13 s num
+    // clique na barra de menus (18/12: NtUserSystemParametersInfo esperando outro processo)
+    ALTO_CONTRASTE.store(alto_contraste_do_windows(), Ordering::Relaxed);
     recarregar();
+    static RELEITURA: std::sync::Once = std::sync::Once::new();
+    RELEITURA.call_once(|| {
+        let _ = std::thread::Builder::new().name("liquido-ajustes".into()).spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            ALTO_CONTRASTE.store(alto_contraste_do_windows(), Ordering::Relaxed);
+            recarregar();
+        });
+    });
     FLAGS.load(Ordering::Relaxed)
+}
+/// o alto contraste do Windows, lido pela thread de releitura (nunca na thread da interface)
+static ALTO_CONTRASTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static VELOCIDADE: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0
+/// Ajustes > "Velocidade das animações": 0,5 (metade da velocidade) a 2 (o dobro), 1 = como sempre. Vale para todas as
+/// animações do WacOS: as molas andam o `dt` vezes isto (o mesmo quique, mais rápido ou mais devagar) e as animações
+/// marcadas por tempo duram 1/isto. Relido com os outros ajustes (no máximo a cada 2 s), sem reiniciar
+pub fn velocidade() -> f32 {
+    let _ = flags();
+    f32::from_bits(VELOCIDADE.load(Ordering::Relaxed)).clamp(0.5, 2.0)
+}
+/// Ajustes > Transparência e Efeitos > "Sem animações líquidas em…" (vidro_animacoes_sem, nomes de .exe separados por
+/// "|"): a lista lida por último
+static SEM: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// o nome do .exe deste processo, em minúsculas
+fn exe_atual() -> &'static str {
+    static E: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    E.get_or_init(|| std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase())).unwrap_or_default())
+}
+/// as animações líquidas estão desligadas para este programa (a lista "Sem animações líquidas em…")
+pub fn desligado_em(exe: &str) -> bool {
+    let _ = flags();
+    let e = exe.trim().to_lowercase();
+    !e.is_empty() && SEM.lock().unwrap_or_else(|x| x.into_inner()).iter().any(|x| *x == e)
+}
+/// o programa dono da janela `h` está na lista "Sem animações líquidas em…" (os menus que o Shell desenha por ele)
+pub fn desligado_na_janela(h: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+    if SEM.lock().unwrap_or_else(|x| x.into_inner()).is_empty() {
+        return false;
+    }
+    unsafe {
+        let mut pid = 0u32;
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(h, Some(&mut pid));
+        let Ok(ph) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let mut b = [0u16; 260];
+        let mut n = b.len() as u32;
+        let ok = QueryFullProcessImageNameW(ph, PROCESS_NAME_WIN32, windows::core::PWSTR(b.as_mut_ptr()), &mut n).is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(ph);
+        ok && desligado_em(String::from_utf16_lossy(&b[..n as usize]).rsplit('\\').next().unwrap_or(""))
+    }
 }
 /// lê os ajustes de novo (o Shell chama a cada ShellAjustesMudaram; os apps quando o controle muda)
 pub fn recarregar() {
     let s = crate::ajustes::ler_padrao();
     let um = |k: &str, p: &str| s.get(k).map(|v| v.trim() == "1").unwrap_or(p == "1");
     let mut f = 0;
-    if um("vidro_animacoes", "1") {
+    let sem: Vec<String> = s.get("vidro_animacoes_sem").map(|v| v.split(['|', ',']).map(|x| x.trim().to_lowercase()).filter(|x| !x.is_empty()).collect()).unwrap_or_default();
+    let este_sem = sem.iter().any(|x| x == exe_atual());
+    *SEM.lock().unwrap_or_else(|x| x.into_inner()) = sem;
+    if um("vidro_animacoes", "1") && !este_sem {
         f |= F_LIGADO;
     }
-    if um("reduzir_movimento", "0") {
+    // System 1 guarda o jeito do Mac de 1984: o que lá era instantâneo continua instantâneo (sem molas)
+    let system1 = !um("liquid_glass", "0") && um("system1", "0");
+    if um("reduzir_movimento", "0") || system1 {
         f |= F_REDUZIR_MOV;
+    }
+    if s.get("vidro_animacoes_escopo").map(|v| v.trim() == "tudo").unwrap_or(false) {
+        f |= F_EM_TUDO;
     }
     if um("reduzir_transparencia", "0") {
         f |= F_REDUZIR_TRANSP;
     }
-    if um("aumentar_contraste", "0") || alto_contraste_do_windows() {
+    if um("aumentar_contraste", "0") || ALTO_CONTRASTE.load(Ordering::Relaxed) {
         f |= F_CONTRASTE;
     }
     FLAGS.store(f, Ordering::Relaxed);
+    // Ajustes > "Velocidade das animações" (animacoes_velocidade, 0,5× a 2×; antes anim_velocidade em % da duração)
+    let vel = s
+        .get("animacoes_velocidade")
+        .and_then(|v| v.trim().replace(',', ".").parse::<f32>().ok())
+        .or_else(|| s.get("anim_velocidade").and_then(|v| v.trim().parse::<f32>().ok()).filter(|p| *p > 0.0).map(|p| 100.0 / p))
+        .unwrap_or(1.0)
+        .clamp(0.5, 2.0);
+    VELOCIDADE.store(vel.to_bits(), Ordering::Relaxed);
+    if f & F_LIGADO != 0 {
+        ritmo_fino(); // todo processo que usa as molas (o Finder e outros não passam pelo app2d::init)
+    }
     let k = s.get("vidro_tinta").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.5).clamp(0.0, 1.0);
     TINTA.store(k.to_bits(), Ordering::Relaxed);
 }
@@ -146,6 +239,15 @@ fn alto_contraste_do_windows() -> bool {
 /// "Animações líquidas" (vidro_animacoes, padrão 1)
 pub fn ligado() -> bool {
     flags() & F_LIGADO != 0
+}
+/// Ajustes > Animações líquidas > "Onde usar": "Como no macOS" (padrão: só os controles de vidro, as cápsulas das
+/// barras, a Central crescendo para o detalhe, menus e popovers saindo do botão, as seleções do Alt+Tab e das abas, a
+/// Ilha, a lente e a rolagem elástica) ou "Em tudo" (vidro_animacoes_escopo=tudo: também as janelas abrindo, fechando
+/// e ampliando em molas, o Dock esticando no toque, o Mission Control e as notificações inchando, os itens da barra
+/// de menus esticando e o Launchpad, o Spotlight e os alertas entrando em molas). true = ligado e "Em tudo"
+pub fn em_tudo() -> bool {
+    let f = flags();
+    f & F_LIGADO != 0 && f & F_EM_TUDO != 0
 }
 /// muda na hora (o Ajustes, ao trocar o controle)
 pub fn set_ligado(v: bool) {
@@ -251,6 +353,7 @@ impl Spring {
             *self = Spring::new(target);
             return false;
         }
+        let dt = dt * velocidade(); // "Velocidade das animações": o mesmo movimento, no tempo da escolha
         let w = std::f32::consts::TAU / tuning.response.max(0.01);
         let z = tuning.damping.clamp(0.05, 1.0);
         let x0 = self.value - target;
@@ -336,17 +439,88 @@ impl SpringRect {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Relogio {
     ultimo: Option<std::time::Instant>,
+    /// a corrida de agora (a medida de quadros por segundo): começo, quadros e o pior intervalo (s)
+    inicio: Option<std::time::Instant>,
+    quadros: u32,
+    pior: f32,
+    /// quem anda neste relógio (o arquivo:linha de quem chama dt): o nome da animação no log
+    onde: Option<&'static std::panic::Location<'static>>,
 }
 impl Relogio {
+    #[track_caller]
     pub fn dt(&mut self) -> f32 {
+        self.onde = Some(std::panic::Location::caller());
         let agora = std::time::Instant::now();
-        let dt = self.ultimo.map(|t| (agora - t).as_secs_f32()).unwrap_or(1.0 / 60.0);
+        let bruto = self.ultimo.map(|t| (agora - t).as_secs_f32());
+        if bruto.is_some_and(|d| d > 0.25) {
+            self.fechar(); // parado faz tempo sem ninguém chamar parar(): a corrida anterior acabou
+        }
+        match bruto {
+            Some(d) if d <= 0.25 => {
+                self.quadros += 1;
+                self.pior = self.pior.max(d);
+            }
+            _ => {
+                self.inicio = Some(agora);
+                self.quadros = 0;
+                self.pior = 0.0;
+            }
+        }
+        let dt = bruto.unwrap_or(1.0 / 60.0);
         self.ultimo = Some(agora);
         dt.clamp(1.0 / 480.0, 0.1)
     }
     /// esquece o último quadro (o próximo dt é de 1/60): chame quando nada se mexia
     pub fn parar(&mut self) {
+        self.fechar();
         self.ultimo = None;
+    }
+    /// soma a corrida que acabou na medida do processo (ritmo())
+    fn fechar(&mut self) {
+        if let (Some(i), Some(u)) = (self.inicio.take(), self.ultimo) {
+            if self.quadros >= 4 {
+                let us = (u - i).as_micros() as u64;
+                let nome = self.onde.map(|l| format!("{}:{}", l.file().rsplit(['/', '\\']).next().unwrap_or(""), l.line())).unwrap_or_default();
+                let mut v = RITMO.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(x) = v.iter_mut().find(|x| x.0 == nome) {
+                    x.1 += 1;
+                    x.2 += self.quadros as u64;
+                    x.3 += us;
+                    x.4 = x.4.max((self.pior * 1e6) as u64);
+                } else if v.len() < 64 {
+                    v.push((nome, 1, self.quadros as u64, us, (self.pior * 1e6) as u64));
+                }
+            }
+        }
+        self.quadros = 0;
+        self.pior = 0.0;
+    }
+}
+/// por animação (arquivo:linha): corridas, quadros, duração (µs) e o pior intervalo (µs)
+static RITMO: std::sync::Mutex<Vec<(String, u64, u64, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+/// As animações das molas que terminaram desde a última chamada, por nome (arquivo:linha): (nome, corridas, quadros
+/// por segundo, pior quadro em ms), as mais lentas primeiro. Zera a conta.
+pub fn ritmo() -> Vec<(String, u64, f64, f64)> {
+    let v = std::mem::take(&mut *RITMO.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut r: Vec<(String, u64, f64, f64)> = v.into_iter().filter(|x| x.3 > 0).map(|(n, c, q, us, p)| (n, c, q as f64 * 1e6 / us as f64, p as f64 / 1000.0)).collect();
+    r.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+    r
+}
+/// Os timers do Windows andam no tique do sistema (15,6 ms): um SetTimer de 16 ms caía em 31,25 ms e as molas
+/// andavam a 32 quadros por segundo ("as animações estão travando"). Com as animações líquidas, o processo pede a
+/// resolução de 1 ms (no Windows 11 vale só para ele, e só pesa enquanto há timers rodando)
+/// O intervalo dos timers das molas: abaixo do quadro da tela de propósito. O desenho dos apps (HwndRenderTarget)
+/// espera a atualização da tela no EndDraw; um timer de 16 ms batia com os 16,7 ms da tela e perdia um quadro a
+/// cada dois ou três (o Finder rolava a ~40 quadros por segundo no vídeo de 18/12). Mais rápido que a tela, todo
+/// quadro da tela tem uma pintura pronta; o WM_PAINT junta os pedidos que sobram
+pub const QUADRO_MS: u32 = 10;
+pub fn ritmo_fino() {
+    static FEITO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ligado() && !FEITO.swap(true, Ordering::Relaxed) {
+        unsafe {
+            let _ = windows::Win32::Media::timeBeginPeriod(1);
+        }
+        crate::liquido_gpu::aquecer(); // e os shaders do vidro compilados antes do primeiro uso
     }
 }
 
@@ -423,7 +597,7 @@ pub fn rolar_em(janela: windows::Win32::Foundation::HWND, pontos: f32) {
             r.1 += 1;
         }
         if r.2 == 0 {
-            r.2 = unsafe { windows::Win32::UI::WindowsAndMessaging::SetTimer(None, 0, 16, Some(tique_luz)) };
+            r.2 = unsafe { windows::Win32::UI::WindowsAndMessaging::SetTimer(None, 0, QUADRO_MS, Some(tique_luz)) };
         }
     });
 }
@@ -1216,7 +1390,19 @@ pub fn instancia(g: &Vidro, s: f32, o: V2) -> Option<Inst> {
     inst.sombra = [shadow * presence, m.shadow_radius * s, m.shadow_y * s, m.shadow_tint];
     let gp = px(glow_at.x, glow_at.y);
     inst.brilho = [gp[0], gp[1], glow * presence, glow_radius * s];
+    sem_luz(&mut inst);
     Some(inst)
+}
+/// O vidro do WacOS sem a luz do rust-glass (pedido do usuário, 18-19/12: "remover essa luz embaixo de tudo"): sem a
+/// luz que atravessa o corpo e acende a borda de baixo (inner_glow e o halo dela), sem o fundo de fora puxado para a
+/// borda (light_spill), o aro igual em volta toda (rim_base = 1, fino e uniforme), a sombra neutra (shadow_tint = 0) e
+/// sem o clarão do toque (o inchar e esticar do toque continuam). Vale para toda peça, em qualquer material
+fn sem_luz(inst: &mut Inst) {
+    inst.luz[0] = 0.0; // inner_glow
+    inst.luz[3] = 1.0; // rim_base
+    inst.aro[3] = 0.0; // light_spill
+    inst.sombra[3] = 0.0; // shadow_tint
+    inst.brilho[2] = 0.0; // a luz do toque
 }
 
 // ================= Claro/escuro conforme o fundo (Context::backdrop)
@@ -1390,4 +1576,106 @@ mod tests {
             assert!(rubber_band(d, 12.0).abs() <= 12.0);
         }
     }
+}
+
+// ================= Rolagem com molas e elástico (para todos os apps e o Shell)
+
+#[derive(Clone, Copy)]
+struct Rolando {
+    campo: *mut f32,
+    janela: isize,
+    /// a posição sem o elástico e o alvo da roda (pode passar das bordas)
+    pos: Spring,
+    alvo: f32,
+    max: f32,
+    roda_em: std::time::Instant,
+    rel: Relogio,
+    /// o último valor escrito no campo: se o app o mudou (limitou no desenho), esse é o fim de verdade
+    escrito: f32,
+}
+thread_local! {
+    static ROLANDO: std::cell::RefCell<(Vec<Rolando>, usize)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
+}
+/// Rola `campo` (a posição da rolagem de um app, em pt) por `delta` dentro de 0..`max`: com as "Animações líquidas" a
+/// posição segue a roda numa mola do rust-glass (rolagem com inércia, interrompível), passa da borda com elástico
+/// (rubber_band) e volta quando a roda para; `janela` é redesenhada a cada quadro. Desligado (ou Reduzir movimento):
+/// muda na hora, como antes. `campo` tem de durar (o estado global do app).
+pub fn rolar_campo(campo: &'static mut f32, delta: f32, max: f32, janela: windows::Win32::Foundation::HWND) {
+    let max = max.max(0.0);
+    if !ligado() || reduzir_movimento() {
+        *campo = (*campo + delta).clamp(0.0, max);
+        return;
+    }
+    let p = campo as *mut f32;
+    ROLANDO.with(|r| {
+        let mut r = r.borrow_mut();
+        let agora = std::time::Instant::now();
+        if let Some(e) = r.0.iter_mut().find(|e| e.campo == p) {
+            e.alvo = (e.alvo + delta).clamp(-160.0, max + 160.0);
+            e.max = max;
+            e.roda_em = agora;
+        } else {
+            let v = unsafe { *p };
+            r.0.push(Rolando { campo: p, janela: janela.0 as isize, pos: Spring::new(v), alvo: (v + delta).clamp(-160.0, max + 160.0), max, roda_em: agora, rel: Relogio::default(), escrito: v });
+        }
+        if r.1 == 0 {
+            r.1 = unsafe { windows::Win32::UI::WindowsAndMessaging::SetTimer(None, 0, QUADRO_MS, Some(tique_rolagem)) };
+        }
+    });
+}
+/// a rolagem de `campo` está andando (o app não deve mexer no valor enquanto isso)
+pub fn rolando(campo: &f32) -> bool {
+    let p = campo as *const f32 as *mut f32;
+    ROLANDO.with(|r| r.borrow().0.iter().any(|e| e.campo == p))
+}
+unsafe extern "system" fn tique_rolagem(_: windows::Win32::Foundation::HWND, _: u32, id: usize, _: u32) {
+    ROLANDO.with(|r| {
+        let mut r = r.borrow_mut();
+        r.0.retain_mut(|e| {
+            let dt = e.rel.dt();
+            // o app limitou a rolagem (o fim que só ele sabe): passa a ser o máximo
+            let atual = *e.campo;
+            if atual < e.escrito - 0.5 && e.escrito > 0.0 {
+                e.max = e.max.min(atual.max(0.0));
+                e.alvo = e.alvo.min(e.max + 160.0);
+                e.pos.set(atual);
+            }
+            // passou da borda e a roda parou há 120 ms: o alvo volta para dentro (o elástico solta)
+            if e.roda_em.elapsed().as_secs_f32() > 0.12 {
+                e.alvo = e.alvo.clamp(0.0, e.max);
+            }
+            let mexe = e.pos.step_within(e.alvo, Tuning::new(0.30, 1.0), dt, 0.05);
+            let v = e.pos.value;
+            let visivel = if v < 0.0 {
+                -rubber_band(-v, 70.0)
+            } else if v > e.max {
+                e.max + rubber_band(v - e.max, 70.0)
+            } else {
+                v
+            };
+            *e.campo = if mexe { visivel } else { e.alvo.clamp(0.0, e.max) };
+            e.escrito = *e.campo;
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(windows::Win32::Foundation::HWND(e.janela as *mut _), None, false);
+            mexe || e.roda_em.elapsed().as_secs_f32() <= 0.12
+        });
+        if r.0.is_empty() {
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(None, id);
+            r.1 = 0;
+        }
+    });
+}
+/// o campo vai deixar de existir (um menu fechando): a rolagem dele para de escrever nele
+pub fn esquecer_rolagem(campo: *const f32) {
+    ROLANDO.with(|r| r.borrow_mut().0.retain(|e| e.campo as *const f32 != campo));
+}
+
+/// A mola do rust-glass saindo de 0 para 1 em repouso, `t` s depois do começo (a solução exata; para animações
+/// marcadas por tempo, como nos apps): passa de 1 com amortecimento < 1
+pub fn mola_de_0_a_1(t: f32, response: f32, damping: f32) -> f32 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    let mut m = Spring::new(0.0);
+    m.step_within(1.0, tuning(Tuning::new(response, damping)), t, 1e-4); // (step_within já aplica a velocidade)
+    m.value
 }

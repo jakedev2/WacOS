@@ -287,6 +287,31 @@ pub fn shell_open(arquivo: &str, params: Option<&str>) -> bool {
     r.0 as isize > 32
 }
 
+/// um caminho entre aspas na linha de comando: "D:\" virava D:" (a barra final escapa a aspa no CommandLineToArgvW)
+pub fn aspas_caminho(caminho: &str) -> String {
+    if caminho.ends_with('\\') {
+        format!("\"{caminho}\\\"")
+    } else {
+        format!("\"{caminho}\"")
+    }
+}
+
+/// "Mostrar no Finder" / "Mostrar na pasta": com o Finder no lugar das pastas (finder_padrao=1, fora do modo só Dock)
+/// abre o Finder direto, na pasta do item e com ele selecionado (`--selecionar <caminho>`); senão o Explorador
+/// (`/select`). Direto, sem o Explorador no meio: SHOpenFolderAndSelectItems passa pela thread da mesa do explorer.exe
+/// e, com ela parada (18/12: o Lively Wallpaper dentro da Progman travou a thread), nunca volta e nada abre.
+pub fn mostrar_no_finder(caminho: &str) -> bool {
+    if caminho.is_empty() {
+        return false;
+    }
+    let finder = exe_dir().join(crate::nomes::EXE_FINDER);
+    let no_finder = crate::ajustes::setting("finder_padrao", "1") == "1" && crate::ajustes::setting("modo", "completo") != "dock";
+    if no_finder && finder.is_file() && shell_open(&finder.to_string_lossy(), Some(&format!("--selecionar {}", aspas_caminho(caminho)))) {
+        return true;
+    }
+    shell_open("explorer.exe", Some(&format!("/select,{}", aspas_caminho(caminho))))
+}
+
 /// Texto na área de transferência (CF_UNICODETEXT)
 pub fn clipboard_set_text(owner: HWND, s: &str) -> bool {
     use windows::Win32::System::DataExchange::*;
@@ -521,4 +546,128 @@ pub fn nome_chromium(exe: &str, descricao: &str) -> Option<String> {
         return Some(n);
     }
     None
+}
+
+// ---- foto: um "agora" fixo, para nenhuma foto mostrar a hora nem o fuso da pessoa
+/// Só no modo foto (--foto/--captura): WACOS_FOTO_AGORA="AAAA-MM-DD HH:MM" é o agora em UTC e WACOS_FOTO_FUSO o fuso
+/// do Windows usado como local (padrão "Pacific Standard Time", o de Cupertino). Fora disso, None e vale o relógio do PC
+pub fn foto_agora_utc() -> Option<windows::Win32::Foundation::SYSTEMTIME> {
+    if !std::env::args().any(|a| a.starts_with("--foto") || a.starts_with("--captura")) {
+        return None;
+    }
+    let v = std::env::var("WACOS_FOTO_AGORA").ok()?;
+    let (d, h) = v.trim().split_once([' ', 'T'])?;
+    let mut d = d.split('-').map(|x| x.parse::<u16>().ok());
+    let mut h = h.split(':').map(|x| x.parse::<u16>().ok());
+    Some(windows::Win32::Foundation::SYSTEMTIME { wYear: d.next()??, wMonth: d.next()??, wDay: d.next()??, wHour: h.next()??, wMinute: h.next()??, ..Default::default() })
+}
+/// o fuso das fotos com o agora fixo
+pub fn foto_fuso() -> Option<windows::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION> {
+    use windows::Win32::System::Time::*;
+    let nome = std::env::var("WACOS_FOTO_FUSO").unwrap_or_else(|_| "Pacific Standard Time".into());
+    let mut k = 0u32;
+    loop {
+        let mut d = DYNAMIC_TIME_ZONE_INFORMATION::default();
+        if unsafe { EnumDynamicTimeZoneInformation(k, &mut d) } != 0 {
+            return None;
+        }
+        let n = d.TimeZoneKeyName.iter().position(|&c| c == 0).unwrap_or(d.TimeZoneKeyName.len());
+        if String::from_utf16_lossy(&d.TimeZoneKeyName[..n]) == nome {
+            return Some(d);
+        }
+        k += 1;
+    }
+}
+/// agora em UTC (o fixo na foto, se houver)
+pub fn agora_utc() -> windows::Win32::Foundation::SYSTEMTIME {
+    foto_agora_utc().unwrap_or_else(|| unsafe { windows::Win32::System::SystemInformation::GetSystemTime() })
+}
+/// agora na hora local (na foto com o agora fixo: no fuso da foto)
+pub fn agora_local() -> windows::Win32::Foundation::SYSTEMTIME {
+    use windows::Win32::System::Time::*;
+    if let (Some(u), Some(z)) = (foto_agora_utc(), foto_fuso()) {
+        let mut out = windows::Win32::Foundation::SYSTEMTIME::default();
+        if unsafe { SystemTimeToTzSpecificLocalTimeEx(Some(&z), &u, &mut out) }.is_ok() {
+            return out;
+        }
+    }
+    unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }
+}
+/// agora em segundos desde 1970 (o fixo na foto, se houver)
+pub fn agora_unix() -> i64 {
+    if let Some(u) = foto_agora_utc() {
+        let mut f = windows::Win32::Foundation::FILETIME::default();
+        if unsafe { windows::Win32::System::Time::SystemTimeToFileTime(&u, &mut f) }.is_ok() {
+            let t = ((f.dwHighDateTime as i64) << 32) | f.dwLowDateTime as i64;
+            return t / 10_000_000 - 11_644_473_600;
+        }
+    }
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+/// As bibliotecas do Lively Wallpaper (as pastas `wallpapers`, uma subpasta com LivelyInfo.json por papel): a da versão
+/// do instalador (%LOCALAPPDATA%\Lively Wallpaper\Library), a da Microsoft Store
+/// (%LOCALAPPDATA%\Packages\12030rocksdanister.LivelyWallpaper_*\LocalCache\Local\Lively Wallpaper\Library) e a que o
+/// usuário escolheu no Lively ("WallpaperDir" do Settings.json de cada uma). Só leitura: nada do Lively é mexido.
+pub fn pastas_lively() -> Vec<String> {
+    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    if local.is_empty() {
+        return Vec::new();
+    }
+    // as pastas "Lively Wallpaper" (dados do Lively): a do instalador e a de cada pacote da Loja
+    let mut bases = vec![format!("{local}\\Lively Wallpaper")];
+    if let Ok(rd) = std::fs::read_dir(format!("{local}\\Packages")) {
+        for e in rd.filter_map(|e| e.ok()) {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            if n.starts_with("12030rocksdanister.livelywallpaper_") {
+                bases.push(format!("{}\\LocalCache\\Local\\Lively Wallpaper", e.path().to_string_lossy()));
+            }
+        }
+    }
+    let mut libs: Vec<String> = Vec::new();
+    for b in &bases {
+        libs.push(format!("{b}\\Library"));
+        if let Ok(t) = std::fs::read_to_string(format!("{b}\\Settings.json")) {
+            if let Some(d) = json_texto(&t, "WallpaperDir").filter(|d| !d.is_empty()) {
+                libs.push(d);
+            }
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for l in libs {
+        let p = format!("{}\\wallpapers", l.trim_end_matches(['\\', '/']));
+        if std::path::Path::new(&p).is_dir() && !out.iter().any(|o| o.eq_ignore_ascii_case(&p)) {
+            out.push(p);
+        }
+    }
+    out
+}
+/// o texto de uma chave de um JSON simples ("chave": "valor"), sem o crate de JSON (o comum não depende dele)
+fn json_texto(t: &str, chave: &str) -> Option<String> {
+    let i = t.find(&format!("\"{chave}\""))? + chave.len() + 2;
+    let resto = t[i..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let mut s = String::new();
+    let mut esc = false;
+    for c in resto.chars() {
+        if esc {
+            s.push(match c {
+                'n' => '\n',
+                't' => '\t',
+                _ => c,
+            });
+            esc = false;
+        } else if c == '\\' {
+            esc = true;
+        } else if c == '"' {
+            return Some(s);
+        } else {
+            s.push(c);
+        }
+    }
+    None
+}
+#[test]
+fn json_texto_le_a_pasta_do_lively() {
+    let t = "{\r\n  \"SavedURL\": \"https://x\",\r\n  \"WallpaperDir\": \"D:\\\\Lively\\\\Library\",\r\n  \"X\": 1\r\n}";
+    assert_eq!(json_texto(t, "WallpaperDir").as_deref(), Some("D:\\Lively\\Library"));
+    assert_eq!(json_texto(t, "Nada"), None);
 }
