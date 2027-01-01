@@ -1697,7 +1697,7 @@ mod tests {
     }
 
     /// the menu bar has no edge: same Apple face, without the border and the glint
-    #[test]
+    /// (called by the test below: both read `vidro_contorno`, which is shared)
     fn apple_glass_without_an_edge() {
         let faz = |m: Material| {
             let mut i = Inst::default();
@@ -1712,6 +1712,7 @@ mod tests {
     }
     #[test]
     fn contorno_do_vidro_muda_o_aro() {
+        forcar_apple(Some(false), None); // the usual glass, whatever this PC has set
         let v = Vidro::new(RectF { left: 0.0, top: 0.0, right: 200.0, bottom: 100.0 }, Corner::Radius(20.0), Material::THICK);
         let aro = |c: &str| {
             crate::vidro::set_contorno(c);
@@ -1719,6 +1720,8 @@ mod tests {
         };
         let (nada, normal, forte) = (aro("0"), aro("100"), aro("200"));
         crate::vidro::set_contorno("100");
+        forcar_apple(None, None);
+        apple_glass_without_an_edge();
         assert_eq!(nada[0], 0.0);
         assert_eq!(normal[0], Material::THICK.rim.min(1.0)); // 100 % = o desenho original
         assert_eq!(forte[0], normal[0] * 2.0);
