@@ -119,6 +119,31 @@ fn contexto() -> String {
 /// o "codex" não estava no PATH e a cópia velha em %USERPROFILE%\.codex\.sandbox-bin (0.160) recusava o modelo padrão da
 /// conta ("gpt-6.2-astra ... not supported"), então a Ilha não respondia; o do app (0.171) responde. Depois o do PATH,
 /// o do npm e, por último, a cópia do .sandbox-bin.
+fn acha_codex_em_path(path_var: &std::ffi::OsStr) -> Option<String> {
+    for d in std::env::split_paths(path_var) {
+        if d.as_os_str().is_empty() {
+            continue;
+        }
+        for n in ["codex.exe", "codex.cmd", "codex.bat"] {
+            let cand = d.join(n);
+            if cand.is_file() {
+                return Some(cand.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+fn formata_cmd_codex(exe: &str, resto: &str, modelo: &str, ag: bool) -> String {
+    // Quote paths containing spaces or cmd metacharacters; cmd /d /c strips one outer quote pair.
+    let precisa_aspas = exe.chars().any(|c| matches!(c, ' ' | '(' | ')' | '&' | '^' | '%' | '!'));
+    let exe_q = if precisa_aspas && !exe.starts_with('"') { format!("\"{exe}\"") } else { exe.to_string() };
+    // --search: a busca na web do Codex (sem ela, perguntas de agora ficavam sem resposta)
+    let resto = resto.replacen("exec ", &format!("--search exec {modelo}"), 1);
+    // o modo agente: o Codex pode agir no PC (sem a caixa de areia só de leitura)
+    let resto = if ag { resto.replace("--sandbox read-only", "--sandbox danger-full-access") } else { resto };
+    let c = format!("{exe_q} {resto}");
+    if c.starts_with('"') { format!("\"{c}\"") } else { c }
+}
 pub fn acha_codex() -> Option<String> {
     let mut do_app: Vec<std::path::PathBuf> = std::fs::read_dir(r"C:\Program Files\WindowsApps")
         .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("OpenAI.Codex_"))).collect())
@@ -131,9 +156,8 @@ pub fn acha_codex() -> Option<String> {
     if let Some(p) = do_app.iter().rev().map(|d| d.join("app").join("resources").join("codex.exe")).find(|p| p.is_file()) {
         return Some(p.to_string_lossy().into_owned());
     }
-    let no_path = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).any(|d| ["codex.exe", "codex.cmd", "codex.bat"].iter().any(|n| d.join(n).is_file()))).unwrap_or(false);
-    if no_path {
-        return Some("codex".into());
+    if let Some(p) = std::env::var_os("PATH").and_then(|p| acha_codex_em_path(&p)) {
+        return Some(p);
     }
     let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from)?;
     let candidatos = [home.join("AppData").join("Roaming").join("npm").join("codex.cmd"), home.join(".codex").join(".sandbox-bin").join("codex.exe")];
@@ -194,15 +218,8 @@ fn comando_cli_modelo(pv: &sr::Provedor, outro: Option<&str>, ag: bool) -> Strin
     let seguro = !m.is_empty() && m.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'));
     if let Some(resto) = pv.caminho.strip_prefix("codex ") {
         let exe = acha_codex().unwrap_or_else(|| "codex".into());
-        // com espaço no caminho, o cmd /c precisa das aspas de fora
-        let exe_q = if exe.contains(' ') { format!("\"{exe}\"") } else { exe };
         let modelo = if seguro && !m.starts_with("claude") && !matches!(m.as_str(), "opus" | "sonnet" | "haiku" | "fable") { format!("-m {m} ") } else { String::new() };
-        // --search: a busca na web do Codex (sem ela, perguntas de agora ficavam sem resposta)
-        let resto = resto.replacen("exec ", &format!("--search exec {modelo}"), 1);
-        // o modo agente: o Codex pode agir no PC (sem a caixa de areia só de leitura)
-        let resto = if ag { resto.replace("--sandbox read-only", "--sandbox danger-full-access") } else { resto };
-        let c = format!("{exe_q} {resto}");
-        return if c.starts_with('"') { format!("\"{c}\"") } else { c };
+        return formata_cmd_codex(&exe, resto, &modelo, ag);
     }
     if pv.caminho.starts_with("claude ") {
         // 02/12/2026: no modo -p o Claude Code pede permissão para a busca na web e, sem ninguém para dizer sim, respondia
@@ -1554,3 +1571,41 @@ pub fn pergunta_ilha(sistema: &str, q: &str) -> (String, bool) {
 include!("siri_claude_aberto.rs");
 include!("siri_agente_api.rs");
 include!("siri_orbe.rs");
+
+#[cfg(test)]
+mod codex_path_tests {
+    use super::*;
+
+    #[test]
+    fn acha_codex_em_path_returns_full_path_and_prefers_exe() {
+        let base = std::env::temp_dir().join(format!("wacos-codex-test-{}", std::process::id()));
+        let empty = base.join("empty");
+        let bin = base.join("bin with space");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let cmd_p = bin.join("codex.cmd");
+        std::fs::write(&cmd_p, b"@echo off\r\n").unwrap();
+        let joined = std::env::join_paths([base.join("missing"), empty.clone(), bin.clone()]).unwrap();
+        assert_eq!(acha_codex_em_path(&joined), Some(cmd_p.to_string_lossy().into_owned()));
+
+        let exe_p = bin.join("codex.exe");
+        std::fs::write(&exe_p, b"").unwrap();
+        assert_eq!(acha_codex_em_path(&joined), Some(exe_p.to_string_lossy().into_owned()));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn formata_cmd_codex_quotes_spaces_and_keeps_read_only() {
+        let resto = "exec --skip-git-repo-check --sandbox read-only --color never --output-last-message ultima.txt -";
+        let cmd = formata_cmd_codex(r"C:\Program Files\Codex\codex.exe", resto, "-m gpt-5 ", false);
+        assert_eq!(
+            cmd,
+            "\"\"C:\\Program Files\\Codex\\codex.exe\" --search exec -m gpt-5 --skip-git-repo-check --sandbox read-only --color never --output-last-message ultima.txt -\""
+        );
+        let plain = formata_cmd_codex(r"C:\bin\codex.exe", resto, "", false);
+        assert!(plain.starts_with(r"C:\bin\codex.exe --search exec --skip-git-repo-check"));
+        assert!(plain.contains("--sandbox read-only"));
+    }
+}

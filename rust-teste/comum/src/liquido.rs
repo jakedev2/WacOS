@@ -1449,7 +1449,10 @@ pub fn instancia(g: &Vidro, s: f32, o: V2) -> Option<Inst> {
     inst.lente = [refraction * s, depth * s, m.outer_refraction * k * presence * s, m.outer_depth * k * s];
     inst.disp = [m.dispersion, blur * s * presence.sqrt(), lerp(1.0, m.magnify, presence), presence];
     inst.face = [lo, hi, m.saturation, g.light_bend];
-    inst.aro = [(m.rim * lerp(1.0, 0.72, d)).min(1.0), m.rim_width * s.max(1.0), (m.dark_edge + hc).min(0.9), m.light_spill * presence];
+    // vidro_contorno (GitHub #3): a força do aro, como nos outros desenhos do vidro; 100 % = o original. Abaixo disso a linha
+    // escura some junto: sem o aro por cima, ela virava um contorno escuro no modo claro
+    let fio = crate::vidro::contorno();
+    inst.aro = [(m.rim * lerp(1.0, 0.72, d)).min(1.0) * fio, m.rim_width * s.max(1.0), (m.dark_edge * fio.min(1.0) + hc).min(0.9), m.light_spill * presence];
     inst.luz = [m.inner_glow * lerp(1.0, 0.6, d), m.inner_shadow, g.brightness, m.rim_base];
     let oc = px(c.x, c.y);
     inst.pinch = [m.pinch * k * presence * s, m.pinch_width * k * s, oc[0], oc[1]];
@@ -1477,9 +1480,11 @@ fn deslizador(s: f32, claro: f32, meio: f32, tingido: f32) -> f32 {
 /// border. From the macOS 26.6 measurements of spacedouut/liquid-glass: the blur that grows with the short side.
 /// Returns false for a glass that is not a surface (a plain blur, the tab labels), which stays as it was.
 fn receita(inst: &mut Inst, m: &Material, d: f32, lado: f32, solid: f32, presence: f32, s: f32) -> bool {
-    if m.rim <= 0.0 || m.sideways > 0.0 || m.refraction <= 0.0 {
+    if m.sideways > 0.0 || m.refraction <= 0.0 {
         return false;
     }
+    // the border and the glint follow "vidro_contorno", and a glass with no edge (the menu bar) has neither
+    let fio = if m.rim > 0.0 { crate::vidro::contorno() } else { 0.0 };
     let meia = lado * 0.5;
     // the thumb that turns into a lens while held: Apple's loupe, with no wash
     let lente = m.glass_tint_response <= 0.0;
@@ -1518,8 +1523,8 @@ fn receita(inst: &mut Inst, m: &Material, d: f32, lado: f32, solid: f32, presenc
     let croma = lerp(deslizador(frost, 1.17, 0.982, 0.751), if lente { 1.0 } else { 1.057 }, limpo) * fosco;
     inst.maca = [1.0, lente as u32 as f32, lift, croma];
     let hc = if aumentar_contraste() { 0.4 } else { 0.0 };
-    inst.cara = [e, t, (lerp(lerp(0.43, 0.88, d), 0.36, claro) + hc).min(1.0), lerp(lerp(0.77, 1.0, d), 1.0, claro) * (1.0 - hc)];
-    inst.brio = [0.252 * if lente { 0.9 } else { 1.0 }, lerp(0.036, 0.0, claro), claro, 0.0];
+    inst.cara = [e, t, ((lerp(lerp(0.43, 0.88, d), 0.36, claro) + hc) * fio).min(1.0), lerp(lerp(0.77, 1.0, d), 1.0, claro) * (1.0 - hc)];
+    inst.brio = [0.252 * fio * if lente { 0.9 } else { 1.0 }, lerp(0.036, 0.0, claro), claro, 0.0];
     // dark glass casts a weaker shadow
     inst.sombra[0] *= lerp(1.0, 0.6, d);
     true
@@ -1689,6 +1694,36 @@ mod tests {
         let s2 = v.sombra_que_cabe(rf(-meio, -meio, 200.0 + meio, 100.0 + meio));
         assert!(s2.material.shadow > 0.0 && s2.material.shadow < m.shadow);
         assert!(s2.material.shadow_radius * 2.0 + s2.material.shadow_y.abs() <= meio + 1e-3);
+    }
+
+    /// the menu bar has no edge: same Apple face, without the border and the glint
+    #[test]
+    fn apple_glass_without_an_edge() {
+        let faz = |m: Material| {
+            let mut i = Inst::default();
+            assert!(receita(&mut i, &m, 1.0, 37.0, 0.0, 1.0, 1.0));
+            i
+        };
+        let com = faz(Material::REGULAR);
+        let sem = faz(Material { rim: 0.0, rim_base: 0.0, ..Material::REGULAR });
+        assert!(com.cara[2] > 0.0 && com.brio[0] > 0.0);
+        assert_eq!((sem.cara[2], sem.brio[0]), (0.0, 0.0));
+        assert_eq!((sem.cara[0], sem.cara[1], sem.disp[1], sem.maca), (com.cara[0], com.cara[1], com.disp[1], com.maca));
+    }
+    #[test]
+    fn contorno_do_vidro_muda_o_aro() {
+        let v = Vidro::new(RectF { left: 0.0, top: 0.0, right: 200.0, bottom: 100.0 }, Corner::Radius(20.0), Material::THICK);
+        let aro = |c: &str| {
+            crate::vidro::set_contorno(c);
+            instancia(&v, 1.0, V2::ZERO).unwrap().aro
+        };
+        let (nada, normal, forte) = (aro("0"), aro("100"), aro("200"));
+        crate::vidro::set_contorno("100");
+        assert_eq!(nada[0], 0.0);
+        assert_eq!(normal[0], Material::THICK.rim.min(1.0)); // 100 % = o desenho original
+        assert_eq!(forte[0], normal[0] * 2.0);
+        assert!(nada[2] < normal[2]); // a linha escura some com o aro
+        assert_eq!(forte[1..], normal[1..]);
     }
 
     #[test]

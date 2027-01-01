@@ -654,7 +654,23 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
                 LRESULT(0)
             }
             WM_NCDESTROY => {
-                // a faixa filha já foi destruída junto; os objetos de desenho dela e as miniaturas, não
+                // a faixa filha já foi destruída junto; a faixa solta (popup) ainda pode estar viva com GWLP_USERDATA = ip
+                if !i.overlay.0.is_null() {
+                    comum::util::set_wlp(i.overlay, GWLP_USERDATA, 0);
+                    for tid in [1usize, 7, 9, 11, 12, 13] {
+                        let _ = KillTimer(i.overlay, tid);
+                    }
+                    if !i.filho && IsWindow(i.overlay).as_bool() {
+                        let _ = DestroyWindow(i.overlay);
+                    }
+                    i.overlay = HWND::default();
+                }
+                if !i.minis.0.is_null() {
+                    if IsWindow(i.minis).as_bool() {
+                        let _ = DestroyWindow(i.minis);
+                    }
+                    i.minis = HWND::default();
+                }
                 if i.filho {
                     dc_soltar(i);
                 }
@@ -987,11 +1003,12 @@ fn somente_entradas_da_folha_de_impressao() {
 /// todos os itens de cima do menu têm texto (o "ícone" do documento das janelas MDI maximizadas, só imagem, conta)
 unsafe fn menu_com_texto(m: HMENU) -> bool {
     let n = GetMenuItemCount(m);
+    let mut tem_titulo = false;
     for k in 0..n.max(0) {
         let mut buf = [0u16; 128];
         let mut mi = MENUITEMINFOW { cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_FTYPE | MIIM_STRING | MIIM_BITMAP, dwTypeData: PWSTR(buf.as_mut_ptr()), cch: 127, ..Default::default() };
         if GetMenuItemInfoW(m, k as u32, true, &mut mi).is_err() {
-            continue;
+            return false;
         }
         if mi.fType.0 & MFT_SEPARATOR.0 != 0 || ((mi.fType.0 & MFT_BITMAP.0 != 0 || !mi.hbmpItem.0.is_null()) && mi.fType.0 & MFT_OWNERDRAW.0 == 0) {
             continue;
@@ -999,8 +1016,9 @@ unsafe fn menu_com_texto(m: HMENU) -> bool {
         if mi.fType.0 & MFT_OWNERDRAW.0 != 0 || buf[0] == 0 {
             return false;
         }
+        tem_titulo = true;
     }
-    true
+    tem_titulo
 }
 pub unsafe fn detach(h: HWND, ip: *mut Info) {
     let i = &mut *ip;
@@ -1028,6 +1046,7 @@ pub unsafe fn detach(h: HWND, ip: *mut Info) {
     }
     for x in [&mut i.overlay, &mut i.minis] {
         if !x.0.is_null() {
+            comum::util::set_wlp(*x, GWLP_USERDATA, 0);
             let _ = DestroyWindow(*x);
             *x = HWND::default();
         }

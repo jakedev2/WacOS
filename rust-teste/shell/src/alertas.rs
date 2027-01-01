@@ -271,6 +271,10 @@ fn alert_r() -> f32 {
         S_RAIO
     }
 }
+fn tahoe_panel_h(title_h: f32, info_h: f32, ex: f32, nb: f32) -> f32 {
+    let info = if info_h > 0.0 { 6.0 + info_h } else { 0.0 };
+    T_TOP + T_ICON + 12.0 + title_h + info + 18.0 + ex + nb * T_BTN + (nb - 1.0) * T_GAP + T_BM
+}
 fn panel_h() -> f32 {
     let st = g();
     let info = |gap: f32| if st.info_h > 0.0 { gap + st.info_h } else { 0.0 };
@@ -294,7 +298,7 @@ fn panel_h() -> f32 {
         return G_IY + G_ICON + 19.0 + st.title_h + info(10.0) + 17.0 + ex + rows * G_BTN + (rows - 1.0) * G_GAP + G_BM;
     }
     if tahoe() {
-        return T_TOP + T_ICON + 12.0 + st.title_h + info(6.0) + 18.0 + ex + nb * T_BTN + (nb - 1.0) * T_GAP + T_BM;
+        return tahoe_panel_h(st.title_h, st.info_h, ex, nb);
     }
     let _ = info;
     let rows = if empilhado() {
@@ -1041,6 +1045,11 @@ pub fn sombra(slot: &mut HWND, abaixo: HWND, x: i32, y: i32, w_: i32, h: i32, k:
 }
 #[allow(clippy::too_many_arguments)]
 pub fn sombra_com(slot: &mut HWND, abaixo: HWND, x: i32, y: i32, w_: i32, h: i32, k: f32, radius: f32, alfa: f32) {
+    sombra_params(slot, abaixo, x, y, w_, h, k, radius, 22.0, 12.0, 70.0, alfa);
+}
+/// sombra com alcance personalizado (em pt: `sigma_pt`, `dy_pt`, margem `m_pt`)
+#[allow(clippy::too_many_arguments)]
+pub fn sombra_params(slot: &mut HWND, abaixo: HWND, x: i32, y: i32, w_: i32, h: i32, k: f32, radius: f32, sigma_pt: f32, dy_pt: f32, m_pt: f32, alfa: f32) {
     unsafe {
         if slot.0.is_null() {
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(def_proc), hInstance: shell::inst(), lpszClassName: w!("ShellAlertaSombra"), ..Default::default() });
@@ -1052,12 +1061,12 @@ pub fn sombra_com(slot: &mut HWND, abaixo: HWND, x: i32, y: i32, w_: i32, h: i32
         if slot.0.is_null() {
             return;
         }
-        let (sigma, dy, amount, r) = (22.0 * k, 12.0 * k, if ui::dark() { 0.55 } else { 0.30 }, radius * k);
-        let m = (70.0 * k) as i32;
+        let (sigma, dy, amount, r) = (sigma_pt * k, dy_pt * k, if ui::dark() { 0.55 } else { 0.30 }, radius * k);
+        let m = (m_pt * k) as i32;
         // o mesmo tamanho da última vez: só muda o lugar e a opacidade (o desenho pixel a pixel custava milissegundos
         // antes do 1º quadro)
-        static FEITAS: Global<Vec<(isize, [i32; 5])>> = Global::new(Vec::new());
-        let chave = [w_, h, (k * 1000.0) as i32, (radius * 100.0) as i32, ui::dark() as i32];
+        static FEITAS: Global<Vec<(isize, [i32; 8])>> = Global::new(Vec::new());
+        let chave = [w_, h, (k * 1000.0) as i32, (radius * 100.0) as i32, ui::dark() as i32, (sigma_pt * 10.0) as i32, (dy_pt * 10.0) as i32, (m_pt * 10.0) as i32];
         let feitas = FEITAS.get();
         if feitas.iter().any(|x| x.0 == slot.0 as isize && x.1 == chave) {
             let pos = POINT { x: x - m, y: y - m };
@@ -2370,17 +2379,23 @@ fn show_em(mut cx: i32, mut cy: i32, animar: bool) {
         }
     }
 }
-/// pergunta do próprio Shell (Esvaziar Lixeira do Dock, Desligar...): o mesmo alerta, no meio da tela
-pub fn confirm(titulo: &str, texto: &str, botao: &str, ok: Box<dyn FnOnce()>, icone: &str) {
-    let st = g();
-    if !st.target.0.is_null() || st.on_choice.is_some() || st.on_resp.is_some() {
-        return; // já tem um alerta aberto
-    }
+fn preparar_confirm(st: &mut S, titulo: &str, texto: &str, botao: &str, ok: Box<dyn FnOnce()>, single: bool) {
     st.title = titulo.into();
     st.info = texto.into();
     st.yes = botao.into();
     st.no = tr("Cancelar");
+    st.id_third = 0;
+    st.third.clear();
+    st.mais.clear();
+    st.single = single;
     st.on_yes = Some(ok);
+}
+fn confirm_com(titulo: &str, texto: &str, botao: &str, ok: Box<dyn FnOnce()>, icone: &str, single: bool) {
+    let st = g();
+    if !st.target.0.is_null() || st.on_choice.is_some() || st.on_resp.is_some() {
+        return; // já tem um alerta aberto
+    }
+    preparar_confirm(st, titulo, texto, botao, ok, single);
     set_icon(icone);
     let mut c = POINT::default();
     let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -2390,6 +2405,10 @@ pub fn confirm(titulo: &str, texto: &str, botao: &str, ok: Box<dyn FnOnce()>, ic
     }
     show((mi.rcWork.left + mi.rcWork.right) / 2, mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top) / 3);
     g().target = HWND::default();
+}
+/// pergunta do próprio Shell (Esvaziar Lixeira do Dock, Desligar...): o mesmo alerta, no meio da tela
+pub fn confirm(titulo: &str, texto: &str, botao: &str, ok: Box<dyn FnOnce()>, icone: &str) {
+    confirm_com(titulo, texto, botao, ok, icone, false);
 }
 /// pergunta do próprio Shell com três respostas (o conflito de cópia: Substituir, Ignorar, Parar; o Desligar do
 /// Windows: Desligar, Reiniciar, Cancelar). `f` recebe 1 (`sim`, o botão azul), 2 (`terceiro`) ou 0 (`nao`, Esc).
@@ -2469,9 +2488,7 @@ fn passa_contagem() {
 }
 /// aviso do próprio Shell com um botão só (o "Sobre" dos apps do WacOS, issue #548): fecha no OK, Esc ou Enter
 pub fn informar(titulo: &str, texto: &str, icone: &str) {
-    confirm(titulo, texto, &tr("OK"), Box::new(|| {}), icone);
-    g().single = true;
-    paint();
+    confirm_com(titulo, texto, &tr("OK"), Box::new(|| {}), icone, true);
 }
 fn is_delete_dialog(h: HWND) -> bool {
     if class_of(h) != "#32770" {
@@ -3065,4 +3082,36 @@ pub fn foto_de(tela_w: f32, tela_h: f32, qual: &str) {
     let k = ui::foto_scale();
     st.s.foto_pos = ((tela_w - aw()) / 2.0 * k, (tela_h / 3.0 - panel_h() / 2.0) * k);
     paint();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn informar_configura_um_botao_antes_de_medir_e_encolhe_altura() {
+        let mut st = S {
+            hover: -1,
+            press: -1,
+            focus: 1,
+            btn: [rf(0.0, 0.0, 0.0, 0.0); MAX_BTN],
+            id_third: 7,
+            third: "Extra".into(),
+            mais: vec!["Mais".into()],
+            ..Default::default()
+        };
+        preparar_confirm(&mut st, "OpenCode", "Version 1.0", "OK", Box::new(|| {}), true);
+        assert!(st.single);
+        assert_eq!(st.id_third, 0);
+        assert!(st.third.is_empty());
+        assert!(st.mais.is_empty());
+
+        preparar_confirm(&mut st, "Restart", "", "Restart", Box::new(|| {}), false);
+        assert!(!st.single);
+
+        let h1 = tahoe_panel_h(18.0, 16.0, 0.0, 1.0);
+        let h2 = tahoe_panel_h(18.0, 16.0, 0.0, 2.0);
+        assert!(h1 < h2);
+        assert!((h2 - h1 - (T_BTN + T_GAP)).abs() < 1e-4);
+    }
 }

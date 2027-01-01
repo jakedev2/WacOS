@@ -726,15 +726,17 @@ fn index_file() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join("Shell\\indice.db")
 }
 fn load(ix: &mut Option<Arc<Ix>>) -> bool {
-    let f = index_file();
-    let Ok(md) = std::fs::metadata(&f) else { return ix.is_some() };
+    load_from(ix, &index_file())
+}
+fn load_from(ix: &mut Option<Arc<Ix>>, f: &std::path::Path) -> bool {
+    let Ok(md) = std::fs::metadata(f) else { return ix.is_some() };
     let mt = md.modified().unwrap_or(std::time::UNIX_EPOCH);
     if let Some(i) = ix {
         if i.loaded == mt {
             return true;
         }
     }
-    let Ok(b) = std::fs::read(&f) else { return ix.is_some() };
+    let Ok(b) = std::fs::read(f) else { return ix.is_some() };
     if b.len() < 24 {
         return ix.is_some();
     }
@@ -754,13 +756,45 @@ fn load(ix: &mut Option<Arc<Ix>>) -> bool {
     let mut nodes = Vec::with_capacity(n as usize);
     for i in 0..n as usize {
         let o = 24 + i * ns;
-        nodes.push(Node { parent: u32_(o), name: u32_(o + 4), len: u16::from_le_bytes([b[o + 8], b[o + 9]]), dir: u16::from_le_bytes([b[o + 10], b[o + 11]]), mtime: u64_(o + 16) });
+        let node = Node { parent: u32_(o), name: u32_(o + 4), len: u16::from_le_bytes([b[o + 8], b[o + 9]]), dir: u16::from_le_bytes([b[o + 10], b[o + 11]]), mtime: u64_(o + 16) };
+        // Como no Shell, valide os nomes antes de publicar o índice para a busca.
+        if u64::from(node.name) + u64::from(node.len) > c {
+            return ix.is_some();
+        }
+        nodes.push(node);
+    }
+    if !caminhos_validos(&nodes) {
+        return ix.is_some();
     }
     let base = 24 + n as usize * ns;
     let names: Vec<u16> = b[base..base + c as usize * 2].chunks_exact(2).map(|x| u16::from_le_bytes([x[0], x[1]])).collect();
     *ix = Some(Arc::new(Ix { nodes, names, loaded: mt }));
     true
 }
+// Mesmo contrato de shell/src/indice.rs::valid_nodes. Cada pai vem antes do filho,
+// inclusive em entradas removidas. Um ciclo faria path_of repetir nomes até o tamanho do índice.
+fn caminhos_validos(nodes: &[Node]) -> bool {
+    let mut tamanhos = Vec::<u16>::new();
+    if tamanhos.try_reserve_exact(nodes.len()).is_err() {
+        return false;
+    }
+    for n in nodes {
+        let prefixo = if n.parent == u32::MAX {
+            0
+        } else if let Some(&pai) = tamanhos.get(n.parent as usize) {
+            pai as usize + 1
+        } else {
+            return false;
+        };
+        let total = prefixo + n.len as usize;
+        if total > 32767 {
+            return false;
+        }
+        tamanhos.push(total as u16);
+    }
+    true
+}
+
 fn fold(c: u16) -> u16 {
     const FROM: &str = "áàâãäéèêëíìîïóòôõöúùûüçñ";
     const TO: &str = "aaaaaeeeeiiiiooooouuuucn";
@@ -799,6 +833,17 @@ fn path_of(ix: &Ix, id: u32) -> String {
 #[cfg(test)]
 mod path_of_tests {
     use super::*;
+    #[test]
+    fn valida_pais_e_limite_do_caminho() {
+        let no = |parent, len| Node { parent, name: 0, len, dir: 1, mtime: 0 };
+        let raiz = no(u32::MAX, 2);
+        assert!(caminhos_validos(&[raiz, no(0, 32764), no(0, 0), raiz]));
+        assert!(!caminhos_validos(&[raiz, no(0, 32765)]));
+        assert!(!caminhos_validos(&[raiz, no(1, 0)]));
+        assert!(!caminhos_validos(&[no(1, 1), no(0, 1)]));
+        assert!(!caminhos_validos(&[raiz, no(42, 1)]));
+    }
+
     #[test]
     fn path_of_handles_cycles_and_oob_names() {
         let ix = Ix {
@@ -1052,4 +1097,41 @@ pub fn recentes(fora_do_perfil: &[String], max: usize) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod index_reload_tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_names_keep_the_last_good_index() {
+        let path = std::env::temp_dir().join(format!("wacos-index-{}-test.db", std::process::id()));
+        let snapshot = |len: u16| {
+            let mut bytes = b"INDX".to_vec();
+            bytes.extend(2u32.to_le_bytes());
+            bytes.extend(1u64.to_le_bytes());
+            bytes.extend(2u64.to_le_bytes());
+            bytes.extend(u32::MAX.to_le_bytes());
+            bytes.extend(0u32.to_le_bytes());
+            bytes.extend(len.to_le_bytes());
+            bytes.extend(1u16.to_le_bytes());
+            bytes.resize(24 + std::mem::size_of::<Node>(), 0);
+            bytes.extend([b'C', 0, b':', 0]);
+            bytes
+        };
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        std::fs::write(&path, snapshot(2)).unwrap();
+        let mut ix = None;
+        assert!(load_from(&mut ix, &path));
+        assert_eq!(path_of(ix.as_ref().unwrap(), 0), "C:");
+        Arc::get_mut(ix.as_mut().unwrap()).unwrap().loaded = std::time::UNIX_EPOCH;
+        let previous = ix.clone().unwrap();
+        std::fs::write(&path, snapshot(3)).unwrap();
+        let retained = load_from(&mut ix, &path);
+        let mut cold = None;
+        let accepted = load_from(&mut cold, &path);
+        std::fs::remove_file(path).unwrap();
+        assert!(retained && Arc::ptr_eq(&previous, ix.as_ref().unwrap()));
+        assert!(!accepted && cold.is_none());
+    }
 }

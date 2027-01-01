@@ -283,13 +283,24 @@ fn escolhe_na_arvore(dlg: HWND, path: &str) -> bool {
 fn folder_edit(dlg: HWND) -> HWND {
     dlg_item(dlg, 0x3744)
 }
+fn pick_folders_shape(plain_name_edit: bool, has_combo_name: bool, has_types: bool, has_float_name: bool) -> bool {
+    plain_name_edit && !has_combo_name && !has_types && !has_float_name
+}
+fn is_pick_folders(dlg: HWND) -> bool {
+    let e = dlg_item(dlg, 1152);
+    let plain = !e.0.is_null() && class_of(e) == "Edit" && has_child_class(dlg, "DirectUIHWND");
+    plain && pick_folders_shape(plain, !item(dlg, 1148).0.is_null(), !type_combo(dlg).0.is_null(), !float_combos(dlg).0 .0.is_null())
+}
+fn folder_only(dlg: HWND) -> bool {
+    is_pick_folders(dlg) || (name_edit(dlg).0.is_null() && (!folder_edit(dlg).0.is_null() || is_browse(dlg)))
+}
 /// o modo já dá para saber (o read não devolveria None)? Sem mensagens para o programa: o texto do OK pelo
 /// GetWindowText, que não espera a thread dele
 fn modo_pronto(dlg: HWND) -> bool {
     let mut t = [0u16; 64];
     let n = unsafe { GetWindowTextW(dlg_item(dlg, IDOK_), &mut t) };
     let ok = String::from_utf16_lossy(&t[..n.max(0) as usize]).to_lowercase();
-    initial_mode(&ok, !type_combo(dlg).0.is_null(), name_edit(dlg).0.is_null() && (!folder_edit(dlg).0.is_null() || is_browse(dlg))).is_some()
+    initial_mode(&ok, !type_combo(dlg).0.is_null(), folder_only(dlg)).is_some()
 }
 /// ms desde que a janela nasceu (None: nasceu antes do Shell ou sem o evento)
 fn idade(k: isize) -> Option<u32> {
@@ -545,11 +556,21 @@ fn missing_types_do_not_turn_open_into_a_folder_picker() {
     assert_eq!(initial_mode("сохранить", false, false), Some(1));
 }
 
+#[test]
+fn folder_picker_with_a_save_label_stays_a_folder_picker() {
+    assert!(pick_folders_shape(true, false, false, false));
+    assert_eq!(initial_mode("save", false, pick_folders_shape(true, false, false, false)), Some(2));
+    assert!(!pick_folders_shape(false, false, false, true));
+    assert_eq!(initial_mode("&save", false, pick_folders_shape(false, false, false, true)), Some(1));
+    assert!(!pick_folders_shape(true, false, true, false));
+    assert!(!pick_folders_shape(true, true, false, false));
+}
+
 fn read(dlg: HWND) -> Option<Request> {
     let ok = text(dlg_item(dlg, IDOK_)).to_lowercase();
     let combo = type_combo(dlg);
     let ne = name_edit(dlg);
-    let mode = initial_mode(&ok, !combo.0.is_null(), ne.0.is_null() && (!folder_edit(dlg).0.is_null() || is_browse(dlg)))?;
+    let mode = initial_mode(&ok, !combo.0.is_null(), folder_only(dlg))?;
     let mut r = Request { dlg: hk(dlg), tid: 0, owner: hk(unsafe { GetWindow(dlg, GW_OWNER).unwrap_or_default() }), mode, types: Vec::new(), ty: 0, name: String::new(), folder: String::new() };
     if !combo.0.is_null() {
         // "Imagens (*.png;*.jpg)" → descrição + padrões; com tempo-limite (o combo é do programa que pediu a janela)
@@ -670,6 +691,49 @@ fn navigate_original_dir(dlg: HWND, edit: HWND, dir: &str) -> bool {
     log!("  original na pasta escolhida: {} (está em '{}')", if ja_nela { "sim" } else { "não (vai o caminho inteiro)" }, current_folder(dlg, None));
     ja_nela
 }
+/// Escolhe o item do tipo na própria combo pela automação: é o caminho do usuário, e é o que muda o índice do tipo
+/// que o programa lê quando a caixa fecha (nas janelas novas o índice vive no modelo da caixa, e um CB_SETCURSEL com
+/// o aviso WM_COMMAND não o alcança - Word e CorelDRAW salvavam no formato de sempre, issue #975). Falso quando a
+/// caixa não expõe os itens; aí fica só o caminho de antes.
+fn escolhe_tipo_pela_automacao(combo: HWND, ty: i32) -> bool {
+    if ty < 0 {
+        return false;
+    }
+    unsafe {
+        let co = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let mut ok = false;
+        if let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) {
+            if let Ok(el) = uia.ElementFromHandle(combo) {
+                if let Ok(tudo) = uia.CreateTrueCondition() {
+                    for tentativa in 0..2 {
+                        if let Ok(itens) = el.FindAll(TreeScope_Children, &tudo) {
+                            if let Ok(item) = itens.GetElement(ty) {
+                                if let Ok(sp) = item.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
+                                    ok = sp.Select().is_ok();
+                                }
+                            }
+                        }
+                        if ok {
+                            break;
+                        }
+                        // combo fechada e sem os itens na árvore: abre (o que o usuário faz), escolhe e fecha de novo
+                        let Ok(ec) = el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) else { break };
+                        if tentativa == 0 {
+                            let _ = ec.Expand();
+                            std::thread::sleep(Duration::from_millis(30));
+                        } else {
+                            let _ = ec.Collapse();
+                        }
+                    }
+                }
+            }
+        }
+        if co.is_ok() {
+            CoUninitialize();
+        }
+        ok
+    }
+}
 fn finish(r: &Request, paths: &[String], ty: i32) {
     let dlg = hw(r.dlg);
     unsafe {
@@ -735,6 +799,10 @@ fn finish(r: &Request, paths: &[String], ty: i32) {
             let raw_id = GetDlgCtrlID(combo) as usize & 0xFFFF;
             let id = if raw_id == 0 && target == dlg { 1136 } else { raw_id };
             let _ = SendMessageTimeoutW(target, WM_COMMAND, WPARAM(id | ((CBN_SELCHANGE as usize) << 16)), LPARAM(combo.0 as isize), SMTO_NORMAL, 3000, None);
+            // e o tipo é escolhido na própria combo pela automação, como quando é o usuário: nas janelas novas (Word,
+            // CorelDRAW) o índice do tipo vive no modelo da caixa, e o CB_SETCURSEL com o aviso não o muda; o programa
+            // lia o tipo de antes e salvava no formato de sempre (issue #975)
+            let _ = escolhe_tipo_pela_automacao(combo, ty);
         }
     }
     let mut edit = name_edit(dlg);
@@ -827,17 +895,27 @@ fn finish(r: &Request, paths: &[String], ty: i32) {
 
 fn confirm_original(r: &Request, paths: &[String], edit: HWND) {
     let dlg = hw(r.dlg);
+    // Um diálogo minimizado pode ignorar o OK. Restaure-o ainda sob o véu, antes do comando.
+    unsafe {
+        if IsIconic(dlg).as_bool() {
+            let _ = SendMessageTimeoutW(dlg, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0), SMTO_ABORTIFHUNG, 1000, None);
+        }
+    }
     post_ok(dlg);
     // a original (fora da tela) pode abrir uma pergunta depois do OK ("já existe, substituir?"): caixas de mensagem viram
     // o alerta do Mac; qualquer outra vem para o meio da tela, à frente (Firefox, issue #8)
     let mut reenviou = false;
-    for i in 0..60 {
-        if !unsafe { IsWindow(dlg).as_bool() } {
+    let mut ultimo_aviso = HWND::default();
+    let mut i = 0;
+    while i < 60 {
+        if STOPPING.load(Ordering::SeqCst) || !unsafe { IsWindow(dlg).as_bool() } {
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
         let pop = unsafe { GetWindow(dlg, GW_ENABLEDPOPUP).unwrap_or_default() };
-        if pop.0.is_null() || pop == dlg {
+        if pop.0.is_null() || pop == dlg || !unsafe { IsWindowVisible(pop).as_bool() } {
+            i += 1;
+            ultimo_aviso = HWND::default();
             // escolher pasta (VS Code "Abrir Pasta", issue #8): já dentro da pasta escolhida, campo vazio + OK escolhe a
             // pasta atual; só depois de ela estar MESMO lá (issue #15)
             if r.mode == 2 && !reenviou && i >= 4 && responde(dlg, 5000) && (same_folder(&current_folder(dlg, None), &paths[0]) || i >= 50) {
@@ -850,9 +928,16 @@ fn confirm_original(r: &Request, paths: &[String], edit: HWND) {
             }
             continue;
         }
+        // Uma pergunta pode ser recusada, deixando o diálogo original aberto. Continue
+        // acompanhando até ela fechar, sem reenviar o OK nem roubar o foco a cada volta.
+        i = 0;
+        if pop == ultimo_aviso {
+            continue;
+        }
+        ultimo_aviso = pop;
         if class_of(pop) == "#32770" && shell::setting("alertas_mac", "1") != "0" {
             log!("  a original perguntou algo: vai para o alerta do Mac");
-            return;
+            continue;
         }
         unsafe {
             let mut pr = RECT::default();
@@ -867,7 +952,6 @@ fn confirm_original(r: &Request, paths: &[String], edit: HWND) {
             let _ = SetForegroundWindow(pop);
         }
         log!("  aviso da original trazido para a tela");
-        return;
     }
     if STOPPING.load(Ordering::SeqCst) {
         return;
@@ -878,6 +962,9 @@ fn confirm_original(r: &Request, paths: &[String], edit: HWND) {
         if IsWindow(dlg).as_bool() {
             log!("  a original não fechou depois do OK; de volta à tela");
             mark(dlg, false);
+            if IsIconic(dlg).as_bool() {
+                let _ = SendMessageTimeoutW(dlg, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0), SMTO_ABORTIFHUNG, 1000, None);
+            }
             let _ = SetLayeredWindowAttributes(dlg, COLORREF(0), 255, LWA_ALPHA);
             let _ = SetWindowPos(dlg, HWND_TOP, x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
             let _ = SetForegroundWindow(dlg);
@@ -973,11 +1060,40 @@ fn q(s: &str) -> String {
     r.push('"');
     r
 }
+// Mesmo protocolo do Finder e de dialogo/src/lib.rs. Uma reserva travada ainda tem
+// HWND e processo válidos. Testar antes de enfileirar o pedido de Abrir/Salvar.
+unsafe fn pedir_reserva(spare: HWND, cd: &COPYDATASTRUCT) -> bool {
+    if SendMessageTimeoutW(spare, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 1000, None).0 == 0 {
+        return false;
+    }
+    SetLastError(WIN32_ERROR(0));
+    let mut ok = 0usize;
+    let sent = SendMessageTimeoutW(spare, WM_COPYDATA, WPARAM(0), LPARAM(cd as *const _ as isize), SMTO_ABORTIFHUNG, 30000, Some(&mut ok));
+    if sent.0 != 0 {
+        return ok != 0;
+    }
+    // A reserva pode ter aceitado e aberto a janela antes de responder (Ableton).
+    // Não esperar para sempre pelo processo de uma reserva ainda escondida (#1285).
+    GetLastError() == ERROR_TIMEOUT && IsWindowVisible(spare).as_bool()
+}
+
 /// atende a janela e, se a mesma thread abriu outra enquanto isso (aninhada), depois atende aquela
 fn serve(r: Request) {
     let mut proxima = Some(r);
     while let Some(r) = proxima.take() {
         proxima = serve_um(r);
+    }
+}
+fn devolver_sem_finder(dlg: HWND) {
+    let pos = shared(|s| s.orig_pos.get(&hk(dlg)).copied());
+    let (x, y) = pos.map_or((100, 100), |r| (r.left, r.top));
+    unsafe {
+        if IsWindow(dlg).as_bool() {
+            mark(dlg, false);
+            let _ = SetLayeredWindowAttributes(dlg, COLORREF(0), 255, LWA_ALPHA);
+            let _ = SetWindowPos(dlg, HWND_TOP, x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+            let _ = SetForegroundWindow(dlg);
+        }
     }
 }
 fn serve_um(mut r: Request) -> Option<Request> {
@@ -1025,15 +1141,7 @@ fn serve_um(mut r: Request) -> Option<Request> {
             let cw = wz(&cmd);
             let cd = COPYDATASTRUCT { dwData: 0x4152_5156, cbData: (cw.len() * 2) as u32, lpData: cw.as_ptr() as *mut _ }; // 'ARQV'
             if !proc_.is_invalid() {
-                // reserva ocupada (ainda se preparando): o pedido fica na fila dela; esgotar o tempo não é recusa (antes
-                // apareciam DUAS janelas de salvar no Ableton)
-                SetLastError(WIN32_ERROR(0));
-                let mut ok = 0usize;
-                let sent = SendMessageTimeoutW(spare, WM_COPYDATA, WPARAM(0), LPARAM(&cd as *const _ as isize), SMTO_ABORTIFHUNG, 3000, Some(&mut ok)).0 != 0;
-                let tarde = !sent && GetLastError() == ERROR_TIMEOUT && IsWindow(spare).as_bool();
-                if tarde {
-                    log!("  reserva do Finder demorou; o pedido segue com ela");
-                } else if !sent || ok == 0 {
+                if !pedir_reserva(spare, &cd) {
                     let _ = CloseHandle(proc_);
                     proc_ = HANDLE::default();
                 }
@@ -1048,7 +1156,8 @@ fn serve_um(mut r: Request) -> Option<Request> {
         }
         let mut via_spare = !proc_.is_invalid();
         if proc_.is_invalid() {
-            let mut c = wz(&cmd);
+            // O Finder novo também encaminha para a reserva por padrão. Não repetir a tentativa.
+            let mut c = wz(&format!("{cmd} --new-instance"));
             let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
             let mut pi = PROCESS_INFORMATION::default();
             if CreateProcessW(None, PWSTR(c.as_mut_ptr()), None, None, false, PROCESS_CREATION_FLAGS(0), None, None, &si, &mut pi).is_ok() {
@@ -1112,21 +1221,30 @@ fn serve_um(mut r: Request) -> Option<Request> {
             let mut code = 1u32;
             let _ = GetExitCodeProcess(proc_, &mut code);
             let _ = CloseHandle(proc_);
-            if code == 0 {
-                (paths, ty) = ler_resultado(&res);
+            // O Finder grava o resultado só quando a pessoa confirma: cancelar não escreve nada e o arquivo nasce vazio.
+            // Se ele cair ao fechar (Windows.Data.Pdf na saída, #1540), o código não é 0 mas o caminho escolhido está lá:
+            // vale o que está no arquivo, e o código de saída só decide quando o arquivo ficou vazio.
+            let (p, t) = ler_resultado(&res);
+            if !p.is_empty() {
+                if code != 0 {
+                    log!("  o Finder saiu com o código {} mas gravou o resultado: fica com o caminho escolhido", code);
+                }
+                (paths, ty) = (p, t);
             }
-        } else {
-            // sem Finder: devolve a janela original para a tela
-            let _ = SetWindowPos(dlg, None, 100, 100, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
-            let _ = SetLayeredWindowAttributes(dlg, COLORREF(0), 255, LWA_ALPHA);
         }
     }
     let _ = std::fs::remove_file(&res);
     if STOPPING.load(Ordering::SeqCst) {
         return None; // a original já foi devolvida à tela por stop: fica com o usuário
     }
-    finish(&r, &paths, ty);
-    log!("  {}", paths.first().map(|s| s.as_str()).unwrap_or("cancelado"));
+    if proc_.is_invalid() {
+        // Falha ao iniciar não é Cancelar. finish com a lista vazia fecharia a janela devolvida.
+        log!("  Finder indisponível; de volta ao diálogo original");
+        devolver_sem_finder(dlg);
+    } else {
+        finish(&r, &paths, ty);
+        log!("  {}", paths.first().map(|s| s.as_str()).unwrap_or("cancelado"));
+    }
     shared(|s| {
         s.busy.remove(&r.dlg);
         s.orig_pos.remove(&r.dlg);
@@ -1372,7 +1490,9 @@ unsafe extern "system" fn aberta_cb(h: HWND, l: LPARAM) -> BOOL {
     TRUE
 }
 pub fn start() {
-    if shell::setting("dialogo_por_fora", "1") != "1" {
+    if shell::setting("dialogo_por_fora", "1") != "1"
+        || !std::path::Path::new(&shell::dir()).join(comum::nomes::EXE_FINDER).is_file()
+    {
         return;
     }
     SELF_PID.store(unsafe { GetCurrentProcessId() }, Ordering::Relaxed);
@@ -1444,6 +1564,28 @@ mod dialogs_tests {
     use super::*;
 
     #[test]
+    fn unresponsive_spare_does_not_take_the_picker_request() {
+        let (ready, hwnd) = std::sync::mpsc::channel();
+        let (done, wait) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || unsafe {
+            let instance = comum::windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap();
+            let h = CreateWindowExW(
+                WINDOW_EX_STYLE::default(), w!("STATIC"), w!("Hidden spare"), WS_POPUP,
+                0, 0, 1, 1, None, None, instance, None,
+            ).unwrap();
+            ready.send(hk(h)).unwrap();
+            // Não bombeia mensagens, mas continua viva e com HWND válido.
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            DestroyWindow(h).unwrap();
+        });
+        let spare = hw(hwnd.recv().unwrap());
+        let accepted = unsafe { pedir_reserva(spare, &COPYDATASTRUCT::default()) };
+        done.send(()).unwrap();
+        thread.join().unwrap();
+        assert!(!accepted);
+    }
+
+    #[test]
     fn file_view_control_types_accept_list_datagrid_and_table() {
         assert!(is_file_view_control_type(UIA_ListControlTypeId.0));
         assert!(is_file_view_control_type(UIA_DataGridControlTypeId.0));
@@ -1451,6 +1593,27 @@ mod dialogs_tests {
         assert!(!is_file_view_control_type(UIA_ComboBoxControlTypeId.0));
         assert!(!is_file_view_control_type(UIA_TreeControlTypeId.0));
         assert!(!is_file_view_control_type(UIA_EditControlTypeId.0));
+    }
+
+    #[test]
+    fn missing_finder_leaves_native_dialog_open() {
+        unsafe {
+            let instance = comum::windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap();
+            let dlg = CreateWindowExW(
+                WS_EX_LAYERED, w!("STATIC"), w!("Save test"), WS_POPUP | WS_CAPTION,
+                -32000, -32000, 240, 180, None, None, instance, None,
+            ).unwrap();
+            SetLayeredWindowAttributes(dlg, COLORREF(0), 0, LWA_ALPHA).unwrap();
+            mark(dlg, true);
+            devolver_sem_finder(dlg);
+            let mut rect = RECT::default();
+            GetWindowRect(dlg, &mut rect).unwrap();
+            let visible = IsWindowVisible(dlg).as_bool();
+            let unmarked = GetPropW(dlg, w!("ShellDialogoPorFora")).0.is_null();
+            DestroyWindow(dlg).unwrap();
+            assert!(visible && unmarked);
+            assert_eq!((rect.left, rect.top), (100, 100));
+        }
     }
 
     #[test]
@@ -1469,11 +1632,13 @@ mod dialogs_tests {
             };
             let expected = RECT { left: 125, top: 175, right: 365, bottom: 355 };
             shared(|s| s.orig_pos.insert(request.dlg, expected));
+            let _ = ShowWindow(dlg, SW_SHOWMINNOACTIVE);
+            assert!(IsIconic(dlg).as_bool());
             // The original remains open: leave the posted OK unhandled, like a stalled app.
             confirm_original(&request, &[r"C:\Downloads\attachment.bin".into()], HWND::default());
             let mut actual = RECT::default();
             let position = GetWindowRect(dlg, &mut actual);
-            let visible = IsWindowVisible(dlg).as_bool();
+            let visible = IsWindowVisible(dlg).as_bool() && !IsIconic(dlg).as_bool();
             let unmarked = GetPropW(dlg, w!("ShellDialogoPorFora")).0.is_null();
             let mut alpha = 0;
             let opacity = GetLayeredWindowAttributes(dlg, None, Some(&mut alpha), None);

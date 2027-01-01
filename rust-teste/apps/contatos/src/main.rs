@@ -531,16 +531,20 @@ fn vesc(s: &str) -> String {
     }
     o
 }
-fn vcompany(s: &str) -> String {
-    let mut chars = s.char_indices();
-    while let Some((i, c)) = chars.next() {
-        match c {
-            '\\' => { chars.next(); }
-            ';' => return vunesc(&s[..i]),
-            _ => {}
+// Separe os componentes antes de desfazer os escapes: \; faz parte do texto.
+fn vcomponents(s: &str) -> impl Iterator<Item = &str> {
+    let mut escaped = false;
+    s.split(move |c| {
+        if escaped {
+            escaped = false;
+            return false;
         }
-    }
-    vunesc(s)
+        escaped = c == '\\';
+        c == ';'
+    })
+}
+fn vcompany(s: &str) -> String {
+    vunesc(vcomponents(s).next().unwrap_or(""))
 }
 
 #[test]
@@ -569,8 +573,18 @@ fn vquoted(s: &str) -> String {
     }
     String::from_utf8_lossy(&o).replace("\r\n", " ").replace(['\r', '\n'], " ")
 }
+// O LABEL do vCard 4 pode incluir dois-pontos dentro de aspas.
+fn vfield_separator(line: &str) -> Option<usize> {
+    let mut quoted = false;
+    line.find(|c| {
+        if c == '"' {
+            quoted = !quoted;
+        }
+        c == ':' && !quoted
+    })
+}
 fn vquoted_key(line: &str) -> bool {
-    line.split(':').next().unwrap_or("").to_uppercase().contains("QUOTED-PRINTABLE")
+    line[..vfield_separator(line).unwrap_or(line.len())].to_uppercase().contains("QUOTED-PRINTABLE")
 }
 /// the contacts of a .vcf file (without ids), whichever program wrote it
 fn parse_vcf(lines: Vec<String>) -> Vec<Contact> {
@@ -593,7 +607,7 @@ fn parse_vcf(lines: Vec<String>) -> Vec<Contact> {
     let mut cur = Contact::default();
     let mut dentro = false;
     for l in &un {
-        let Some(c) = l.find(':') else { continue };
+        let Some(c) = vfield_separator(l) else { continue };
         let key = &l[..c];
         let raw = if vquoted_key(l) { vquoted(&l[c + 1..]) } else { l[c + 1..].to_string() };
         let val = vunesc(&raw);
@@ -613,8 +627,10 @@ fn parse_vcf(lines: Vec<String>) -> Vec<Contact> {
         } else if k == "FN" {
             cur.f[F_NAME] = val;
         } else if k == "N" && cur.f[F_NAME].is_empty() {
-            let p: Vec<&str> = val.split(';').collect();
-            cur.f[F_NAME] = if p.len() < 2 { val.clone() } else { format!("{} {}", p[1], p[0]).trim().to_string() };
+            let mut parts = vcomponents(&raw).map(vunesc);
+            let family = parts.next().unwrap_or_default();
+            let given = parts.next().unwrap_or_default();
+            cur.f[F_NAME] = format!("{given} {family}").trim().to_string();
         } else if k == "ORG" {
             cur.f[F_COMPANY] = vcompany(&raw);
         } else if k == "TEL" && cur.f[F_PHONE].is_empty() {
@@ -622,7 +638,7 @@ fn parse_vcf(lines: Vec<String>) -> Vec<Contact> {
         } else if k == "EMAIL" && cur.f[F_EMAIL].is_empty() {
             cur.f[F_EMAIL] = val;
         } else if k == "ADR" && cur.f[F_ADDRESS].is_empty() {
-            let mut s_: String = val.replace(';', " ");
+            let mut s_ = vcomponents(&raw).map(vunesc).collect::<Vec<_>>().join(" ");
             while s_.contains("  ") {
                 s_ = s_.replace("  ", " ");
             }
@@ -641,6 +657,14 @@ mod vcf_tests {
 
     fn parse(t: &str) -> Vec<Contact> {
         parse_vcf(t.lines().map(str::to_string).collect())
+    }
+
+    #[test]
+    fn quoted_label_does_not_become_the_contact_address() {
+        let data = "BEGIN:VCARD\nVERSION:4.0\nFN:Li\nitem1.ADR;LABEL=\"Home: Beijing; CN\":;;Street 1;Beijing;;;CN\nitem2.TEL;TYPE=cell;VALUE=uri:tel:+1234\nEND:VCARD";
+        let cards = parse_vcf(data.lines().map(str::to_string).collect());
+        assert_eq!(cards[0].f[F_ADDRESS], "Street 1 Beijing CN");
+        assert_eq!(cards[0].f[F_PHONE], "+1234");
     }
 
     #[test]
@@ -957,4 +981,13 @@ fn main() {
     let Some(h) = create_main("ContatosJanela", &tr("Contatos"), proc_, if aq { 848 } else { 860 }, if aq { 640 } else { 600 }) else { std::process::exit(1) };
     show(h, SW_SHOWNORMAL);
     std::process::exit(run());
+}
+
+#[test]
+fn escaped_contact_components_survive_import() {
+    let address = r"Suite 2; East, C:\Office";
+    let data = format!("BEGIN:VCARD\nVERSION:3.0\nN:Li\\;Chen;Ming;;;\nADR:;;{};;;;\nEND:VCARD", vesc(address));
+    let cards = parse_vcf(data.lines().map(str::to_string).collect());
+    assert_eq!(cards[0].f[F_ADDRESS], address);
+    assert_eq!(cards[0].f[F_NAME], "Ming Li;Chen");
 }

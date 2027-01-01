@@ -119,6 +119,59 @@ struct Item {
     /// disco na mesa (GitHub #10): 0 não é disco, 1 interno, 2 externo (USB, cartão), 3 CD/DVD
     disco: u8,
 }
+const MAX_EXPLORER_RESTARTS: u8 = 3;
+const EXPLORER_RESTART_COOLDOWN_MS: u32 = 30_000;
+const EXPLORER_GONE_GRACE_MS: u32 = 2_000;
+const EXPLORER_STABLE_RESET_MS: u32 = 60_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestartDecision {
+    Wait,
+    Restart(u8),
+    GiveUpOnce,
+    GaveUp,
+}
+
+#[derive(Default)]
+struct ExplorerRestartGuard {
+    last_start: Option<u32>,
+    tries: u8,
+    gave_up_logged: bool,
+}
+
+impl ExplorerRestartGuard {
+    fn note_alive(&mut self, now: u32) {
+        if self.last_start.is_some_and(|t| now.wrapping_sub(t) >= EXPLORER_STABLE_RESET_MS) {
+            self.reset();
+        }
+    }
+
+    fn reset(&mut self) {
+        self.last_start = None;
+        self.tries = 0;
+        self.gave_up_logged = false;
+    }
+
+    fn try_restart(&mut self, now: u32, gone_at: u32) -> RestartDecision {
+        if now.wrapping_sub(gone_at) <= EXPLORER_GONE_GRACE_MS {
+            return RestartDecision::Wait;
+        }
+        if self.tries >= MAX_EXPLORER_RESTARTS {
+            if !self.gave_up_logged {
+                self.gave_up_logged = true;
+                return RestartDecision::GiveUpOnce;
+            }
+            return RestartDecision::GaveUp;
+        }
+        if self.last_start.is_some_and(|t| now.wrapping_sub(t) <= EXPLORER_RESTART_COOLDOWN_MS) {
+            return RestartDecision::Wait;
+        }
+        self.last_start = Some(now);
+        self.tries += 1;
+        RestartDecision::Restart(self.tries)
+    }
+}
+
 struct S {
     hi: HINSTANCE,
     msg_wnd: HWND,
@@ -187,7 +240,8 @@ struct S {
     wall_cache: Vec<CachedWall>,
     last_wall_check: u32,
     last_ghost_check: u32,
-    last_start: u32,
+    restart_guard: ExplorerRestartGuard,
+    last_explorer_setting: Option<String>,
     told: bool,
     tick_n: i32,
     widgets_last: Vec<RECT>,
@@ -265,7 +319,8 @@ fn s() -> &'static mut S {
         wall_cache: Vec::new(),
         last_wall_check: 0,
         last_ghost_check: 0,
-        last_start: 0,
+        restart_guard: ExplorerRestartGuard::default(),
+        last_explorer_setting: None,
         told: false,
         tick_n: 0,
         widgets_last: Vec::new(),
@@ -1674,6 +1729,11 @@ fn load_wallpapers() {
         if !initialized {
             any_first_init = true;
         }
+        unsafe {
+            if !IsWindowVisible(m.h).as_bool() {
+                let _ = SetWindowPos(m.h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+        }
         invalidate(m);
     }
     s().wall_cache = wall_cache;
@@ -1915,13 +1975,23 @@ fn casa_mais_perto(livres: &[(i32, i32)], de: (i32, i32)) -> Option<usize> {
 }
 #[cfg(test)]
 mod testes_limpar {
-    use super::casa_mais_perto;
+    use super::{casa_mais_perto, should_notify_explorer_desktop};
     #[test]
     fn limpar_fica_na_casa_ou_na_vizinha_livre() {
         let l = [(0, 0), (0, 1), (3, 2), (5, 5)];
         assert_eq!(casa_mais_perto(&l, (3, 2)), Some(2));
         assert_eq!(casa_mais_perto(&l, (0, 2)), Some(1));
         assert_eq!(casa_mais_perto(&[], (0, 0)), None);
+    }
+
+    #[test]
+    fn atualizar_area_explorador_filtra_host_e_mesa() {
+        assert!(should_notify_explorer_desktop(false, true, "Progman"));
+        assert!(should_notify_explorer_desktop(false, true, "WorkerW"));
+        assert!(!should_notify_explorer_desktop(true, true, "Progman"));
+        assert!(!should_notify_explorer_desktop(false, false, "Progman"));
+        assert!(!should_notify_explorer_desktop(false, true, "Shell_TrayWnd"));
+        assert!(!should_notify_explorer_desktop(false, true, "Shell_SecondaryTrayWnd"));
     }
 }
 fn arrange(forget_saved: bool) {
@@ -2040,6 +2110,8 @@ struct Disco {
 }
 static DISCOS: Mutex<Vec<Disco>> = Mutex::new(Vec::new());
 static DISCOS_SUJO: AtomicBool = AtomicBool::new(true);
+// O fim da leitura não altera a assinatura das pastas. Só a interface consome o resultado.
+static DISCOS_PRONTOS: AtomicBool = AtomicBool::new(false);
 static DISCOS_MASCARA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static DISCOS_AJ: AtomicI32 = AtomicI32::new(-1);
 /// bit 1: discos internos, bit 2: externos
@@ -2073,9 +2145,23 @@ fn disco_na_usb(raiz: &str) -> bool {
         out[10] != 0 || matches!(bus, 4 | 7 | 0xC | 0xD) // 1394, USB, SD, MMC
     }
 }
+fn mostrar_disco(aj: i32, tipo: u8) -> bool {
+    aj & (if tipo == 1 { 1 } else { 2 }) != 0
+}
+#[cfg(test)]
+mod discos_tests {
+    use super::*;
+
+    #[test]
+    fn filtra_lista_anterior_ao_trocar_ajustes() {
+        for (aj, esperados) in [(0, vec![]), (1, vec![1]), (2, vec![2, 3]), (3, vec![1, 2, 3])] {
+            let visiveis: Vec<_> = [1, 2, 3].into_iter().filter(|&tipo| mostrar_disco(aj, tipo)).collect();
+            assert_eq!(visiveis, esperados);
+        }
+    }
+}
 /// relê os discos montados (só os tipos ligados nos Ajustes; leitor de cartão ou de CD vazio não entra)
-fn ler_discos() {
-    let aj = discos_aj();
+fn ler_discos(aj: i32) {
     let mut v = Vec::new();
     unsafe {
         let mascara = GetLogicalDrives();
@@ -2097,22 +2183,25 @@ fn ler_discos() {
                     5 => 3, // DRIVE_CDROM
                     _ => continue, // rede, RAM disk, sem raiz
                 };
-                if (tipo == 1 && aj & 1 == 0) || (tipo != 1 && aj & 2 == 0) {
+                if !mostrar_disco(aj, tipo) {
                     continue;
                 }
                 let mut rotulo = [0u16; 261];
-                if GetVolumeInformationW(pc(&wr), Some(&mut rotulo), None, None, None, None).is_err() {
-                    continue; // sem mídia
-                }
-                let r = from_w(&rotulo);
-                let nome = if r.trim().is_empty() { display_name(&raiz, &raiz) } else { r };
+                let nome = match GetVolumeInformationW(pc(&wr), Some(&mut rotulo), None, None, None, None) {
+                    Ok(()) => {
+                        let r = from_w(&rotulo);
+                        if r.trim().is_empty() { display_name(&raiz, &raiz) } else { r }
+                    }
+                    Err(e) if comum::bitlocker::is_locked_code(e.code().0 as u32) => display_name(&raiz, &raiz),
+                    Err(_) => continue, // sem mídia
+                };
                 v.push(Disco { raiz, nome, tipo });
             }
             let _ = comum::windows::Win32::System::Diagnostics::Debug::SetThreadErrorMode(antes, None);
         }
     }
     *DISCOS.lock().unwrap() = v;
-    DISCOS_SUJO.store(false, Ordering::Relaxed);
+    DISCOS_PRONTOS.store(true, Ordering::Release);
 }
 /// um disco entrou ou saiu (ou o ajuste mudou): relê a lista e a mesa
 fn discos_mudaram() {
@@ -2190,14 +2279,22 @@ fn imagem_disco(tipo: u8, hd: &str, cd: &str, raiz: &str, px: i32) -> Option<ui:
     Some(i)
 }
 // ------------------------------------------------------------------ itens
+fn strip_lnk_name(name: &str) -> String {
+    // get(): um nome como "ação" não tem fronteira de caractere nos 4 últimos bytes (o fatiamento direto entrava em pânico)
+    if name.len() > 4 && name.get(name.len() - 4..).is_some_and(|e| e.eq_ignore_ascii_case(".lnk")) {
+        name[..name.len() - 4].to_string()
+    } else {
+        name.to_string()
+    }
+}
 fn display_name(path: &str, fallback: &str) -> String {
     unsafe {
         let mut sfi = SHFILEINFOW::default();
         if SHGetFileInfoW(pc(&wz(path)), FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut sfi), std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_DISPLAYNAME) != 0 {
-            return from_w(&sfi.szDisplayName);
+            return strip_lnk_name(&from_w(&sfi.szDisplayName));
         }
     }
-    fallback.to_string()
+    strip_lnk_name(fallback)
 }
 /// o nome de exibição de um item da mesa (SHGetFileInfo) pelo cache; sem ele, o nome do arquivo agora e o de verdade
 /// lido numa thread (a mesa se refaz quando chega). Na thread da interface, uma pasta num disco ocupado travava
@@ -2230,11 +2327,11 @@ pub fn nome_na_mesa(path: &str, fname: &str) -> String {
                         NOMES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(caminho, n);
                     }
                 }
-                post_ctl(WM_MS_CHANGED);
+                refaz_mesa();
             });
         }
     }
-    fname.to_string()
+    strip_lnk_name(fname)
 }
 pub fn show_hidden() -> bool {
     shell::setting("mesa_ocultos", "0") == "1"
@@ -2244,44 +2341,113 @@ pub fn toggle_hidden() {
     reload();
 }
 static PASTAS_VISTAS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-const ATRIBUTOS_DA_MESA: u32 = FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0 | FILE_ATTRIBUTE_DIRECTORY.0;
-pub fn assinatura_entradas(mut entradas: Vec<(usize, String, u32, u64)>) -> u64 {
+const OCULTO_SISTEMA: u32 = FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0;
+const ATRIBUTOS_DA_MESA: u32 = OCULTO_SISTEMA | FILE_ATTRIBUTE_DIRECTORY.0;
+type EntradaMesa = (usize, String, u32, u64);
+
+// Alguns provedores enumeram pastas virtuais apenas como DIRECTORY. A consulta
+// pelo caminho traz HIDDEN e SYSTEM. Não abrir a pasta nem percorrer seu conteúdo.
+fn atributos_da_pasta(listado: u32, local: bool, consultar: impl FnOnce() -> u32) -> u32 {
+    if !local
+        || listado & FILE_ATTRIBUTE_DIRECTORY.0 == 0
+        || listado & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        || listado & OCULTO_SISTEMA == OCULTO_SISTEMA
+    {
+        return listado;
+    }
+    let atual = consultar();
+    if atual == INVALID_FILE_ATTRIBUTES || atual & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+        return listado;
+    }
+    listado | (atual & OCULTO_SISTEMA)
+}
+
+// None: não exibir. Some(true): exibir esmaecido ao mostrar ocultos.
+fn visibilidade_na_mesa(nome: &str, at: u32, mostrar_ocultos: bool) -> Option<bool> {
+    let oculto = at & OCULTO_SISTEMA != 0 || nome.starts_with('.');
+    if at & OCULTO_SISTEMA == OCULTO_SISTEMA || (oculto && !mostrar_ocultos) {
+        return None;
+    }
+    Some(oculto)
+}
+fn assinatura_entradas(entradas: &mut [EntradaMesa]) -> u64 {
     use std::hash::{Hash, Hasher};
     entradas.sort();
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    for (pasta, nome, atributos, mtime) in &entradas {
+    for (pasta, nome, atributos, mtime) in entradas.iter() {
         (pasta, nome, atributos & ATRIBUTOS_DA_MESA, mtime).hash(&mut h);
     }
     h.finish() | 1
 }
-fn assinatura_pastas() -> u64 {
+fn entradas_da_mesa(dirs: &[String; 2]) -> Vec<EntradaMesa> {
     use std::os::windows::fs::MetadataExt;
-    let st = s();
     let mut entradas = Vec::new();
-    for (i, dir) in [&st.user_desk, &st.public_desk].into_iter().enumerate() {
+    for (i, dir) in dirs.iter().enumerate() {
         if dir.is_empty() {
             continue;
         }
         let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        let local = !unsafe { PathIsNetworkPathW(pc(&wz(dir))).as_bool() };
         for e in rd.flatten() {
             let Ok(md) = e.metadata() else { continue };
-            entradas.push((i, e.file_name().to_string_lossy().into_owned(), md.file_attributes(), md.last_write_time()));
+            let nome = e.file_name().to_string_lossy().into_owned();
+            let at = atributos_da_pasta(md.file_attributes(), local, || unsafe {
+                GetFileAttributesW(pc(&wz(&format!("{dir}\\{nome}"))))
+            });
+            entradas.push((i, nome, at, md.last_write_time()));
         }
     }
-    assinatura_entradas(entradas)
+    entradas
+}
+/// chegou algo que a assinatura das pastas não vê (os nomes de exibição, a lista de discos): a mesa se refaz mesmo com
+/// as pastas iguais. Sem isto os atalhos ficavam com o ".lnk" no nome desde a abertura até outra coisa refazer a mesa
+fn refaz_mesa() {
+    PASTAS_VISTAS.store(0, Ordering::Relaxed);
+    post_ctl(WM_MS_CHANGED);
 }
 fn reload_se_mudou() {
-    let agora = assinatura_pastas();
-    if PASTAS_VISTAS.load(Ordering::Relaxed) == agora && !DISCOS_SUJO.load(Ordering::Relaxed) && s().rename_after.is_empty() {
-        return;
-    }
-    reload();
+    reload_mesa(false);
 }
 #[cfg(test)]
 mod assinatura_tests {
     use super::*;
 
-    fn base() -> Vec<(usize, String, u32, u64)> {
+    #[test]
+    fn pasta_virtual_protegida_nao_aparece_nem_ao_mostrar_ocultos() {
+        let dir = FILE_ATTRIBUTE_DIRECTORY.0;
+        let protegido = atributos_da_pasta(dir, true, || dir | OCULTO_SISTEMA | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0);
+        assert_eq!(protegido, dir | OCULTO_SISTEMA);
+        for mostrar in [false, true] {
+            assert_eq!(visibilidade_na_mesa("Pasta", protegido, mostrar), None);
+            assert_eq!(visibilidade_na_mesa("Pasta", dir, mostrar), Some(false));
+        }
+        let mut a = [(1, "Pasta".into(), dir, 1)];
+        let mut b = [(1, "Pasta".into(), protegido, 1)];
+        assert_ne!(assinatura_entradas(&mut a), assinatura_entradas(&mut b));
+    }
+
+    #[test]
+    fn preserva_ocultos_comuns_e_atributos_da_listagem() {
+        let dir = FILE_ATTRIBUTE_DIRECTORY.0;
+        let hidden = FILE_ATTRIBUTE_HIDDEN.0;
+        for (nome, at) in [(".pasta", dir), ("Pasta", dir | hidden), ("Arquivo", FILE_ATTRIBUTE_SYSTEM.0)] {
+            assert_eq!(visibilidade_na_mesa(nome, at, false), None);
+            assert_eq!(visibilidade_na_mesa(nome, at, true), Some(true));
+        }
+        assert_eq!(atributos_da_pasta(dir | hidden, true, || dir), dir | hidden);
+        assert_eq!(atributos_da_pasta(dir, true, || INVALID_FILE_ATTRIBUTES), dir);
+        assert_eq!(atributos_da_pasta(dir, true, || OCULTO_SISTEMA), dir);
+    }
+
+    #[test]
+    fn nao_consulta_arquivos_rede_links_ou_pastas_ja_protegidas() {
+        let dir = FILE_ATTRIBUTE_DIRECTORY.0;
+        for (at, local) in [(FILE_ATTRIBUTE_ARCHIVE.0, true), (dir, false), (dir | FILE_ATTRIBUTE_REPARSE_POINT.0, true), (dir | OCULTO_SISTEMA, true)] {
+            assert_eq!(atributos_da_pasta(at, local, || panic!("consulta desnecessária")), at);
+        }
+    }
+
+    fn base() -> Vec<EntradaMesa> {
         vec![(0, "a.lnk".into(), 0x20, 100), (0, "Pasta".into(), 0x10, 200), (1, "b.lnk".into(), 0x20, 300)]
     }
 
@@ -2290,12 +2456,12 @@ mod assinatura_tests {
         let mut outra = base();
         outra.reverse();
         outra[0].2 |= 0x0040_0000 | 0x0008_0000;
-        assert_eq!(assinatura_entradas(base()), assinatura_entradas(outra));
+        assert_eq!(assinatura_entradas(&mut base()), assinatura_entradas(&mut outra));
     }
 
     #[test]
     fn muda_com_nome_data_oculto_ou_pasta() {
-        let a = assinatura_entradas(base());
+        let a = assinatura_entradas(&mut base());
         let mut renomeado = base();
         renomeado[0].1 = "c.lnk".into();
         let mut gravado = base();
@@ -2306,84 +2472,89 @@ mod assinatura_tests {
         movido[0].0 = 1;
         let mut a_mais = base();
         a_mais.push((0, "novo.txt".into(), 0x20, 1));
-        for outra in [renomeado, gravado, oculto, movido, a_mais] {
-            assert_ne!(a, assinatura_entradas(outra));
+        for mut outra in [renomeado, gravado, oculto, movido, a_mais] {
+            assert_ne!(a, assinatura_entradas(&mut outra));
         }
-        assert_ne!(assinatura_entradas(Vec::new()), 0);
+        assert_ne!(assinatura_entradas(&mut []), 0);
     }
 }
 fn reload() {
+    reload_mesa(true);
+}
+fn reload_mesa(forcar: bool) {
     if primary().is_none() {
         return;
     }
-    PASTAS_VISTAS.store(assinatura_pastas(), Ordering::Relaxed);
+    let st = s();
+    let dirs = [st.user_desk.clone(), st.public_desk.clone()];
+    // A assinatura e os ícones usam os mesmos atributos, sem repetir a leitura.
+    let mut entradas = entradas_da_mesa(&dirs);
+    let agora = assinatura_entradas(&mut entradas);
+    if !forcar && PASTAS_VISTAS.load(Ordering::Relaxed) == agora && !DISCOS_SUJO.load(Ordering::Relaxed)
+        && !DISCOS_PRONTOS.load(Ordering::Acquire) && s().rename_after.is_empty() {
+        return;
+    }
+    PASTAS_VISTAS.store(agora, Ordering::Relaxed);
     ler_medidas();
     let st = s();
     let show_hid = show_hidden();
     let mut old: HashMap<String, Item> = st.items.drain(..).map(|i| (i.key.clone(), i)).collect();
-    for dir in [st.user_desk.clone(), st.public_desk.clone()] {
-        if dir.is_empty() {
-            continue;
-        }
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
-            let Ok(md) = e.metadata() else { continue };
-            use std::os::windows::fs::MetadataExt;
-            let at = md.file_attributes();
-            let fname = e.file_name().to_string_lossy().into_owned();
-            let hidden = at & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0) != 0 || fname.starts_with('.');
-            if !show_hid {
-                if hidden {
-                    continue;
-                }
-            } else if at & FILE_ATTRIBUTE_HIDDEN.0 != 0 && at & FILE_ATTRIBUTE_SYSTEM.0 != 0 {
-                continue;
-            }
-            let path = format!("{dir}\\{fname}");
-            let mut it = Item { key: lower(&path), dir: md.is_dir(), hidden, mtime: md.last_write_time(), col: -1, row: -1, kind: -1, ..Default::default() };
-            it.name = nome_na_mesa(&path, &fname);
-            it.path = path;
-            // o item renomeado agora há pouco herda a miniatura do antigo (sem ela, a prévia sumia até recarregar)
-            let chave = if old.contains_key(&it.key) {
-                it.key.clone()
+    for (i, fname, at, mtime) in entradas {
+        let Some(hidden) = visibilidade_na_mesa(&fname, at, show_hid) else { continue };
+        let path = format!("{}\\{fname}", dirs[i]);
+        let dir = at & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+        let mut it = Item { key: lower(&path), dir, hidden, mtime, col: -1, row: -1, kind: -1, ..Default::default() };
+        it.name = nome_na_mesa(&path, &fname);
+        it.path = path;
+        // o item renomeado agora há pouco herda a miniatura do antigo (sem ela, a prévia sumia até recarregar)
+        let chave = if old.contains_key(&it.key) {
+            it.key.clone()
+        } else {
+            RENOMEIO.lock().unwrap().as_ref().filter(|(_, n)| *n == it.key).map(|(a, _)| a.clone()).unwrap_or_default()
+        };
+        if let Some(o) = old.get_mut(&chave) {
+            // o deslocamento livre (Ordenar Por > Nenhum) vem junto: sem ele, o arrange via ox = oy = 0, achava a casa
+            // ocupada, mandava o ícone para a primeira livre (todos numa coluna, parecendo pilhas) e gravava assim
+            (it.col, it.row, it.ox, it.oy, it.sel, it.loading) = (o.col, o.row, o.ox, o.oy, o.sel, o.loading);
+            if o.mtime == it.mtime {
+                it.px = std::mem::take(&mut o.px);
+                (it.iw, it.ih) = (o.iw, o.ih);
+                it.bmp = o.bmp.take();
             } else {
-                RENOMEIO.lock().unwrap().as_ref().filter(|(_, n)| *n == it.key).map(|(a, _)| a.clone()).unwrap_or_default()
-            };
-            if let Some(o) = old.get_mut(&chave) {
-                // o deslocamento livre (Ordenar Por > Nenhum) vem junto: sem ele, o arrange via ox = oy = 0, achava a casa
-                // ocupada, mandava o ícone para a primeira livre (todos numa coluna, parecendo pilhas) e gravava assim
-                (it.col, it.row, it.ox, it.oy, it.sel, it.loading) = (o.col, o.row, o.ox, o.oy, o.sel, o.loading);
-                if o.mtime == it.mtime {
-                    it.px = std::mem::take(&mut o.px);
-                    (it.iw, it.ih) = (o.iw, o.ih);
-                    it.bmp = o.bmp.take();
-                } else {
-                    it.loading = false;
-                }
+                it.loading = false;
             }
-            st.items.push(it);
         }
+        st.items.push(it);
     }
     st.items.sort_by(|a, b| unsafe { StrCmpLogicalW(pc(&wz(&a.name)), pc(&wz(&b.name))) }.cmp(&0));
     // GitHub #10: os discos na frente (sem lugar guardado, ficam no topo da grade da direita, como no Mac)
-    DISCOS_AJ.store(discos_aj(), Ordering::Relaxed);
+    let aj = discos_aj();
+    if DISCOS_AJ.swap(aj, Ordering::Relaxed) != aj {
+        DISCOS_SUJO.store(true, Ordering::Relaxed);
+    }
     if DISCOS_SUJO.load(Ordering::Relaxed) {
         // numa thread: GetVolumeInformationW, o \\.\X: do disco na USB e o nome de exibição tocam em cada disco, e um
         // disco ocupado (uma cópia grande no F:) segurava a thread da interface por segundos (18/12: 8,6 s). A mesa
         // fica com a lista de antes e se refaz quando a nova chega
         static LENDO: AtomicBool = AtomicBool::new(false);
         if !LENDO.swap(true, Ordering::SeqCst) {
-            std::thread::spawn(|| {
-                ler_discos();
+            // Consome só o pedido atual. Uma mudança durante a leitura pede outra
+            // assim que o resultado chegar, mesmo sem mudança nas pastas.
+            DISCOS_SUJO.store(false, Ordering::Relaxed);
+            std::thread::spawn(move || {
+                ler_discos(aj);
                 LENDO.store(false, Ordering::SeqCst);
-                post_ctl(WM_MS_CHANGED);
+                refaz_mesa();
             });
         }
     }
+    DISCOS_PRONTOS.store(false, Ordering::Relaxed);
     let discos: Vec<Item> = DISCOS
         .lock()
         .unwrap()
         .iter()
+        // Um disco desligado agora não deve reaparecer pela lista anterior.
+        .filter(|d| mostrar_disco(aj, d.tipo))
         .map(|d| {
             let mut it = Item { path: d.raiz.clone(), name: d.nome.clone(), key: lower(&d.raiz), dir: true, col: -1, row: -1, kind: -1, disco: d.tipo, ..Default::default() };
             if let Some(o) = old.get_mut(&it.key).filter(|o| o.disco == d.tipo) {
@@ -3100,31 +3271,76 @@ fn for_each_explorer_icon_view(mut f: impl FnMut(HWND)) {
 fn icon_list(dv: HWND) -> Option<HWND> {
     unsafe { FindWindowExW(dv, None, w!("SysListView32"), None).ok().filter(|h| !h.0.is_null()) }
 }
-fn hide_explorer_icons() -> i32 {
-    let mut n = 0;
-    for_each_explorer_icon_view(|dv| unsafe {
-        let Some(l) = icon_list(dv) else { return };
+// A lista pertence à thread do Explorador. ShowWindow esperava a fila dela
+// tanto no tick da mesa quanto na saída do Shell e no vigia.
+fn hide_icon_list(l: HWND) -> bool {
+    unsafe {
         if !IsWindowVisible(l).as_bool() {
+            return false;
+        }
+        let marcado = !GetPropW(l, PROP_ICONES).0.is_null();
+        if !marcado && SetPropW(l, PROP_ICONES, HANDLE(1 as _)).is_err() {
+            return false; // sem a marca não poderíamos devolver os ícones
+        }
+        if ShowWindowAsync(l, SW_HIDE).as_bool() {
+            return true;
+        }
+        if !marcado {
+            let _ = RemovePropW(l, PROP_ICONES);
+        }
+        false
+    }
+}
+fn should_notify_explorer_desktop(desk_exists: bool, has_visible_icon_list: bool, host_class: &str) -> bool {
+    !desk_exists && has_visible_icon_list && matches!(host_class, "Progman" | "WorkerW")
+}
+/// Notifica a mesa do Explorador (Progman/WorkerW, nunca a Shell_TrayWnd) quando a área de trabalho muda ou
+/// após sair de um jogo em tela cheia, para que os ícones não fiquem sob a barra de menus (issue #1638).
+pub fn atualizar_area_explorador() {
+    if desk_exists() {
+        return;
+    }
+    let mut notified: Vec<isize> = Vec::new();
+    for_each_explorer_icon_view(|dv| unsafe {
+        let visible_list = icon_list(dv).is_some_and(|l| IsWindowVisible(l).as_bool());
+        let host = GetParent(dv).unwrap_or_default();
+        if host.0.is_null() || notified.contains(&(host.0 as isize)) {
             return;
         }
-        let _ = SetPropW(l, PROP_ICONES, HANDLE(1 as _));
-        let _ = ShowWindow(l, SW_HIDE);
-        n += 1;
+        let cls = shell::class_name(host);
+        if should_notify_explorer_desktop(false, visible_list, &cls) {
+            notified.push(host.0 as isize);
+            let _ = PostMessageW(host, WM_SETTINGCHANGE, WPARAM(SPI_SETWORKAREA.0 as usize), LPARAM(0));
+        }
+    });
+}
+fn hide_explorer_icons() -> i32 {
+    let mut n = 0;
+    for_each_explorer_icon_view(|dv| {
+        if icon_list(dv).is_some_and(hide_icon_list) {
+            n += 1;
+        }
     });
     n
+}
+fn restore_marked_icon_window(h: HWND) -> bool {
+    unsafe {
+        if GetPropW(h, PROP_ICONES).0.is_null() || !ShowWindowAsync(h, SW_SHOWNA).as_bool() {
+            return false;
+        }
+        let _ = RemovePropW(h, PROP_ICONES);
+        true
+    }
 }
 /// também roda no vigia (outro processo): sem log
 fn restore_explorer_icons() -> i32 {
     let mut n = 0;
-    for_each_explorer_icon_view(|dv| unsafe {
-        for w_ in [Some(dv), icon_list(dv)].into_iter().flatten() {
-            // dv: escondida pela build-60 (a DefView inteira)
-            if GetPropW(w_, PROP_ICONES).0.is_null() {
-                continue;
+    for_each_explorer_icon_view(|dv| {
+        // dv: escondida pela build-60 (a DefView inteira)
+        for h in [Some(dv), icon_list(dv)].into_iter().flatten() {
+            if restore_marked_icon_window(h) {
+                n += 1;
             }
-            let _ = RemovePropW(w_, PROP_ICONES);
-            let _ = ShowWindow(w_, SW_SHOWNA);
-            n += 1;
         }
     });
     n
@@ -3155,6 +3371,9 @@ fn set_live(on: bool) {
             SetWindowLongW(m.h, GWL_EXSTYLE, if on { ex | WS_EX_LAYERED.0 as i32 } else { ex & !(WS_EX_LAYERED.0 as i32) });
             if on {
                 paint_layered(m);
+                if !IsWindowVisible(m.h).as_bool() {
+                    let _ = SetWindowPos(m.h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                }
             } else {
                 if let Some(rt) = &m.rt {
                     rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
@@ -3343,6 +3562,9 @@ fn lnk_target(path: &str) -> Option<String> {
 }
 fn open_item(it: &Item) {
     let (mut target, mut dir) = (it.path.clone(), it.dir);
+    if it.disco > 0 && comum::bitlocker::is_locked(&target) && comum::bitlocker::unlock(HWND::default(), &target) {
+        return;
+    }
     if !dir && ext_of(&target) == ".lnk" {
         if let Some(t) = lnk_target(&it.path).filter(|t| std::path::Path::new(t).is_dir()) {
             target = t;
@@ -3363,7 +3585,10 @@ fn open_item(it: &Item) {
     if !dir {
         let alvo = if ext_of(&target) == ".lnk" { lnk_target(&it.path).unwrap_or_default() } else { String::new() };
         let ext_exe = if alvo.is_empty() { ext_of(&target) } else { ext_of(&alvo) };
-        if nomes::confirmar_programa(&ext_exe, &alvo) {
+        // issue #539 / #1610: só pergunta para o que veio da internet (Zone.Identifier), como no Finder
+        let veio_da_rede = |p: &str| std::fs::metadata(format!("{p}:Zone.Identifier")).is_ok();
+        let alvo_real = if alvo.is_empty() { target.as_str() } else { alvo.as_str() };
+        if nomes::confirmar_programa(&ext_exe, &alvo) && veio_da_rede(alvo_real) {
             let icone = if alvo.is_empty() { target.clone() } else { alvo };
             let (p, d) = (it.path.clone(), parent(&it.path));
             crate::alertas::escolher(
@@ -4859,11 +5084,20 @@ fn create_desk() {
         }
         ReleaseDC(None, screen);
     }
+    if live_wallpaper_now() || crate::papel_din::mostrando() {
+        set_live(true);
+    }
     load_wallpapers();
     unsafe {
         for m in &st.mons {
-            let _ = SetWindowPos(m.h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            let _ = UpdateWindow(m.h);
+            // Não mostra a janela opaca preta por cima do papel do Explorador antes da imagem carregar
+            // ou antes do modo transparente (papel animado) ser ativado.
+            let ready = st.live || !m.wall_id.is_empty();
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | if ready { SWP_SHOWWINDOW } else { SET_WINDOW_POS_FLAGS(0) };
+            let _ = SetWindowPos(m.h, HWND_BOTTOM, 0, 0, 0, 0, flags);
+            if ready {
+                let _ = UpdateWindow(m.h);
+            }
         }
         if let Some(p) = primary() {
             let helper: Option<IDropTargetHelper> = CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok();
@@ -5043,6 +5277,9 @@ fn tick() {
     }
     // sem o ajuste: fundo (o padrão). Sem Explorador nenhum na sessão o Windows não liga o desfoque
     let mut opt = shell::setting("explorer", "");
+    if st.last_explorer_setting.is_none() {
+        st.last_explorer_setting = Some(opt.clone());
+    }
     if shell::so_dock() {
         opt = "1".into(); // só Dock e barra: a área de trabalho e os ícones são os do Windows
     }
@@ -5182,6 +5419,7 @@ fn tick() {
             destroy_desk();
         }
         st.explorer_gone_at = 0;
+        st.restart_guard.note_alive(now);
         return;
     }
     if standalone {
@@ -5196,13 +5434,20 @@ fn tick() {
     if st.explorer_gone_at == 0 {
         st.explorer_gone_at = now;
     }
-    if (registered || fundo || shell::so_dock()) && now.wrapping_sub(st.explorer_gone_at) > 2000 && (st.last_start == 0 || now.wrapping_sub(st.last_start) > 30000) {
-        st.last_start = now;
-        if desk_exists() {
-            destroy_desk();
+    if registered || fundo || shell::so_dock() {
+        match st.restart_guard.try_restart(now, st.explorer_gone_at) {
+            RestartDecision::Restart(n) => {
+                if desk_exists() && !fundo {
+                    destroy_desk();
+                }
+                start_explorer_em(&format!("explorer=1 com o Shell registrado, tentativa {n}"), true);
+                return;
+            }
+            RestartDecision::GiveUpOnce => {
+                log!("mesa: o Explorador caiu {} vezes seguidas; pausando reinício automático (fica a mesa do Shell)", MAX_EXPLORER_RESTARTS);
+            }
+            RestartDecision::Wait | RestartDecision::GaveUp => {}
         }
-        start_explorer_em("explorer=1 com o Shell registrado", true);
-        return;
     }
     if !desk_exists() && now.wrapping_sub(st.explorer_gone_at) > 3000 {
         log!("mesa: Explorador ausente; mostrando a mesa do Shell");
@@ -5272,6 +5517,9 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LR
                 // instante até eles voltarem. Os antigos ficam na tela até os novos chegarem
                 renova_icones();
                 PASTAS_VISTAS.store(0, Ordering::Relaxed);
+                // o Dock não recebe estas notificações: uma exclusão fora dele (menu do item, Delete, o Finder)
+                // deixava o ícone da Lixeira vazio com o lixo já cheio
+                crate::dock::atualizar_lixeira();
             }
             reload_logo(h);
             return LRESULT(0);
@@ -5667,7 +5915,16 @@ pub fn depois_do_jogo() {
 pub fn settings_changed() {
     let st = s();
     crate::papel_din::ajustes_mudaram();
+    let exp_cfg = shell::setting("explorer", "");
     log!("mesa: ajustes mudaram (explorer={})", shell::setting("explorer", "1"));
+    match &st.last_explorer_setting {
+        Some(prev) if prev != &exp_cfg => {
+            st.restart_guard.reset();
+            st.last_explorer_setting = Some(exp_cfg);
+        }
+        None => st.last_explorer_setting = Some(exp_cfg),
+        Some(_) => {}
+    }
     if !st.ctl.0.is_null() {
         st.close_tries = 0;
         tick();
@@ -5699,7 +5956,6 @@ pub fn settings_changed() {
     // GitHub #10: ligou ou desligou os discos na mesa
     let aj = DISCOS_AJ.load(Ordering::Relaxed);
     if aj >= 0 && aj != discos_aj() && primary().is_some() {
-        DISCOS_SUJO.store(true, Ordering::Relaxed);
         reload();
     }
     let ne = nome_escuro() as u8;
@@ -6300,6 +6556,14 @@ fn papel_do_windows(key: &mut usize) -> Option<(RECT, Option<(i32, i32, Vec<u8>)
     let bytes: Vec<u8> = p.px.iter().flat_map(|c| c.to_le_bytes()).collect();
     Some((tela, Some((p.w, p.h, bytes))))
 }
+fn release_fallback_wall() {
+    if let Ok(mut fallback) = PAPEL_W.try_lock() {
+        if !fallback.montando && !fallback.px.is_empty() {
+            fallback.px = Vec::new();
+            fallback.sinal.clear();
+        }
+    }
+}
 /// mesa::Papel do C++: o papel de parede da tela principal (BGRA opaco). `key` diz qual já foi entregue: igual, só a
 /// tela volta (sem os pixels)
 pub fn papel(key: &mut usize) -> Option<(RECT, Option<(i32, i32, Vec<u8>)>)> {
@@ -6307,6 +6571,7 @@ pub fn papel(key: &mut usize) -> Option<(RECT, Option<(i32, i32, Vec<u8>)>)> {
     if p.wall.is_invalid() || p.wall_dc.is_invalid() {
         return papel_do_windows(key);
     }
+    release_fallback_wall();
     let tela = p.r;
     let (identity, settled) = mon_wall_identity(p);
     if *key == identity {
@@ -6392,5 +6657,108 @@ mod desktop_wallpaper_tests {
         assert!(rename_is_noop("Metin Belgesi.txt", "Metin Belgesi.txt"));
         assert!(!rename_is_noop("metin belgesi.txt", "Metin Belgesi.txt"));
         assert!(!rename_is_noop("New Name.txt", "Metin Belgesi.txt"));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_icons_do_not_wait_for_explorer() {
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    // Só janelas do teste. A thread da lista não bombeia mensagens até
+    // o chamador voltar; o timeout solta uma chamada síncrona com defeito.
+    let (ready, window) = channel();
+    let (resume, wait) = channel();
+    let owner = std::thread::spawn(move || unsafe {
+        let parent = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), None, WS_POPUP | WS_VISIBLE, -32000, -32000, 8, 8, None, None, None, None).unwrap();
+        let child = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_CHILD | WS_VISIBLE, 0, 0, 8, 8, parent, None, None, None).unwrap();
+        let mut blocked = Vec::new();
+        for visible in [false, true] {
+            ready.send(child.0 as usize).unwrap();
+            let mut returned = wait.recv_timeout(Duration::from_secs(2)).is_ok();
+            blocked.push(!returned);
+            let start = Instant::now();
+            // A mudança de estilo pode preceder a última mensagem síncrona.
+            while !returned || IsWindowVisible(child).as_bool() != visible {
+                returned |= wait.try_recv().is_ok();
+                assert!(start.elapsed() < Duration::from_secs(3), "visibility did not change");
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::yield_now();
+            }
+        }
+        DestroyWindow(parent).unwrap();
+        blocked
+    });
+    let h = HWND(window.recv().unwrap() as _);
+    assert!(!restore_marked_icon_window(h));
+    assert!(hide_icon_list(h));
+    assert!(!unsafe { GetPropW(h, PROP_ICONES) }.0.is_null());
+    resume.send(()).unwrap();
+    assert_eq!(window.recv().unwrap(), h.0 as usize);
+    assert!(!hide_icon_list(h));
+    assert!(restore_marked_icon_window(h));
+    assert!(!restore_marked_icon_window(h));
+    resume.send(()).unwrap();
+    assert_eq!(owner.join().unwrap(), [false, false], "blocked on Explorer queue (hide, restore)");
+}
+
+#[cfg(test)]
+mod explorer_restart_guard_tests {
+    use super::*;
+
+    #[test]
+    fn stops_after_three_rapid_crashes_and_logs_giveup_once() {
+        let mut g = ExplorerRestartGuard::default();
+        assert_eq!(g.try_restart(1_000, 0), RestartDecision::Wait);
+        assert_eq!(g.try_restart(2_000, 0), RestartDecision::Wait);
+        assert_eq!(g.try_restart(2_001, 0), RestartDecision::Restart(1));
+        assert_eq!(g.try_restart(10_000, 5_000), RestartDecision::Wait);
+        assert_eq!(g.try_restart(32_001, 5_000), RestartDecision::Wait);
+        assert_eq!(g.try_restart(32_002, 5_000), RestartDecision::Restart(2));
+        assert_eq!(g.try_restart(62_003, 35_000), RestartDecision::Restart(3));
+        assert_eq!(g.try_restart(95_000, 65_000), RestartDecision::GiveUpOnce);
+        assert_eq!(g.try_restart(125_000, 65_000), RestartDecision::GaveUp);
+        assert_eq!(g.try_restart(195_000, 65_000), RestartDecision::GaveUp);
+    }
+
+    #[test]
+    fn resets_after_explorer_stays_alive_for_60s() {
+        let mut g = ExplorerRestartGuard::default();
+        assert_eq!(g.try_restart(2_500, 0), RestartDecision::Restart(1));
+        assert_eq!(g.try_restart(32_501, 5_000), RestartDecision::Restart(2));
+        // Explorer stays alive for >= 60s after the 2nd restart.
+        g.note_alive(92_501);
+        assert_eq!(g.try_restart(95_000, 92_502), RestartDecision::Restart(1));
+        assert_eq!(g.try_restart(125_001, 98_000), RestartDecision::Restart(2));
+        assert_eq!(g.try_restart(155_002, 128_000), RestartDecision::Restart(3));
+        assert_eq!(g.try_restart(190_000, 160_000), RestartDecision::GiveUpOnce);
+    }
+
+    #[test]
+    fn keeps_count_if_explorer_dies_before_60s() {
+        let mut g = ExplorerRestartGuard::default();
+        assert_eq!(g.try_restart(2_500, 0), RestartDecision::Restart(1));
+        g.note_alive(5_500);
+        g.note_alive(9_500);
+        assert_eq!(g.try_restart(32_501, 9_600), RestartDecision::Restart(2));
+        g.note_alive(39_501);
+        assert_eq!(g.try_restart(62_502, 39_600), RestartDecision::Restart(3));
+        g.note_alive(69_502);
+        assert_eq!(g.try_restart(92_503, 69_600), RestartDecision::GiveUpOnce);
+    }
+
+    #[test]
+    fn reset_allows_retrying_after_setting_change() {
+        let mut g = ExplorerRestartGuard::default();
+        assert_eq!(g.try_restart(2_500, 0), RestartDecision::Restart(1));
+        assert_eq!(g.try_restart(32_501, 5_000), RestartDecision::Restart(2));
+        assert_eq!(g.try_restart(62_502, 35_000), RestartDecision::Restart(3));
+        assert_eq!(g.try_restart(95_000, 65_000), RestartDecision::GiveUpOnce);
+        g.reset();
+        assert_eq!(g.try_restart(98_000, 95_000), RestartDecision::Restart(1));
     }
 }

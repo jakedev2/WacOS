@@ -108,3 +108,6 @@
 { L"Escolher quais apps instalar|Choose which apps to install", L"اختيار التطبيقات المراد تثبيتها" },
 { L"obrigatório|required", L"إلزامي" },
 { L"Apps removidos antes podem ser reinstalados rodando o WacOSSetup de um pacote.|Previously removed apps can be reinstalled by running WacOSSetup from a release package.", L"يمكن إعادة تثبيت التطبيقات المحذوفة سابقًا بتشغيل WacOSSetup من حزمة الإصدار." },
+{ L"Não instalados: |Not installed: ", L"غير مثبّتة: " },
+{ L"O WacOS não reiniciou e não pôde ser encerrado completamente. Os arquivos anteriores não foram restaurados para evitar misturar versões. Cópias de segurança em:|WacOS did not restart and could not be closed completely. The previous files were not restored to avoid mixing builds. Backups are in:", L"لم يُعِد WacOS التشغيل ولم يمكن إغلاقه بالكامل. لم تتم استعادة الملفات السابقة لتجنب خلط الإصدارات. النسخ الاحتياطية في:" },
+{ L"As barras de título não reiniciaram e o WacOS não pôde ser encerrado completamente. Os arquivos anteriores não foram restaurados para evitar misturar versões. Cópias de segurança em:|Title Bars did not restart and WacOS could not be closed completely. The previous files were not restored to avoid mixing builds. Backups are in:", L"لم تُعِد أشرطة العنوان التشغيل ولم يمكن إغلاق WacOS بالكامل. لم تتم استعادة الملفات السابقة لتجنب خلط الإصدارات. النسخ الاحتياطية في:" },

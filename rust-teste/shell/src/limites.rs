@@ -42,6 +42,7 @@ struct S {
     timer: usize,
     feitas: Vec<isize>,
     antes: HashMap<isize, (RECT, i32, u32)>,
+    antes_wa: HashMap<isize, RECT>,
     era_max: Vec<isize>,
     // acabou de sair de maximizada: com barra de título e do tamanho do monitor não é tela cheia (é o tamanho "normal" que o
     // app guardou), então volta para a área de trabalho mesmo cobrindo o monitor inteiro. Vale até o tique guardado.
@@ -49,7 +50,7 @@ struct S {
 }
 static SS: Global<Option<S>> = Global::new(None);
 fn s() -> &'static mut S {
-    SS.get().get_or_insert_with(|| S { hook_move: HWINEVENTHOOK::default(), hook_show: HWINEVENTHOOK::default(), rechecks: Vec::new(), timer: 0, feitas: Vec::new(), antes: HashMap::new(), era_max: Vec::new(), saiu_max: HashMap::new() })
+    SS.get().get_or_insert_with(|| S { hook_move: HWINEVENTHOOK::default(), hook_show: HWINEVENTHOOK::default(), rechecks: Vec::new(), timer: 0, feitas: Vec::new(), antes: HashMap::new(), antes_wa: HashMap::new(), era_max: Vec::new(), saiu_max: HashMap::new() })
 }
 /// jogo em "tela cheia sem borda" (Discord, build 69: Rocket League e quase todo jogo sem borda, em um ou mais monitores):
 /// sem barra de título e cobrindo o monitor inteiro, pela janela ou pela área do app. Quem guarda o WS_THICKFRAME sem
@@ -205,7 +206,13 @@ fn clamp(h: HWND, na_hora: bool) {
         // acessível em qualquer monitor, preserve exatamente a posição escolhida pelo usuário.
         let title = RECT { bottom: vis.top + GetSystemMetricsForDpi(SM_CYCAPTION, GetDpiForWindow(h)).max(32), ..vis };
         let mut title_monitor = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetMonitorInfoW(MonitorFromRect(&title, MONITOR_DEFAULTTONULL), &mut title_monitor).as_bool()
+        let hm_titulo = MonitorFromRect(&title, MONITOR_DEFAULTTONULL);
+        // Discord, build 74: apps que voltam para o lugar guardado (Discord, Senhas do iCloud) abriam com a barra de
+        // título debaixo da barra de menus, que fica por cima: sem fechar, minimizar nem arrastar. O arraste pela barra
+        // não deixa a janela subir ali (clamp_top_drag na DLL das janelas); a que aparece ou é posta ali desce para baixo dela
+        let dy_barra = if hm_titulo == hm { desce_da_barra(&vis, &principal::work_area_for(hm), &mon) } else { 0 };
+        if dy_barra == 0
+            && GetMonitorInfoW(hm_titulo, &mut title_monitor).as_bool()
             && title_reachable(&title, &title_monitor.rcMonitor)
         {
             return;
@@ -215,7 +222,7 @@ fn clamp(h: HWND, na_hora: bool) {
         // Só recuamos quando o quadro sai do monitor físico, mantendo a janela inteira e seu tamanho.
         let (dx, dy) = (
             keep_inside_monitor(vis.left, vis.right, mon.left, mon.right),
-            keep_inside_monitor(vis.top, vis.bottom, mon.top, mon.bottom),
+            if dy_barra != 0 { dy_barra } else { keep_inside_monitor(vis.top, vis.bottom, mon.top, mon.bottom) },
         );
         if dy == 0 && dx == 0 {
             return;
@@ -259,6 +266,15 @@ fn clamp(h: HWND, na_hora: bool) {
             }
         }
         log!("limites: {} voltando para dentro do monitor{} (dx {dx}, dy {dy})", shell::class_name(h), if na_hora { " na hora" } else { "" });
+    }
+}
+/// quanto a janela desce para o topo dela sair de baixo da barra de menus (0 = não está debaixo dela, ou não há barra
+/// reservando espaço em cima)
+fn desce_da_barra(vis: &RECT, wa: &RECT, mon: &RECT) -> i32 {
+    if wa.top > mon.top && vis.top < wa.top && vis.bottom > wa.top && vis.right > mon.left && vis.left < mon.right {
+        wa.top - vis.top
+    } else {
+        0
     }
 }
 fn title_reachable(title: &RECT, monitor: &RECT) -> bool {
@@ -311,6 +327,18 @@ mod tests {
     }
 
     #[test]
+    fn window_with_title_under_the_menu_bar_moves_below_it() {
+        use super::desce_da_barra;
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let wa = RECT { left: 0, top: 28, right: 1920, bottom: 1008 };
+        assert_eq!(desce_da_barra(&RECT { left: 200, top: 0, right: 1200, bottom: 700 }, &wa, &mon), 28);
+        assert_eq!(desce_da_barra(&RECT { left: 200, top: 10, right: 1200, bottom: 700 }, &wa, &mon), 18);
+        assert_eq!(desce_da_barra(&RECT { left: 200, top: 28, right: 1200, bottom: 700 }, &wa, &mon), 0);
+        // barra de menus escondida: nada reservado em cima
+        assert_eq!(desce_da_barra(&RECT { left: 200, top: 0, right: 1200, bottom: 700 }, &RECT { top: 0, ..wa }, &mon), 0);
+    }
+
+    #[test]
     fn dock_overlap_inside_monitor_does_not_move_window() {
         assert_eq!(keep_inside_monitor(700, 950, 0, 1000), 0);
     }
@@ -356,11 +384,69 @@ mod tests {
     }
 
     #[test]
+    fn aside_maximized_client_flush_with_frame_over_menu_bar_clips() {
+        // GitHub #1621: Aside (Chromium) rect -8,22,2568,1448 with work area 0,30,2560,1440 and borda=10
+        let mon = super::RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let wa = super::RECT { left: 0, top: 30, right: 2560, bottom: 1440 };
+        let fb = super::RECT { left: -8, top: 22, right: 2568, bottom: 1448 };
+        assert_eq!(super::decide_maximized_action(false, fb, fb, wa, mon, 10), super::MaxAction::ClipToWorkArea);
+    }
+
+    #[test]
     fn normal_maximized_inside_work_area_and_unreserved_monitor_ignore() {
         let mon = super::RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         let wa = super::RECT { left: 0, top: 28, right: 1920, bottom: 1008 };
         assert_eq!(super::decide_maximized_action(false, super::RECT { top: 60, ..wa }, wa, wa, mon, 10), super::MaxAction::Ignore);
         assert_eq!(super::decide_maximized_action(false, super::RECT { top: 23, ..mon }, mon, mon, mon, 10), super::MaxAction::Ignore);
+    }
+
+    #[test]
+    fn captioned_maximized_with_bottom_gap_moves_to_work_area() {
+        let mon = super::RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let wa = super::RECT { left: 0, top: 28, right: 1920, bottom: 1008 };
+        let short = super::RECT { left: 0, top: 28, right: 1920, bottom: 960 };
+        // Plain bottom gap (e.g. window sized to a smaller prior work area)
+        assert_eq!(super::decide_maximized_action(false, short, short, wa, mon, 10), super::MaxAction::MoveToWorkArea);
+        // Bottom gap paired with custom-chrome top overhang moves instead of clipping
+        let short_top = super::RECT { top: 20, ..short };
+        assert_eq!(super::decide_maximized_action(false, short_top, short, wa, mon, 10), super::MaxAction::MoveToWorkArea);
+    }
+
+    #[test]
+    fn maximized_window_left_on_the_old_work_area_is_recognized() {
+        // medido: Edge maximizado depois de o Shell reiniciar, num monitor à esquerda do principal
+        let mon = super::RECT { left: -1080, top: -759, right: 0, bottom: 1161 };
+        let wa = super::RECT { top: -735, ..mon };
+        let presa = super::RECT { left: -1088, top: -767, right: 8, bottom: 1169 };
+        assert!(super::ficou_na_area_antiga(false, presa, wa, mon));
+        assert!(!super::ficou_na_area_antiga(false, super::RECT { top: -743, ..presa }, wa, mon)); // já encaixada
+        assert!(!super::ficou_na_area_antiga(false, presa, mon, mon)); // nada reservado
+        assert!(!super::ficou_na_area_antiga(true, presa, wa, mon)); // sem barra de título: tela cheia
+        assert!(!super::ficou_na_area_antiga(false, mon, wa, mon)); // jogo sem borda
+    }
+
+    #[test]
+    fn max_retry_preserves_attempts_for_same_work_area_and_reapplies_once() {
+        assert_eq!(super::decide_max_retry(0, false, 0, false), super::MaxRetry::SetPos);
+        assert_eq!(super::decide_max_retry(1, true, 100, false), super::MaxRetry::Wait);
+        assert_eq!(super::decide_max_retry(1, true, 400, false), super::MaxRetry::ReapplyWorkArea);
+        assert_eq!(super::decide_max_retry(2, true, 400, false), super::MaxRetry::GiveUp);
+        assert_eq!(super::decide_max_retry(1, true, 400, true), super::MaxRetry::GiveUp);
+        assert_eq!(super::decide_max_retry(3, false, 400, false), super::MaxRetry::GiveUp);
+
+        let mut antes = std::collections::HashMap::new();
+        let mut antes_wa = std::collections::HashMap::new();
+        let mut feitas = vec![42isize];
+        let wa1 = super::RECT { left: 0, top: 24, right: 1920, bottom: 1080 };
+        let wa2 = super::RECT { left: 0, top: 28, right: 1920, bottom: 1080 };
+        antes.insert(42, (wa1, 1, 100));
+        antes_wa.insert(42, wa1);
+        super::sync_work_area_tracking(&mut antes, &mut antes_wa, &mut feitas, 42, wa1);
+        assert_eq!(antes.get(&42).map(|x| x.1), Some(1));
+        assert!(feitas.contains(&42));
+        super::sync_work_area_tracking(&mut antes, &mut antes_wa, &mut feitas, 42, wa2);
+        assert!(!antes.contains_key(&42));
+        assert!(!feitas.contains(&42));
     }
 
     #[test]
@@ -479,9 +565,8 @@ pub fn clamp_agora() {
     if shell::foto() || shell::setting("limitar_janelas", "1") != "1" {
         return;
     }
-    let st = s();
-    st.feitas.clear();
-    st.antes.clear();
+    // Keep st.antes / st.feitas when a window's monitor work area hasn't changed (#1605), so scheduled rechecks
+    // don't reset the retry counter after Win+L unlock. maximizada() resets entries when wa changes or unmaximizes.
     unsafe extern "system" fn enum_snap(h: HWND, _: LPARAM) -> BOOL {
         if IsZoomed(h).as_bool() {
             maximizada(h);
@@ -552,6 +637,7 @@ pub fn stop() {
     }
     st.rechecks.clear();
     st.antes.clear();
+    st.antes_wa.clear();
     st.saiu_max.clear();
     st.era_max.clear();
     st.feitas.clear();
@@ -562,6 +648,51 @@ enum MaxAction {
     ClearClip,
     ClipToWorkArea,
     MoveToWorkArea,
+}
+
+/// maximizada pelo Windows no monitor inteiro (as bordas de redimensionar para fora dos quatro lados) com a área de
+/// trabalho já menor. Sem barra de título é tela cheia (F11), e exatamente do tamanho do monitor é jogo sem borda
+fn ficou_na_area_antiga(sem_titulo: bool, wr: RECT, wa: RECT, m: RECT) -> bool {
+    !sem_titulo && wa != m && wr.left < m.left && wr.top < m.top && wr.right > m.right && wr.bottom > m.bottom
+}
+/// No arranque o Explorador devolve a área dos outros monitores por um instante e as maximizadas crescem até o monitor
+/// inteiro. O aviso do apply_work_area não as encolhe de volta (o Windows só reencaixa quando a janela é ativada): ficavam
+/// por cima da barra de menus, as com moldura própria (Chromium, Electron) contavam como tela cheia e a barra e o Dock
+/// sumiam daquele monitor. Vão para a área nova sem ativar; só logo depois de a área mudar, e até 3 vezes. Devolve true
+/// se mexeu
+unsafe fn reencaixa_area_antiga(h: HWND) -> bool {
+    if !principal::area_mudou_ha_pouco() {
+        return false;
+    }
+    let hm = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let mut wr = RECT::default();
+    if !GetMonitorInfoW(hm, &mut mi).as_bool() || GetWindowRect(h, &mut wr).is_err() {
+        return false;
+    }
+    let sem_titulo = GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION.0 != WS_CAPTION.0;
+    if !ficou_na_area_antiga(sem_titulo, wr, mi.rcWork, mi.rcMonitor) {
+        return false;
+    }
+    let st = s();
+    if st.antes.len() > 64 {
+        st.antes.clear();
+    }
+    let now = GetTickCount();
+    let a = st.antes.entry(h.0 as isize).or_insert((RECT::default(), 0, 0));
+    if a.1 >= 3 {
+        return false;
+    }
+    if a.1 > 0 && now.wrapping_sub(a.2) < 300 {
+        return true; // a correção ainda não chegou
+    }
+    *a = (wr, a.1 + 1, now);
+    let (wa, m) = (mi.rcWork, mi.rcMonitor);
+    let (l, t) = (wa.left + wr.left - m.left, wa.top + wr.top - m.top);
+    let (d, b) = (wa.right + wr.right - m.right, wa.bottom + wr.bottom - m.bottom);
+    let _ = SetWindowPos(h, None, l, t, d - l, b - t, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+    log!("limites: maximizada '{}' ficou na área antiga: volta para a área de trabalho", shell::class_name(h));
+    true
 }
 
 /// `cliente`: a área do app na tela. Cobrindo o monitor inteiro é tela cheia (como no principal::is_fullscreen, que
@@ -587,15 +718,48 @@ fn decide_maximized_action(sem_titulo: bool, cliente: RECT, fb: RECT, wa: RECT, 
         return MaxAction::Ignore;
     }
     // Captioned maximized window whose DWM frame protrudes outside the work area
-    // (e.g. Qt window reset to full monitor rect on Win+L unlock, #641): move it back to wa.
-    if fb.top < wa.top - borda || fb.bottom > wa.bottom + borda {
+    // (e.g. Qt window reset to full monitor rect on Win+L unlock, #641) or stops
+    // short of wa.bottom leaving a bottom gap: move it back to wa via SetWindowPos.
+    if fb.top < wa.top - borda || fb.bottom > wa.bottom + borda || fb.bottom < wa.bottom - borda {
         return MaxAction::MoveToWorkArea;
     }
-    // Frame fits wa, but client area still paints above wa.top / fb.top (custom-chrome meeting bar): clip.
-    if topo_cliente < wa.top && topo_cliente < fb.top {
+    // Frame fits wa, but client area still paints above wa.top / fb.top (custom-chrome meeting bar, #1621): clip.
+    if topo_cliente < wa.top && topo_cliente <= fb.top {
         return MaxAction::ClipToWorkArea;
     }
     MaxAction::Ignore
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaxRetry {
+    Wait,
+    SetPos,
+    ReapplyWorkArea,
+    GiveUp,
+}
+
+fn decide_max_retry(attempts: i32, same_rect: bool, elapsed_ms: u32, sem_titulo: bool) -> MaxRetry {
+    if attempts > 0 && same_rect && elapsed_ms < 300 {
+        return MaxRetry::Wait;
+    }
+    if attempts >= 3 || (attempts >= 2 && same_rect) || (attempts >= 1 && same_rect && sem_titulo) {
+        return MaxRetry::GiveUp;
+    }
+    if attempts == 1 && same_rect && !sem_titulo {
+        return MaxRetry::ReapplyWorkArea;
+    }
+    MaxRetry::SetPos
+}
+
+fn sync_work_area_tracking(antes: &mut HashMap<isize, (RECT, i32, u32)>, antes_wa: &mut HashMap<isize, RECT>, feitas: &mut Vec<isize>, k: isize, wa: RECT) {
+    if antes_wa.get(&k) != Some(&wa) {
+        feitas.retain(|x| *x != k);
+        antes.remove(&k);
+        if antes_wa.len() > 64 {
+            antes_wa.clear();
+        }
+        antes_wa.insert(k, wa);
+    }
 }
 
 /// maximizada por cima da barra de menus e do Dock (issue #24): volta para a área de trabalho, com as bordas invisíveis
@@ -632,13 +796,17 @@ pub fn maximizada(h: HWND) {
             tira_recorte(h);
             st.feitas.retain(|x| *x != k);
             st.antes.remove(&k);
+            st.antes_wa.remove(&k);
             return;
         }
-        if !IsWindowVisible(h).as_bool() || apps::is_shell_window(h) || st.feitas.contains(&k) {
+        if !IsWindowVisible(h).as_bool() || apps::is_shell_window(h) {
             return;
         }
         // como no clamp: o que o Organizador estacionou fora da tela e os programas em que o WacOS não toca (#550)
         if palco::estacionada(h) || crate::janelas::fora_de_tudo(h) || crate::jogo::e_do_jogo(h) {
+            return;
+        }
+        if reencaixa_area_antiga(h) {
             return;
         }
         if !GetPropW(h, w!("MacJanela")).is_invalid() && !TODAS.load(std::sync::atomic::Ordering::Relaxed) {
@@ -649,6 +817,10 @@ pub fn maximizada(h: HWND) {
         let sem_titulo = GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION.0 != WS_CAPTION.0;
         let hm = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
         let wa = principal::work_area_for(hm);
+        sync_work_area_tracking(&mut st.antes, &mut st.antes_wa, &mut st.feitas, k, wa);
+        if st.feitas.contains(&k) {
+            return;
+        }
         let mut wr = RECT::default();
         // fora da tela de propósito (o alerta do Mac esconde a caixa original em -32000)
         if GetWindowRect(h, &mut wr).is_err() || wr.left <= -30000 || wr.top <= -30000 {
@@ -713,17 +885,25 @@ pub fn maximizada(h: HWND) {
         }
         let now = GetTickCount();
         let a = st.antes.entry(k).or_insert((RECT::default(), 0, 0));
-        if a.1 > 0 && a.0 == wr && now.wrapping_sub(a.2) < 300 {
-            return; // a correção ainda não chegou
-        }
-        if a.1 >= 3 || (a.1 > 0 && a.0 == wr) {
-            st.feitas.push(k);
-            log!("limites: maximizada '{}' fica onde o programa quer (insistiu)", shell::class_name(h));
-            return;
-        }
-        *a = (wr, a.1 + 1, now);
         let (dl, dt, dr, db) = (fb.left - wr.left, fb.top - wr.top, wr.right - fb.right, wr.bottom - fb.bottom);
-        let _ = SetWindowPos(h, None, wa.left - dl, wa.top - dt, (wa.right - wa.left) + dl + dr, (wa.bottom - wa.top) + dt + db, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
-        log!("limites: maximizada '{}' por cima da barra/do Dock: volta para a área de trabalho", shell::class_name(h));
+        match decide_max_retry(a.1, a.0 == wr, now.wrapping_sub(a.2), sem_titulo) {
+            MaxRetry::Wait => return,
+            MaxRetry::GiveUp => {
+                st.feitas.push(k);
+                log!("limites: maximizada '{}' fica onde o programa quer (insistiu)", shell::class_name(h));
+                return;
+            }
+            MaxRetry::ReapplyWorkArea => {
+                *a = (wr, a.1 + 1, now);
+                let _ = PostMessageW(h, WM_SETTINGCHANGE, WPARAM(SPI_SETWORKAREA.0 as usize), LPARAM(0));
+                let _ = SetWindowPos(h, None, wa.left - dl, wa.top - dt, (wa.right - wa.left) + dl + dr, (wa.bottom - wa.top) + dt + db, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS);
+                log!("limites: maximizada '{}' não moveu; reaplicando área de trabalho", shell::class_name(h));
+            }
+            MaxRetry::SetPos => {
+                *a = (wr, a.1 + 1, now);
+                let _ = SetWindowPos(h, None, wa.left - dl, wa.top - dt, (wa.right - wa.left) + dl + dr, (wa.bottom - wa.top) + dt + db, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+                log!("limites: maximizada '{}' por cima da barra/do Dock: volta para a área de trabalho", shell::class_name(h));
+            }
+        }
     }
 }

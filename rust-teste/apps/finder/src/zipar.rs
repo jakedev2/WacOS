@@ -187,9 +187,43 @@ pub fn comprime(paths: &[String], zip: &str) -> Result<usize, String> {
     }
 }
 
+fn stream_of_origin(path: &Path) -> std::path::PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(":Zone.Identifier");
+    p.into()
+}
+
+pub fn read_origin_mark(path: &Path) -> Option<Vec<u8>> {
+    fs::read(stream_of_origin(path))
+        .ok()
+        .filter(|o| !o.is_empty() && o.len() <= 4096)
+}
+
+pub fn write_origin_mark(path: &Path, origin: &[u8]) {
+    // On non-NTFS volumes (e.g. FAT32), alternate data streams aren't supported.
+    let _ = fs::write(stream_of_origin(path), origin);
+}
+
+pub fn apply_origin_mark_recursive(dir: &Path, origin: &[u8]) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            apply_origin_mark_recursive(&path, origin);
+        } else if ft.is_file() {
+            write_origin_mark(&path, origin);
+        }
+    }
+}
+
 /// extrai `zip` dentro da pasta `dest` (que já existe); nomes perigosos (".." ou caminho absoluto) são ignorados
 pub fn extrai(zip: &str, dest: &str) -> Result<(), String> {
     let _tarefa = Tarefa::nova(MODO_EXPANDE);
+    let origin = read_origin_mark(Path::new(zip));
     let f = File::open(zip).map_err(|e| e.to_string())?;
     let mut a = ZipArchive::new(f).map_err(|e| e.to_string())?;
     TOTAL.store((0..a.len()).map(|i| a.by_index_raw(i).map(|e| e.size()).unwrap_or(0)).sum(), Ordering::Relaxed);
@@ -206,6 +240,10 @@ pub fn extrai(zip: &str, dest: &str) -> Result<(), String> {
         }
         let mut out = File::create(&alvo).map_err(|e| e.to_string())?;
         copia(&mut e, &mut out).map_err(|e| e.to_string())?;
+        drop(out);
+        if let Some(origin) = &origin {
+            write_origin_mark(&alvo, origin);
+        }
     }
     Ok(())
 }
@@ -248,5 +286,52 @@ mod tests {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir(target).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn extrai_copies_zone_identifier_to_extracted_files() {
+        let dir = std::env::temp_dir().join(format!("wacos-zip-zone-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let src_dir = dir.join("sub");
+        let src_file = src_dir.join("app.exe");
+        fs::write(&src_file, b"MZ-test").unwrap();
+
+        let zip = dir.join("downloaded.zip");
+        let zip_s = zip.to_string_lossy().into_owned();
+        assert_eq!(comprime(&[src_dir.to_string_lossy().into_owned()], &zip_s).unwrap(), 0);
+
+        let mark = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+        write_origin_mark(&zip, mark);
+
+        let out_dir = dir.join("extracted");
+        fs::create_dir(&out_dir).unwrap();
+        extrai(&zip_s, &out_dir.to_string_lossy()).unwrap();
+
+        let extracted_file = out_dir.join("sub").join("app.exe");
+        assert_eq!(fs::read(&extracted_file).unwrap(), b"MZ-test");
+        assert_eq!(read_origin_mark(&extracted_file).as_deref(), Some(mark.as_slice()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_origin_mark_recursive_tags_nested_files() {
+        let dir = std::env::temp_dir().join(format!("wacos-zip-zone-rec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let nested = dir.join("a").join("b");
+        fs::create_dir_all(&nested).unwrap();
+        let top_file = dir.join("top.txt");
+        let deep_file = nested.join("tool.exe");
+        fs::write(&top_file, b"top").unwrap();
+        fs::write(&deep_file, b"deep").unwrap();
+
+        let mark = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+        apply_origin_mark_recursive(&dir, mark);
+
+        assert_eq!(read_origin_mark(&top_file).as_deref(), Some(mark.as_slice()));
+        assert_eq!(read_origin_mark(&deep_file).as_deref(), Some(mark.as_slice()));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

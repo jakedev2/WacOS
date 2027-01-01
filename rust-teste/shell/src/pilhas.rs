@@ -915,10 +915,13 @@ fn list(max: usize) -> Vec<String> {
     if s().apps {
         return list_apps(max);
     }
-    // modo foto: --ajuste=pilha_pasta_teste=<pasta> fotografa outra pasta (nomes longos, muitos arquivos)
     let teste = if shell::foto() { shell::setting("pilha_pasta_teste", "") } else { String::new() };
-    let d = if teste.is_empty() { menubar::known_folder(&FOLDERID_Downloads) } else { teste };
-    let order = shell::setting("pilha_ordem", "adicao");
+    listar_downloads(max, &shell::setting("pilha_ordem", "adicao"), &teste)
+}
+
+/// Sem acesso ao estado da interface: a prévia do Dock roda na thread dos ícones.
+pub fn listar_downloads(max: usize, order: &str, pasta: &str) -> Vec<String> {
+    let d = if pasta.is_empty() { menubar::known_folder(&FOLDERID_Downloads) } else { pasta.to_string() };
     struct E {
         path: String,
         name: String,
@@ -945,7 +948,7 @@ fn list(max: usize) -> Vec<String> {
             v.push(E { path: format!("{d}\\{name}"), name, ext, made, modi });
         }
     }
-    match order.as_str() {
+    match order {
         "nome" => v.sort_by_key(|a| a.name.to_lowercase()),
         "modificacao" => v.sort_by(|a, b| b.modi.cmp(&a.modi)),
         "tipo" => v.sort_by(|a, b| a.ext.cmp(&b.ext).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))),
@@ -1023,14 +1026,22 @@ pub fn menu(anchor: POINT) -> i32 {
     }
     0
 }
-/// os primeiros arquivos de Downloads na ordem escolhida (a pilha no Dock)
-pub fn recentes(max: usize) -> Vec<String> {
-    let st = s();
-    let a = st.apps;
-    st.apps = false;
-    let v = list(max);
-    st.apps = a;
-    v
+#[test]
+fn previa_downloads_respeita_ordem_e_limite() {
+    let dir = std::env::temp_dir().join(format!("wacos-stack-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    for nome in ["b.txt", "a.tmp", "c.jpg", "a.jpg", ".oculto"] {
+        std::fs::write(dir.join(nome), []).unwrap();
+    }
+    let pasta = dir.to_str().unwrap();
+    let nomes = listar_downloads(2, "nome", pasta);
+    let tipos = listar_downloads(2, "tipo", pasta);
+    for nome in ["b.txt", "a.tmp", "c.jpg", "a.jpg", ".oculto"] {
+        std::fs::remove_file(dir.join(nome)).unwrap();
+    }
+    std::fs::remove_dir(&dir).unwrap();
+    assert_eq!(nomes, [format!("{pasta}\\a.jpg"), format!("{pasta}\\b.txt")]);
+    assert_eq!(tipos, [format!("{pasta}\\a.jpg"), format!("{pasta}\\c.jpg")]);
 }
 pub fn show(anchor: POINT) {
     show_stack(anchor, false);

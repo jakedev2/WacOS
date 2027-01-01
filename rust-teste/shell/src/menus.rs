@@ -138,7 +138,8 @@ struct S {
     sub_from: u32,
     sub_idx: i32,
     sub_try: i32,
-    choose_native: HWND,
+    choose_from: u32,
+    choose_id: u32,
     choose_pos: u32,
     choose_idx: i32,
     choose_try: i32,
@@ -338,31 +339,32 @@ fn rotulo_sistema(id: u32) -> Option<(String, &'static str)> {
     };
     Some((comum::idioma::tr_pick(pt_, en), atalho))
 }
-fn read_items(l: &mut Level) {
-    l.items.clear();
+fn read_items(menu: HMENU) -> Vec<Item> {
+    let mut items = Vec::<Item>::new();
     unsafe {
-        let n = GetMenuItemCount(l.menu);
+        let n = GetMenuItemCount(menu);
         // o menu do sistema: todos os comandos de janela que ele sempre tem (os IDs SC_*), não só um parecido
         let sistema = {
-            let ids: Vec<u32> = (0..n.max(0)).map(|k| GetMenuItemID(l.menu, k)).collect();
+            let ids: Vec<u32> = (0..n.max(0)).map(|k| GetMenuItemID(menu, k)).collect();
             [SC_MOVE, SC_MINIMIZE, SC_CLOSE].iter().all(|c| ids.iter().any(|&i| i & 0xFFF0 == *c && i != u32::MAX))
         };
         for k in 0..n.max(0) as u32 {
             let mut buf = [0u16; 512];
             let mut mi = MENUITEMINFOW { cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_FTYPE | MIIM_STATE | MIIM_SUBMENU | MIIM_STRING | MIIM_ID, dwTypeData: PWSTR(buf.as_mut_ptr()), cch: 511, ..Default::default() };
-            if GetMenuItemInfoW(l.menu, k, true, &mut mi).is_err() {
-                continue;
+            if GetMenuItemInfoW(menu, k, true, &mut mi).is_err() {
+                return Vec::new();
             }
             let mut it = Item { pos: k, ..Default::default() };
             if mi.fType.0 & MFT_SEPARATOR.0 != 0 {
-                if l.items.last().is_none_or(|x| x.sep) {
+                if items.last().is_none_or(|x| x.sep) {
                     continue; // sem separadores repetidos
                 }
                 it.sep = true;
             } else {
                 let t = from_w(&buf);
-                if t.is_empty() {
-                    continue; // desenhado pelo próprio programa, sem texto: fica de fora
+                // Uma lista parcial perde comandos do aplicativo. Devolva o popup inteiro.
+                if t.is_empty() || mi.fType.0 & MFT_OWNERDRAW.0 != 0 {
+                    return Vec::new();
                 }
                 (it.label, it.shortcut) = clean(&t);
                 if let Some((rot, atalho)) = rotulo_sistema(mi.wID).filter(|_| sistema && mi.hSubMenu.is_invalid()) {
@@ -376,13 +378,28 @@ fn read_items(l: &mut Level) {
                 it.radio = mi.fType.0 & MFT_RADIOCHECK.0 != 0;
                 it.sub = !mi.hSubMenu.is_invalid();
             }
-            l.items.push(it);
+            items.push(it);
         }
     }
-    while l.items.last().is_some_and(|x| x.sep) {
-        l.items.pop();
+    while items.last().is_some_and(|x| x.sep) {
+        items.pop();
+    }
+    items
+}
+
+#[test]
+fn popup_misto_fica_nativo() {
+    unsafe {
+        let menu = CreatePopupMenu().unwrap();
+        AppendMenuW(menu, MF_STRING, 1, w!("Arquivo")).unwrap();
+        assert_eq!(read_items(menu).len(), 1);
+        AppendMenuW(menu, MF_OWNERDRAW, 2, None).unwrap();
+        let nativo = read_items(menu).is_empty();
+        DestroyMenu(menu).unwrap();
+        assert!(nativo);
     }
 }
+
 fn formats() -> (IDWriteTextFormat, IDWriteTextFormat) {
     let st = s();
     if st.tf_icon.is_none() {
@@ -1009,6 +1026,31 @@ fn our_settings_page(native: HWND, it: &Item) -> &'static str {
         _ => "",
     }
 }
+// #1434: o programa pode reconstruir o menu enquanto esperamos a tecla.
+fn comando_ativo(menu: HMENU, pos: u32) -> Option<u32> {
+    let mut mi = MENUITEMINFOW {
+        cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+        fMask: MIIM_ID | MIIM_STATE | MIIM_FTYPE | MIIM_SUBMENU,
+        ..Default::default()
+    };
+    unsafe { GetMenuItemInfoW(menu, pos, true, &mut mi).ok()? };
+    (mi.hSubMenu.is_invalid() && mi.fType.0 & MFT_SEPARATOR.0 == 0
+        && mi.fState.0 & (MFS_DISABLED.0 | MFS_GRAYED.0) == 0).then_some(mi.wID)
+}
+
+#[test]
+fn comando_ativo_ignora_itens_inativos() {
+    unsafe {
+        let menu = CreatePopupMenu().unwrap();
+        AppendMenuW(menu, MF_STRING, 23, w!("Abrir")).unwrap();
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 24, w!("Salvar")).unwrap();
+        assert_eq!(comando_ativo(menu, 0), Some(23));
+        assert_eq!(comando_ativo(menu, 1), None);
+        assert_eq!(comando_ativo(menu, 2), None);
+        DestroyMenu(menu).unwrap();
+    }
+}
+
 fn choose(li: usize, idx: i32) {
     let st = s();
     let it = st.levels[li].items[idx as usize].clone();
@@ -1039,8 +1081,14 @@ fn choose(li: usize, idx: i32) {
     paint(l);
     // alguns programas ignoram a tecla (Omnisphere): se o menu ainda estiver aberto em 250 ms, o clique interno
     log!("menu: escolhido \"{}\"", it.label);
+    let comando = comando_ativo(l.menu, it.pos);
     native_key(l.native, VK_RETURN);
-    st.choose_native = l.native;
+    let Some(id) = comando else {
+        unsafe { let _ = KillTimer(st.host, T_CHOOSECHECK); }
+        return;
+    };
+    st.choose_from = l.id;
+    st.choose_id = id;
     st.choose_pos = it.pos;
     st.choose_idx = idx;
     st.choose_try = 0;
@@ -1195,10 +1243,9 @@ fn show_native(h: HWND) {
 }
 fn open_level(native: HWND, menu: HMENU, nr: RECT) {
     let st = s();
-    st.last_native = native;
     st.next_id += 1;
     let mut l = Box::new(Level { id: st.next_id, native, menu, wnd: HWND::default(), back: HWND::default(), s: ui::GpuSurface::default(), glass: false, clipped: false, items: Vec::new(), hover: -1, w: 0.0, h: 0.0, text_l: TEXTL, view: 0.0, scroll: 0.0, scale: 1.0, liq: false, surgir: Default::default(), rel: Default::default(), morf: false, origem: rf(0.0, 0.0, 0.0, 0.0), hov: Vec::new(), hov_rel: Default::default() });
-    read_items(&mut l);
+    l.items = read_items(menu);
     unsafe {
         if l.items.is_empty() || shell::native_for(native, "native_menu_apps") {
             log!("menu: usando o menu nativo ({} itens)", GetMenuItemCount(menu));
@@ -1261,6 +1308,8 @@ fn open_level(native: HWND, menu: HMENU, nr: RECT) {
             show_native(native);
             return;
         }
+        st.last_native = native;
+        start_hooks();
         // duas janelas: atrás o vidro (do Shell: recorte arredondado liso de 12; sem ele, o acrílico do Windows), na frente
         // o menu desenhado na GPU
         let hi = shell::inst();
@@ -1366,6 +1415,10 @@ unsafe extern "system" fn on_create(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32,
     if String::from_utf16_lossy(&c[..n.max(0) as usize]) != "#32768" {
         return;
     }
+    // O evento de criação pode chegar depois da devolução do menu ao aplicativo.
+    if !GetPropW(h, w!("ShellMenuLivre")).0.is_null() {
+        return;
+    }
     let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
     if ex & WS_EX_LAYERED.0 as isize == 0 {
         SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
@@ -1453,7 +1506,6 @@ unsafe extern "system" fn on_menu(_: HWINEVENTHOOK, ev: u32, h: HWND, _: i32, _:
                 show_native(h);
                 return;
             }
-            start_hooks();
             open_level(h, menu, nr);
         }
         EVENT_SYSTEM_MENUPOPUPEND => {
@@ -1543,10 +1595,12 @@ unsafe extern "system" fn host_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> L
             }
             T_CHOOSECHECK => {
                 let _ = KillTimer(h, T_CHOOSECHECK);
-                let nat = st.choose_native;
-                // fechou (o programa recebeu) ou o mouse já está em outro item: não insiste
-                let Some(li) = level_idx_of(nat) else { return LRESULT(0) };
-                if !IsWindow(nat).as_bool() || !IsWindowVisible(nat).as_bool() || st.levels[li].hover != st.choose_idx {
+                let Some(li) = level_by_id(st.choose_from) else { return LRESULT(0) };
+                let l = &st.levels[li];
+                let nat = l.native;
+                if !IsWindow(nat).as_bool() || !IsWindowVisible(nat).as_bool() || l.hover != st.choose_idx
+                    || comando_ativo(l.menu, st.choose_pos) != Some(st.choose_id)
+                {
                     return LRESULT(0);
                 }
                 st.choose_try += 1;
@@ -1701,12 +1755,23 @@ unsafe extern "system" fn mv_tick(_: HWND, _: u32, _: usize, _: u32) {
         st.mv_timer = 0;
     }
 }
+/// Mantém o vidro da animação em mola dentro da janela do menu para não cortar as pontas arredondadas no overshoot.
+fn clamp_glass_rect(shape: RectF, fw: f32, fh: f32, raio: f32) -> (RectF, f32) {
+    let (fw, fh) = (fw.max(0.0), fh.max(0.0));
+    let left = shape.left.clamp(0.0, fw);
+    let right = shape.right.clamp(left, fw);
+    let top = shape.top.clamp(0.0, fh);
+    let bottom = shape.bottom.clamp(top, fh);
+    let r_max = ((right - left).min(bottom - top) * 0.5).max(0.0);
+    (rf(left, top, right, bottom), raio.clamp(0.0, r_max))
+}
 /// um quadro do vidro de um menu de contexto crescendo; false = parou
 fn mv_liq_quadro(v: &mut MenuVidro) -> bool {
     let dt = v.rel.dt();
     let (fw, fh) = (v.w as f32 / v.k, v.h as f32 / v.k);
     let q = v.surgir.passo(true, v.origem, rf(0.0, 0.0, fw, fh), 22.0, dt);
-    let g = comum::liquido::Vidro::new(q.shape, comum::liquido::Corner::Radius(q.raio), comum::liquido::material_popup(q.t)).presence(q.presence).darkness(v.dark as u32 as f32);
+    let (shape, raio) = clamp_glass_rect(q.shape, fw, fh, q.raio);
+    let g = comum::liquido::Vidro::new(shape, comum::liquido::Corner::Radius(raio), comum::liquido::material_popup(q.t)).presence(q.presence).darkness(v.dark as u32 as f32);
     let pcs = [backdrop::Piece { r: rf(0.0, 0.0, v.w as f32, v.h as f32), radius: v.radius as f32, camadas: vec![backdrop::Camada::Vidro(g, 0)], ..Default::default() }];
     backdrop::set_menu(v.back, v.w as f32, v.h as f32, &pcs, clear_menu_tint(v.dark, 0.5), 4.0);
     if !q.movendo {
@@ -1887,5 +1952,23 @@ pub fn foto(tela_w: f32, tela_h: f32) {
             paint_on(&l, &dc);
         }
         ui::gpu_end(&mut l.s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clamp_glass_rect, rf};
+
+    #[test]
+    fn clamp_glass_rect_keeps_interior_and_caps_overshoot() {
+        // Inside bounds: untouched
+        let (r, rad) = clamp_glass_rect(rf(10.0, 2.0, 190.0, 38.0), 200.0, 40.0, 16.0);
+        assert_eq!((r.left, r.top, r.right, r.bottom, rad), (10.0, 2.0, 190.0, 38.0, 16.0));
+        // Spring overshoot past all four edges: clamped inside window with pill radius intact
+        let (r, rad) = clamp_glass_rect(rf(-3.5, -1.0, 204.2, 42.5), 200.0, 40.0, 22.0);
+        assert_eq!((r.left, r.top, r.right, r.bottom, rad), (0.0, 0.0, 200.0, 40.0, 20.0));
+        // Degenerate zero-size window: safe
+        let (r, rad) = clamp_glass_rect(rf(-2.0, -2.0, 5.0, 5.0), 0.0, 0.0, 12.0);
+        assert_eq!((r.left, r.top, r.right, r.bottom, rad), (0.0, 0.0, 0.0, 0.0, 0.0));
     }
 }

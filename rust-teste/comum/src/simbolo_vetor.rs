@@ -9,6 +9,7 @@
 //!   R x y w h k t      contorno de retângulo      l x1 y1 x2 y2 t    linha de ponta redonda
 //!   p t x1 y1 x2 y2 …  linha quebrada aberta      q t x1 y1 …        contorno fechado
 //!   f x1 y1 x2 y2 …    polígono cheio (cantos levemente arredondados)
+//!   B x0 y0 c1x c1y c2x c2y x y …  curva Bézier cúbica fechada e cheia
 //!   a x y r a0 a1 t    arco com traço             A x y r a0 a1      fatia cheia
 //!   g x y tam peso it c  o caractere `c` da Segoe UI (peso 400/700, it = 1 itálico), com a base em y
 //!   "-" antes do comando recorta em vez de somar; "s" passa para a camada secundária (mais apagada)
@@ -30,7 +31,7 @@ const TABELA: &[(&str, &str)] = &[
     ("airpods.gen3", "e 7.5 7 3.6 4.2;r 3.6 8 2.6 12.5 1.3;-e 8.3 6.5 1.3 1.6;e 16.5 7 3.6 4.2;r 17.8 8 2.6 12.5 1.3;-e 15.7 6.5 1.3 1.6"),
     ("antenna.radiowaves.left.and.right", "c 12 9 1.8;l 12 11 12 21 2;a 12 9 5 145 215 1.8;a 12 9 5 -35 35 1.8;a 12 9 9 145 215 1.8;a 12 9 9 -35 35 1.8"),
     ("apple.intelligence", "a 12 12 9 0 360 1.7;e 12 7.2 3.2 4.8;-e 12 7.2 1.8 3.4;e 12 16.8 3.2 4.8;-e 12 16.8 1.8 3.4;e 7.2 12 4.8 3.2;-e 7.2 12 3.4 1.8;e 16.8 12 4.8 3.2;-e 16.8 12 3.4 1.8"),
-    ("apple.logo", "e 8.6 14 5.4 6.8;e 15.4 14 5.4 6.8;-c 21.5 11.5 3.2;-c 12 6.2 2.3;e 13.8 4.2 1.5 2.8"),
+    ("apple.logo", "B 12 7.65 13.3 7.65 14.45 6.2 16.4 6.2 18.25 6.2 19.65 7.1 20.45 8.35 18.55 9.45 17.4 10.65 17.4 12.35 17.4 14.1 18.65 15.35 20.9 15.85 20.3 17.85 19.25 19.75 18.1 21.15 17.15 22.3 16.15 22.9 15.05 22.9 13.85 22.9 13.15 22.1 12 22.1 10.85 22.1 10.15 22.9 8.95 22.9 7.85 22.9 6.8 22.25 5.85 21.05 4.15 18.85 3.1 15.7 3.1 12.6 3.1 8.95 5.2 6.2 7.65 6.2 9.55 6.2 10.7 7.65 12 7.65;B 11.85 6.2 14.35 6.35 16.15 4.1 15.95 1.15 13.55 1.3 11.65 3.65 11.85 6.2"),
     ("arrow.counterclockwise", "a 12 13 8 -60 210 2;f 2.2 9 9 11.5 4.2 5.2"),
     ("arrow.down.circle.fill", "c 12 12 10;-l 12 6.5 12 16 2;-p 2 7.5 12 12 16.5 16.5 12"),
     ("arrow.uturn.backward", "p 2 4 9 15 9 16.5 9 20 12.5 20 15.5 16.5 19 9 19;p 2 8 5 4 9 8 13"),
@@ -387,6 +388,18 @@ unsafe fn primitiva(f: &ID2D1Factory, cmd: &str, v: &[f32], texto: &str) -> Opti
             // cantos de leve arredondados, como nos símbolos (meia unidade de traço por fora)
             let borda = tracar(f, &g, 0.9)?;
             unir(f, &g, &borda, D2D1_COMBINE_MODE_UNION)?
+        }
+        "B" => {
+            if v.len() < 8 {
+                return None;
+            }
+            caminho(f, |sk| {
+                sk.BeginFigure(pt(v[0], v[1]), D2D1_FIGURE_BEGIN_FILLED);
+                for c in v[2..].chunks(6).filter(|c| c.len() == 6) {
+                    sk.AddBezier(&D2D1_BEZIER_SEGMENT { point1: pt(c[0], c[1]), point2: pt(c[2], c[3]), point3: pt(c[4], c[5]) });
+                }
+                sk.EndFigure(D2D1_FIGURE_END_CLOSED);
+            })?
         }
         "a" => {
             let (c0, s0) = grau(n(3));

@@ -3,7 +3,8 @@
 //! um quarto de círculo antialiasado (alfa por pixel) no canto da tela. `cantos_tela_raio` (1 a 100 pt, padrão 12) é
 //! o raio em pontos, escalado pelo DPI de cada monitor. Não confundir com cantos.rs (Cantos Ativos).
 //! Ficam acima até das janelas em tela cheia (é o efeito pedido); somem enquanto um jogo está aberto (jogo.rs), para
-//! não atrapalhar a tela cheia exclusiva. Não saem nas capturas de tela.
+//! não atrapalhar a tela cheia exclusiva. Não usam WDA_EXCLUDEFROMCAPTURE porque isso faz gravadores como o
+//! NVIDIA ShadowPlay bloquearem a captura da área de trabalho como "app protegido".
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -120,7 +121,8 @@ fn fechar_todas() {
 fn criar_canto(x: i32, y: i32, r: i32, qual: u8) -> Option<HWND> {
     unsafe {
         let h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, CLASSE, w!(""), WS_POPUP, x, y, r, r, None, None, shell::inst(), None).ok()?;
-        let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+        // sem WDA_EXCLUDEFROMCAPTURE: isso marca as janelinhas como conteúdo protegido e bloqueia gravadores
+        // (ex.: NVIDIA App / ShadowPlay) com "A protected app is preventing desktop capture"
         let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: r, biHeight: -r, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
         let mem = CreateCompatibleDC(None);
         let mut bits = std::ptr::null_mut();

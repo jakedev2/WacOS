@@ -472,7 +472,7 @@ fn keep_top() {
     }
 }
 fn is_text_file(p: &str) -> bool {
-    [".txt", ".md", ".log", ".csv", ".json", ".xml", ".ini", ".cfg", ".yml", ".yaml", ".cpp", ".h", ".c", ".hpp", ".py", ".js", ".ts", ".ps1", ".cmd", ".bat", ".html", ".htm", ".css", ".reg", ".inc"].contains(&lower_ext(p).as_str())
+    comum::is_quicklook_text_ext(&lower_ext(p))
 }
 fn read_text(p: &str) -> Vec<u16> {
     use std::io::Read;

@@ -264,7 +264,72 @@ unsafe fn run_cmd(uia: &IUIAutomation, c: &Cmd) {
 }
 /// botões da barra de título da janela (sem id; o nome muda com o idioma do Windows)
 fn botao_da_barra(id: &str, name: &str) -> bool {
-    id.is_empty() && ["Minimize", "Maximize", "Close", "Restore", "Minimizar", "Maximizar", "Fechar", "Restaurar"].contains(&name)
+    if !id.is_empty() {
+        return false;
+    }
+    matches!(
+        name.trim().to_lowercase().as_str(),
+        "minimize" | "maximize" | "close" | "restore"
+            | "minimizar" | "maximizar" | "fechar" | "restaurar"
+            | "cerrar" | "restablecer"
+            | "schließen" | "minimieren" | "maximieren" | "wiederherstellen"
+            | "fermer" | "réduire" | "agrandir" | "restaurer"
+            | "chiudi" | "riduci a icona" | "ingrandisci" | "ripristina"
+            | "закрыть" | "свернуть" | "развернуть" | "восстановить"
+            | "zamknij" | "minimalizuj" | "maksymalizuj" | "przywróć"
+            | "kapat" | "simge durumuna küçült" | "ekranı kapla" | "önceki boyut"
+            | "닫기" | "최소화" | "최대화" | "이전 크기로 복원"
+            | "閉じる" | "最小化" | "最大化" | "元に戻す"
+            | "关闭" | "向下还原" | "關閉" | "還原"
+            | "sluiten" | "đóng"
+    )
+}
+fn eh_botao_de_interrupcao(id: &str, name: &str) -> bool {
+    !["eltCancelButton", "Minimize", "Maximize", "Close", "Restore", "SmallIcon"].contains(&id) && !botao_da_barra(id, name)
+}
+fn deve_expandir_detalhes(ja_expandiu: bool, expand_state_collapsed: Option<bool>, viu_detalhes: bool, nome: &str) -> bool {
+    if ja_expandiu {
+        return false;
+    }
+    if let Some(collapsed) = expand_state_collapsed {
+        return collapsed;
+    }
+    let l = nome.trim().to_lowercase();
+    if matches!(
+        l.as_str(),
+        "more details"
+            | "mais detalhes"
+            | "más detalles"
+            | "più dettagli"
+            | "plus de détails"
+            | "mehr details"
+            | "meer details"
+            | "подробнее"
+            | "자세히"
+            | "詳細"
+            | "详细信息"
+            | "詳細資訊"
+    ) {
+        return true;
+    }
+    if matches!(
+        l.as_str(),
+        "fewer details"
+            | "menos detalhes"
+            | "menos detalles"
+            | "meno dettagli"
+            | "moins de détails"
+            | "weniger details"
+            | "minder details"
+            | "кратко"
+            | "간단히"
+            | "詳細を非表示"
+            | "隐藏详细信息"
+            | "隱藏詳細資訊"
+    ) {
+        return false;
+    }
+    !viu_detalhes
 }
 unsafe fn read(uia: &IUIAutomation, cache: &IUIAutomationCacheRequest, all: &IUIAutomationCondition, h: isize, expanded: &mut HashSet<isize>, ditos: &mut HashSet<String>) -> WinSnap {
     let mut s_ = WinSnap { h, visible: IsWindowVisible(hw(h)).as_bool(), interrupted: false, tiles: Vec::new() };
@@ -272,65 +337,102 @@ unsafe fn read(uia: &IUIAutomation, cache: &IUIAutomationCacheRequest, all: &IUI
         return s_;
     }
     let Ok(root) = uia.ElementFromHandle(hw(h)) else { return s_ };
+    let mut display_btn: Option<(IUIAutomationElement, String)> = None;
+    let mut saw_details = false;
     if let Ok(arr) = root.FindAllBuildCache(TreeScope_Descendants, all, cache) {
         for i in 0..arr.Length().unwrap_or(0) {
             let Ok(e) = arr.GetElement(i) else { continue };
             let name = e.CachedName().map(|b| b.to_string()).unwrap_or_default();
             let id = e.CachedAutomationId().map(|b| b.to_string()).unwrap_or_default();
-            let ty = e.CachedControlType().unwrap_or_default();
             if id == "eltDisplayModeBtn" {
-                // "More details": abre os detalhes (tempo e itens restantes) uma vez
-                let l = name.to_lowercase();
-                if !expanded.contains(&h) && (l == "more details" || l == "mais detalhes") {
-                    invoke(&e);
-                }
-                expanded.insert(h);
+                display_btn = Some((e, name));
             } else if id.starts_with("eltTile") {
-                s_.tiles.push(Tile { win: h, id: id.clone(), interrupted: has(&name, "Interrupted") || has(&name, "Interrompid"), group: name, ..Default::default() });
-            } else if let Some(cur) = s_.tiles.last_mut() {
-                match id.as_str() {
-                    "eltStartText" => cur.start = name,
-                    "eltFirstLocation" => cur.from = name,
-                    "eltSecondLocation" => cur.to = name,
-                    "eltSummary" => cur.summary = name,
-                    "eltTimeRemaining" => cur.time = name,
-                    "eltItemsRemaining" => cur.remaining = name,
-                    "eltItemName" => cur.item = name,
-                    "eltPauseButton" => cur.pause_name = name,
-                    _ if id.starts_with("eltInterrupt") => cur.interrupted = true,
-                    "IdTileKeepSource" => {
-                        cur.interrupted = true;
-                        cur.conflito = true;
-                    }
-                    "IdTileKeepDest" | "IdTileDecideForEach" => cur.interrupted = true,
-                    "eltInterruptDescription" => {
-                        cur.interrupted = true;
-                        cur.perg_texto = name;
-                    }
-                    _ if ty == UIA_CheckBoxControlTypeId && !name.is_empty() => {
-                        let on = e.GetCachedPropertyValue(UIA_ToggleToggleStatePropertyId).ok().and_then(|v| i32::try_from(&v).ok()) == Some(1);
-                        cur.perg_checks.push((id.clone(), name, on));
-                    }
-                    // a frase com o nome do arquivo em conflito
-                    _ if ty == UIA_TextControlTypeId && (name.contains('"') || name.contains('“')) => cur.conflito_texto = name,
-                    // qualquer outro botão é uma pergunta (substituir, pular...): quem responde é a janela do Windows
-                    // (menos os da barra de título, que no modo sem a DLL faziam toda cópia parecer uma pergunta)
-                    _ if ty == UIA_ButtonControlTypeId && !["eltCancelButton", "Minimize", "Maximize", "Close", "Restore", "SmallIcon"].contains(&id.as_str()) && !botao_da_barra(&id, &name) => {
-                        cur.interrupted = true;
-                        if ditos.insert(format!("{id}|{name}")) {
-                            log!("progresso: botão de pergunta id='{id}' nome='{name}'");
+                let mut cur = Tile { win: h, id: id.clone(), interrupted: has(&name, "Interrupted") || has(&name, "Interrompid"), group: name, ..Default::default() };
+                // Lê só os descendentes deste bloco para que botões da barra de título (ex.: "Cerrar") não virem interrupção
+                if let Ok(kids) = e.FindAllBuildCache(TreeScope_Descendants, all, cache) {
+                    for j in 0..kids.Length().unwrap_or(0) {
+                        let Ok(k) = kids.GetElement(j) else { continue };
+                        let name = k.CachedName().map(|b| b.to_string()).unwrap_or_default();
+                        let id = k.CachedAutomationId().map(|b| b.to_string()).unwrap_or_default();
+                        let ty = k.CachedControlType().unwrap_or_default();
+                        match id.as_str() {
+                            "eltStartText" => cur.start = name,
+                            "eltFirstLocation" => cur.from = name,
+                            "eltSecondLocation" => cur.to = name,
+                            "eltSummary" => cur.summary = name,
+                            "eltTimeRemaining" | "eltItemsRemaining" | "eltItemName" => {
+                                if !name.is_empty() {
+                                    saw_details = true;
+                                }
+                                match id.as_str() {
+                                    "eltTimeRemaining" => cur.time = name,
+                                    "eltItemsRemaining" => cur.remaining = name,
+                                    _ => cur.item = name,
+                                }
+                            }
+                            "eltPauseButton" => cur.pause_name = name,
+                            "eltInterruptDescription" => {
+                                cur.interrupted = true;
+                                cur.perg_texto = name;
+                            }
+                            _ if id.starts_with("eltInterrupt") => cur.interrupted = true,
+                            "IdTileKeepSource" => {
+                                cur.interrupted = true;
+                                cur.conflito = true;
+                            }
+                            "IdTileKeepDest" | "IdTileDecideForEach" => cur.interrupted = true,
+                            _ if ty == UIA_CheckBoxControlTypeId && !name.is_empty() => {
+                                let on = k.GetCachedPropertyValue(UIA_ToggleToggleStatePropertyId).ok().and_then(|v| i32::try_from(&v).ok()) == Some(1);
+                                cur.perg_checks.push((id.clone(), name, on));
+                            }
+                            // a frase com o nome do arquivo em conflito
+                            _ if ty == UIA_TextControlTypeId && (name.contains('"') || name.contains('“')) => cur.conflito_texto = name,
+                            // qualquer outro botão dentro do bloco é uma pergunta (substituir, pular...)
+                            _ if ty == UIA_ButtonControlTypeId && eh_botao_de_interrupcao(&id, &name) => {
+                                cur.interrupted = true;
+                                if ditos.insert(format!("{id}|{name}")) {
+                                    log!("progresso: botão de pergunta id='{id}' nome='{name}'");
+                                }
+                                if !name.is_empty() && !cur.conflito {
+                                    cur.perg_btns.push((id.clone(), name, k.CachedHasKeyboardFocus().map(|b| b.as_bool()).unwrap_or(false)));
+                                }
+                            }
+                            _ => {}
                         }
-                        if !name.is_empty() && !cur.conflito {
-                            cur.perg_btns.push((id.clone(), name, e.CachedHasKeyboardFocus().map(|b| b.as_bool()).unwrap_or(false)));
-                        }
                     }
-                    _ => {}
                 }
+                s_.tiles.push(cur);
             }
         }
     }
+    if let Some((btn, name)) = display_btn {
+        let collapsed = btn
+            .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+            .ok()
+            .and_then(|p| p.CurrentExpandCollapseState().ok())
+            .map(|st| st == ExpandCollapseState_Collapsed);
+        if deve_expandir_detalhes(expanded.contains(&h), collapsed, saw_details, &name) {
+            invoke(&btn);
+        }
+        expanded.insert(h);
+    }
     s_.interrupted = s_.tiles.iter().any(|t| t.interrupted);
     s_
+}
+
+#[cfg(test)]
+#[test]
+fn expandir_detalhes_independe_do_idioma() {
+    assert!(deve_expandir_detalhes(false, Some(true), true, "anything"));
+    assert!(!deve_expandir_detalhes(false, Some(false), false, "More details"));
+    assert!(!deve_expandir_detalhes(true, Some(true), false, "More details"));
+    assert!(deve_expandir_detalhes(false, None, false, "Più dettagli"));
+    assert!(deve_expandir_detalhes(false, None, false, "Mehr Details"));
+    assert!(deve_expandir_detalhes(false, None, false, "More details"));
+    assert!(!deve_expandir_detalhes(false, None, false, "Meno dettagli"));
+    assert!(!deve_expandir_detalhes(false, None, false, "Fewer details"));
+    assert!(deve_expandir_detalhes(false, None, false, "Unknown locale label"));
+    assert!(!deve_expandir_detalhes(false, None, true, "Unknown locale label"));
 }
 fn worker() {
     unsafe {
@@ -1425,4 +1527,24 @@ pub fn foto(tela_w: f32, tela_h: f32) {
     let k = ui::foto_scale();
     st.s.foto_pos = ((tela_w - ww()) / 2.0 * k, tela_h / 3.0 * k);
     paint();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::eh_botao_de_interrupcao;
+
+    #[test]
+    fn botao_de_interrupcao_ignora_barra_de_titulo_em_outros_idiomas() {
+        assert!(!eh_botao_de_interrupcao("", "Cerrar"));
+        assert!(!eh_botao_de_interrupcao("", "Schließen"));
+        assert!(!eh_botao_de_interrupcao("", "Fermer"));
+        assert!(!eh_botao_de_interrupcao("", "닫기"));
+        assert!(!eh_botao_de_interrupcao("", "关闭"));
+        assert!(!eh_botao_de_interrupcao("Close", "Cerrar"));
+        assert!(!eh_botao_de_interrupcao("eltCancelButton", "Cancelar"));
+
+        assert!(eh_botao_de_interrupcao("eltInterruptSkipBtn", "Omitir"));
+        assert!(eh_botao_de_interrupcao("eltInterruptTryAgainBtn", "Reintentar"));
+        assert!(eh_botao_de_interrupcao("", "Reintentar"));
+    }
 }

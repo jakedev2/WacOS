@@ -196,6 +196,8 @@ struct Entry {
     liquid_built: bool,
     base_brush: Option<CompositionBrush>,
     host_brush: Option<CompositionBrush>,
+    /// estado do "Efeitos de transparência" do Windows quando o pincel do fosco foi escolhido (attach ou apply)
+    sem_transp: bool,
     sheen: Option<SpriteVisual>,
     sheen_brush: Option<CompositionLinearGradientBrush>,
     rim: Option<ShapeVisual>,
@@ -223,6 +225,9 @@ struct Entry {
     real: bool,
     /// #420: sem um primeiro quadro completo, mantém o fosco até fechar este menu.
     menu_frost: bool,
+    dock_frost: bool,
+    /// vidro sem aro nem fio de luz na borda (o vidro atrás da barra de menus: no Mac ela não tem contorno)
+    sem_aro: bool,
     /// issue #538: queria o vidro real, mas está noutro monitor (a montagem é só do principal): fica o fosco até voltar
     real_fora: bool,
     surf: Option<CompositionDrawingSurface>,
@@ -550,6 +555,23 @@ mod tinta_apple_tests {
         }
     }
 }
+/// O pincel do fosco é escolhido uma vez, em attach. O "Efeitos de transparência" do Windows pode estar desligado
+/// já nessa hora (antes do primeiro refresh do estilo) ou ser desligado depois (Economia de energia), e o vidro sem
+/// Liquid Glass (o Dock do Sequoia, os painéis) ficava com o pincel antigo: preto até reiniciar o Shell. Aqui o fundo
+/// volta a ser o do estado atual, como o resto do vidro faz desde a issue #335.
+fn atualiza_sem_transp(e: &mut Entry) {
+    if liquid() {
+        return; // no Liquid Glass quem manda no fundo é o base_brush (set_liquid_visible)
+    }
+    let sem = SEM_TRANSP.load(std::sync::atomic::Ordering::Relaxed);
+    if sem == e.sem_transp {
+        return;
+    }
+    e.sem_transp = sem;
+    if let Some(h) = &e.host_brush {
+        let _ = e.blur.SetBrush(&fundo_sequoia(h));
+    }
+}
 fn apply(e: &mut Entry) -> Result<()> {
     if !e.has_set {
         return Ok(());
@@ -563,7 +585,7 @@ fn apply(e: &mut Entry) -> Result<()> {
     let mut t = adjust_tint(e.tint_in);
     // vidro pela GPU no claro (Nítido): o material do shader já é o do Dock da Apple; a tinta cinza por cima virava um
     // véu leitoso (medido contra um print do macOS 26 no mesmo papel). Fica só um resto dela
-    if s.gpu && s.real && !dark && !s.tinted && rg::active() {
+    if s.gpu && s.real && !e.dock_frost && !dark && !s.tinted && rg::active() {
         t.a *= rg::gpu::tinta_claro();
     }
     e.tint_brush.SetColor(ucol(t.r, t.g, t.b, t.a))?;
@@ -582,7 +604,7 @@ fn apply(e: &mut Entry) -> Result<()> {
     build_liquid(e)?;
     set_liquid_visible(e, true)?;
     // vidro real (captura + refração) quando ligado; senão fica o fosco do make_frost
-    rg::use_(e, s.real && !e.menu_frost);
+    rg::use_(e, s.real && !e.menu_frost && !e.dock_frost);
     if e.real && dark && comum::liquido::apple() && !comum::liquido_gpu::falhou() {
         let t = tinta_sobre_apple(t);
         e.tint_brush.SetColor(ucol(t.r, t.g, t.b, t.a))?;
@@ -685,7 +707,7 @@ fn apply(e: &mut Entry) -> Result<()> {
     // vidro pela GPU: o shader desenha o fio de luz da Apple (1 px, luz no alto à esquerda e embaixo à direita); o
     // contorno da Composição por cima virava uma moldura cinza de 2-3 px com uma linha escura por fora
     if let Some(x) = &e.rim {
-        x.SetIsVisible(!(e.real && rg::gpu::ligado()))?;
+        x.SetIsVisible(!(e.real && rg::gpu::ligado()) && !e.sem_aro)?;
     }
     Ok(())
 }
@@ -865,6 +887,7 @@ pub fn attach(h: HWND) -> bool {
         root.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
         let blur = comp.CreateSpriteVisual()?;
         blur.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+        let sem_transp = SEM_TRANSP.load(std::sync::atomic::Ordering::Relaxed);
         let host: CompositionBrush = comp.CreateHostBackdropBrush()?.cast()?;
         blur.SetBrush(&fundo_sequoia(&host))?;
         let tint = comp.CreateSpriteVisual()?;
@@ -887,6 +910,7 @@ pub fn attach(h: HWND) -> bool {
             liquid_built: false,
             base_brush: None,
             host_brush: Some(host),
+            sem_transp,
             sheen: None,
             sheen_brush: None,
             rim: None,
@@ -909,6 +933,8 @@ pub fn attach(h: HWND) -> bool {
             content_ger: 0,
             real: false,
             menu_frost: false,
+            dock_frost: false,
+            sem_aro: false,
             real_fora: false,
             surf: None,
             surf_brush: None,
@@ -1126,11 +1152,29 @@ pub fn fade_out_anim(h: HWND, ms_: i32) {
         let _ = e.root.SetOpacity(0.0);
     }
 }
+/// O Dock pode usar o mesmo fosco em todas as telas sem desligar o vidro real dos outros painéis.
+pub fn dock_frost(h: HWND, on: bool) {
+    let Some(e) = entry(h) else { return };
+    if e.dock_frost != on {
+        e.dock_frost = on;
+        e.has_set = false;
+    }
+}
+/// Vidro sem contorno: nem o aro do Liquid Glass, nem o fio de luz, nem o contorno da Composição (a barra de menus
+/// de vidro do Mac não tem borda nenhuma; com o aro aparecia uma moldura clara de 1 px em volta da barra)
+pub fn sem_aro(h: HWND) {
+    let Some(e) = entry(h) else { return };
+    if !e.sem_aro {
+        e.sem_aro = true;
+        e.has_set = false;
+    }
+}
 /// px
 pub fn set(h: HWND, w: f32, hgt: f32, radius: f32, tint: Cor) {
     // System 1: nenhum vidro — o painel vira uma caixa branca opaca de canto reto
     let (radius, tint) = if STYLE.get().system1 { (0.0, col(1.0, 1.0, 1.0, 1.0)) } else { (radius, tint) };
     let Some(e) = entry(h) else { return };
+    atualiza_sem_transp(e);
     let same_tint = e.tint_in.r == tint.r && e.tint_in.g == tint.g && e.tint_in.b == tint.b && e.tint_in.a == tint.a;
     if e.has_set && e.w == w && e.h == hgt && e.radius == radius && same_tint && e.pieces.is_empty() {
         // abriu noutro monitor: o material (vidro real / fosco) troca já neste quadro
@@ -1203,6 +1247,25 @@ pub fn set_pieces_alerta(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor,
     }
     set_pieces(h, w, hgt, pieces, tint, min_frost);
 }
+/// Central de Notificações: sem peças, set_pieces desenharia vidro na janela
+/// inteira. Na rolagem, só as peças mudam, sem remontar o material a cada quadro.
+pub fn set_scrolling_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_frost: f32) {
+    let Some(e) = entry(h) else { return };
+    let _ = e.root.SetIsVisible(!pieces.is_empty());
+    if pieces.is_empty() {
+        return;
+    }
+    if e.has_set && e.real && !e.pieces.is_empty() && e.w == w && e.h == hgt
+        && e.piece_tint == tint && e.piece_frost == min_frost && !rg::trocou_monitor(e)
+        && (e.pieces.len() != pieces.len() || e.pieces.iter().zip(pieces).any(|(a, b)| a.r != b.r || a.radius != b.radius))
+    {
+        e.pieces.clear();
+        e.pieces.extend_from_slice(pieces);
+        rg::redraw(e);
+        return;
+    }
+    set_pieces(h, w, hgt, pieces, tint, min_frost);
+}
 /// várias peças de vidro soltas numa janela só (módulos da Central): cada uma com a tinta; o contorno é de quem desenha
 pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_frost: f32) {
     // System 1: as peças de vidro viram caixas brancas opacas de canto reto
@@ -1214,6 +1277,7 @@ pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_fr
         (pieces, tint)
     };
     let Some(e) = entry(h) else { return };
+    atualiza_sem_transp(e);
     let same = e.has_set
         && e.w == w
         && e.h == hgt

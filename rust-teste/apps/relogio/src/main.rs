@@ -1453,7 +1453,9 @@ fn parse_time(s: &str) -> Option<(i32, i32)> {
         [] => return None,
     };
     // the half of the day used to be ignored: "7:30 pm" set the alarm for 7:30 in the morning
-    let has = |marks: &[&str]| marks.iter().any(|m| s.contains(m));
+    // "p. m." (with a space or a no-break space when the time is pasted) counts too
+    let marker: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    let has = |marks: &[&str]| marks.iter().any(|m| marker.contains(m));
     let (am, pm) = (has(&["am", "a.m", "上午", "午前", "오전"]), has(&["pm", "p.m", "下午", "午後", "오후"]));
     if pm && (1..12).contains(&hh) {
         hh += 12;
@@ -1930,4 +1932,13 @@ fn main() {
     }
     show(h, SW_SHOWNORMAL);
     std::process::exit(run());
+}
+
+#[test]
+fn spaced_meridiems_keep_the_alarm_in_the_right_half() {
+    for text in ["7:30 p. m.", "7:30 P.\u{a0}M.", "7:30 p.\u{202f}m."] {
+        assert_eq!(parse_time(text), Some((19, 30)), "{text}");
+    }
+    assert_eq!(parse_time("12:05 a. m."), Some((0, 5)));
+    assert_eq!(parse_time("12:05 p. m."), Some((12, 5)));
 }

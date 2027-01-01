@@ -477,7 +477,7 @@ mod tests {
         // A filesystem walk can find the fixture even if Everything is unavailable.
         let provider = everything::Everything::running().expect("Everything running");
         if let Some(unindexed) = &unindexed {
-            assert!(!provider.covers(unindexed), "unindexed fixture drive");
+            assert_eq!(provider.live_drive_status(unindexed), Some(false), "unindexed fixture drive");
         }
         let index_query = search::Query::parse(&query).everything_text("").unwrap();
         let unindexed_path = unindexed.as_deref().map(search::path_key);

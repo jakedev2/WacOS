@@ -2662,6 +2662,8 @@ fn draw_row(c: &Ctx, r: &Row, rr_: RectF, gi: usize, ri: usize) {
                 right -= if a().tahoe { 50.0 } else { 40.0 };
             }
             Kind::Popup => {
+                // with a detail description below, align the popup with the title line instead of centering over the text
+                let (pcy, ptop, pbot) = if r.detail.is_empty() { (cy, rr_.top, rr_.bottom) } else { (rr_.top + 19.0, rr_.top + 8.0, rr_.top + 30.0) };
                 let v = r.value.as_ref().map(|f| f()).unwrap_or_else(|| {
                     let i = r.get_idx.as_ref().map(|g| g()).unwrap_or(-1);
                     if i >= 0 && (i as usize) < r.options.len() {
@@ -2675,45 +2677,45 @@ fn draw_row(c: &Ctx, r: &Row, rr_: RectF, gi: usize, ri: usize) {
                     // macOS 27 (Ajustes > Aparência, 2x): botão redondo de 19,5 a 13,5 da borda da caixa, o valor a 13
                     // dele e a bolinha de 16 a 8,5 do texto
                     let sx = rr_.right - 13.5 - 9.75;
-                    fill_ellipse(c, pt(sx, cy), 9.75, if dark { col(1.0, 1.0, 1.0, 0.1) } else { col(0.0, 0.0, 0.0, 0.075) });
-                    draw_up_down(c, sx, cy, tx);
+                    fill_ellipse(c, pt(sx, pcy), 9.75, if dark { col(1.0, 1.0, 1.0, 0.1) } else { col(0.0, 0.0, 0.0, 0.075) });
+                    draw_up_down(c, sx, pcy, tx);
                     let w_ = text_width(&v, &body);
                     let tx0 = sx - 9.75 - 13.0 - w_;
-                    text(c, &v, rf(tx0, rr_.top, sx - 9.75 - 13.0 + 2.0, rr_.bottom), &body, tx);
+                    text(c, &v, rf(tx0, ptop, sx - 9.75 - 13.0 + 2.0, pbot), &body, tx);
                     let dx = tx0 - 8.5 - 8.0;
                     if let Some(d) = &r.dot {
                         let cl = d(r.get_idx.as_ref().map(|g| g()).unwrap_or(0));
                         if cl.a < 0.0 {
-                            if let Some(lb) = gradient(c, &[(0.0, col(0.62, 0.55, 0.85, 1.0)), (1.0, col(1.0, 0.6, 0.6, 1.0))], pt(dx - 8.0, cy), pt(dx + 8.0, cy)) {
-                                c.rt.FillEllipse(&ell(pt(dx, cy), 8.0, 8.0), &lb);
+                            if let Some(lb) = gradient(c, &[(0.0, col(0.62, 0.55, 0.85, 1.0)), (1.0, col(1.0, 0.6, 0.6, 1.0))], pt(dx - 8.0, pcy), pt(dx + 8.0, pcy)) {
+                                c.rt.FillEllipse(&ell(pt(dx, pcy), 8.0, 8.0), &lb);
                             }
                         } else {
-                            fill_ellipse(c, pt(dx, cy), 8.0, cl);
+                            fill_ellipse(c, pt(dx, pcy), 8.0, cl);
                         }
                     }
-                    a().hits.push(hit(H::Popup, rf(dx - 10.0, rr_.top, rr_.right - 8.0, rr_.bottom), gi_, ri_));
+                    a().hits.push(hit(H::Popup, rf(dx - 10.0, ptop, rr_.right - 8.0, pbot), gi_, ri_));
                     right = dx - 16.0;
                 } else if leo() {
                     let w_ = text_width(&v, &body).min(260.0);
-                    let b = rf(right - w_ - 40.0, cy - 10.0, right + 6.0, cy + 10.0);
-                    leo_popup_box(c, b, cy);
+                    let b = rf(right - w_ - 40.0, pcy - 10.0, right + 6.0, pcy + 10.0);
+                    leo_popup_box(c, b, pcy);
                     text(c, &v, rf(b.left + 9.0, b.top, b.right - 23.0, b.bottom), &body, col(0.0, 0.0, 0.0, 0.9));
                     a().hits.push(hit(H::Popup, b, gi_, ri_));
                     right = b.left - 4.0;
                 } else {
                     if a().tahoe {
                         // Tahoe: ⌃⌄ num círculo cinza
-                        fill_ellipse(c, pt(right - 4.0, cy), 10.0, if dark { col(1.0, 1.0, 1.0, 0.1) } else { col(0.0, 0.0, 0.0, 0.06) });
-                        draw_up_down(c, right - 4.0, cy, tx);
+                        fill_ellipse(c, pt(right - 4.0, pcy), 10.0, if dark { col(1.0, 1.0, 1.0, 0.1) } else { col(0.0, 0.0, 0.0, 0.06) });
+                        draw_up_down(c, right - 4.0, pcy, tx);
                     } else {
-                        draw_up_down(c, right - 4.0, cy, tx2);
+                        draw_up_down(c, right - 4.0, pcy, tx2);
                     }
                     let w_ = text_width(&v, &body);
                     let _ = comum::cjk::alinhar(&body, DWRITE_TEXT_ALIGNMENT_TRAILING);
                     let gap = if a().tahoe { 6.0 } else { 0.0 }; // o círculo é mais largo que as setinhas
-                    text(c, &v, rf(right - 16.0 - gap - w_.min(260.0) - 2.0, rr_.top, right - 14.0 - gap, rr_.bottom), &body, tx);
+                    text(c, &v, rf(right - 16.0 - gap - w_.min(260.0) - 2.0, ptop, right - 14.0 - gap, pbot), &body, tx);
                     let _ = comum::cjk::alinhar(&body, DWRITE_TEXT_ALIGNMENT_LEADING);
-                    a().hits.push(hit(H::Popup, rf(right - 30.0 - w_, rr_.top, right + 6.0, rr_.bottom), gi_, ri_));
+                    a().hits.push(hit(H::Popup, rf(right - 30.0 - w_, ptop, right + 6.0, pbot), gi_, ri_));
                     right -= 30.0 + w_;
                 }
             }

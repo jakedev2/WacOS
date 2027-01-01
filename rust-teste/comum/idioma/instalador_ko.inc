@@ -108,3 +108,6 @@
 { L"Escolher quais apps instalar|Choose which apps to install", L"설치할 앱 선택" },
 { L"obrigatório|required", L"필수" },
 { L"Apps removidos antes podem ser reinstalados rodando o WacOSSetup de um pacote.|Previously removed apps can be reinstalled by running WacOSSetup from a release package.", L"이전에 제거한 앱은 릴리스 패키지에서 WacOSSetup을 실행하여 다시 설치할 수 있습니다." },
+{ L"Não instalados: |Not installed: ", L"설치되지 않음: " },
+{ L"O WacOS não reiniciou e não pôde ser encerrado completamente. Os arquivos anteriores não foram restaurados para evitar misturar versões. Cópias de segurança em:|WacOS did not restart and could not be closed completely. The previous files were not restored to avoid mixing builds. Backups are in:", L"WacOS가 다시 시작되지 않았고 완전히 종료할 수 없었습니다. 버전이 섞이지 않도록 이전 파일은 복원하지 않았습니다. 백업 위치:" },
+{ L"As barras de título não reiniciaram e o WacOS não pôde ser encerrado completamente. Os arquivos anteriores não foram restaurados para evitar misturar versões. Cópias de segurança em:|Title Bars did not restart and WacOS could not be closed completely. The previous files were not restored to avoid mixing builds. Backups are in:", L"제목 막대가 다시 시작되지 않았고 WacOS를 완전히 종료할 수 없었습니다. 버전이 섞이지 않도록 이전 파일은 복원하지 않았습니다. 백업 위치:" },

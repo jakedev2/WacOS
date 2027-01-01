@@ -352,8 +352,34 @@ pub fn scope_click(p: Ponto) -> bool {
     true
 }
 // ---- Ir para a Pasta
+// O Explorador enumera as pastas compartilhadas de um servidor sem nome de compartilhamento.
+fn servidor_unc(caminho: &str) -> bool {
+    let Some(host) = caminho.strip_prefix(r"\\") else { return false };
+    !host.is_empty() && !matches!(host, "." | "..")
+        && !host.contains(['\\', '/', ':', '"', '?', '*', '<', '>', '|'])
+}
+
+fn caminho_smb(t: &str) -> String {
+    if t.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("smb://")) {
+        format!(r"\\{}", &t[6..])
+    } else {
+        t.to_string()
+    }
+}
+
+#[test]
+fn rede_finder() {
+    assert!(servidor_unc(&caminho_smb("SMB://nas")));
+    assert!(servidor_unc(r"\\server.local"));
+    assert_eq!(caminho_smb("smb://nas/docs"), r"\\nas/docs");
+    for caminho in [r"\\nas\docs", r"\\", r"\\.", r"\\?", r"C:\docs", "日本語"] {
+        assert!(!servidor_unc(caminho));
+        assert_eq!(caminho_smb(caminho), caminho);
+    }
+}
+
 pub fn go_expand(t: &str) -> String {
-    let mut t = t.to_string();
+    let mut t = caminho_smb(t);
     if let Some(rest) = t.strip_prefix('~') {
         t = format!("{}{rest}", std::env::var("USERPROFILE").unwrap_or_default());
     }
@@ -370,7 +396,8 @@ pub fn go_refresh() {
     s().go_sugg.clear();
     s().go_sel = 0;
     let full = go_expand(&s().go.string());
-    if full.is_empty() {
+    // Não faça consultas de rede síncronas a cada tecla.
+    if full.is_empty() || full.starts_with(r"\\") {
         return;
     }
     let (mut dir, pre) = match full.rfind('\\') {
@@ -448,6 +475,12 @@ fn go_accept() {
     let mut target = if sel >= 0 && (sel as usize) < s().go_sugg.len() { s().go_sugg[sel as usize].clone() } else { go_expand(&s().go.string()) };
     while target.chars().count() > 3 && target.ends_with('\\') {
         target.pop();
+    }
+    if servidor_unc(&target) {
+        if shell_open("explorer.exe", Some(&format!("\"{target}\""))) {
+            go_open(false);
+        }
+        return;
     }
     let p = std::path::Path::new(&target);
     if !p.exists() {

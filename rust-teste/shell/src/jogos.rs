@@ -128,7 +128,7 @@ pub fn programa_chromium(orig: &str) -> bool {
     let c = orig.to_lowercase();
     let Some(barra) = c.rfind('\\') else { return false };
     let exe = &c[barra + 1..];
-    if ["chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "opera_gx.exe", "chromium.exe", "thorium.exe", "arc.exe", "yandex.exe", "browser.exe", "code.exe", "code - insiders.exe"].contains(&exe) {
+    if ["chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "opera_gx.exe", "chromium.exe", "thorium.exe", "arc.exe", "aside.exe", "zephium.exe", "yandex.exe", "browser.exe", "code.exe", "code - insiders.exe"].contains(&exe) {
         return true;
     }
     let pasta = pasta_de(orig);
@@ -178,4 +178,15 @@ fn electron_ao_lado_ou_na_subpasta_do_commit() {
         .collect();
     let _ = std::fs::remove_dir_all(&raiz);
     assert_eq!(achados, casos.map(|c| c.3));
+}
+
+#[test]
+fn aside_e_reconhecido_como_chromium() {
+    assert!(programa_chromium(r"C:\Users\u\AppData\Local\Programs\Aside\aside.exe"));
+}
+
+#[test]
+fn zephium_eh_reconhecido_como_chromium() {
+    assert!(programa_chromium(r"C:\Program Files\Zephium\zephium.exe"));
+    assert!(programa_chromium(r"C:\Program Files\Zephium\Zephium.EXE"));
 }

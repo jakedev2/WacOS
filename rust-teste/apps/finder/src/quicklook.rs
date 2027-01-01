@@ -40,9 +40,8 @@ pub fn ql_title_h() -> f32 {
     }
 }
 pub fn is_text_file(e: &Entry) -> bool {
-    const EXTS: [&str; 37] = ["txt", "md", "log", "json", "xml", "csv", "ini", "cfg", "yaml", "yml", "cpp", "c", "h", "hpp", "cs", "py", "js", "ts", "tsx", "jsx", "html", "htm", "css", "cmd", "bat", "ps1", "sh", "toml", "rs", "go", "java", "kt", "lua", "sql", "gitignore", "reg", "srt"];
     let ext = ext_of(e);
-    EXTS.contains(&ext.as_str()) || rich::is_rich_text_ext(&ext) || rich::is_zip_ext(&ext) || rich::is_hex_preview_ext(&ext)
+    is_quicklook_text_ext(&ext) || rich::is_rich_text_ext(&ext) || rich::is_zip_ext(&ext) || rich::is_hex_preview_ext(&ext)
 }
 /// Primeiro 1 MB como texto (UTF-16 com BOM, UTF-8 ou a página de código do Windows).
 // issue #117: a leitura rodava dentro do desenho (caminho do WM_PAINT): 1 MB de leitura + decodificação na thread da
@@ -549,6 +548,17 @@ fn fit(body: RectF, vw: f32, vh: f32) -> RectF {
     let (cx, cy) = ((body.left + body.right) / 2.0, (body.top + body.bottom) / 2.0);
     rf(cx - w_ / 2.0, cy - h / 2.0, cx + w_ / 2.0, cy + h / 2.0)
 }
+fn folder_ql_info(mut info: String, count: Option<usize>, size: Option<u64>) -> String {
+    if let Some(n) = count {
+        info += &format!(" · {n}{}", tr(if n == 1 { " item" } else { " itens" }));
+    } else {
+        info += " · …";
+    }
+    if let Some(sz) = size {
+        info += &format!(" · {}", byte_size(sz));
+    }
+    info
+}
 /// Mac OS X Leopard: o Quick Look do 10.5 — um HUD preto translúcido de cantos redondos com o fio claro, o título branco
 /// no meio da faixa de cima, o X branco num círculo cinza à esquerda, a prévia no corpo e, nos vídeos, a barra escura
 unsafe fn draw_quick_look_leopard(rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush, e: &Entry, r: RectF) {
@@ -615,11 +625,8 @@ unsafe fn draw_quick_look_leopard(rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBru
         let mut info = if audio { s().ql_media_artist.clone() } else { kind_name(e) };
         if !audio {
             if e.dir {
-                if let Some(n) = child_item_count(&e.path) {
-                    info += &format!(" · {n}{}", tr(if n == 1 { " item" } else { " itens" }));
-                } else {
-                    info += " · …";
-                }
+                let folder_sz = if s().calc_folder_sizes { s().folder_sizes.get(&e.path.to_lowercase()).copied() } else { None };
+                info = folder_ql_info(info, child_item_count(&e.path), folder_sz);
             } else {
                 info += &format!(" · {}", size_text(e));
             }
@@ -845,11 +852,8 @@ pub unsafe fn draw_quick_look(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1So
         text(rt, &e.label, &pn, rf(body.left + 20.0, y, body.right - 20.0, y + 40.0), &bb);
         let mut info = kind_name(&e);
         if e.dir {
-            if let Some(n) = child_item_count(&e.path) {
-                info += &format!(" · {n}{}", tr(if n == 1 { " item" } else { " itens" }));
-            } else {
-                info += " · …";
-            }
+            let folder_sz = if s().calc_folder_sizes { s().folder_sizes.get(&e.path.to_lowercase()).copied() } else { None };
+            info = folder_ql_info(info, child_item_count(&e.path), folder_sz);
         } else {
             info += &format!(" · {}", size_text(&e));
         }
@@ -980,4 +984,22 @@ pub fn ql_click(p: Ponto) -> bool {
 pub fn ql_pan_move(p: Ponto) {
     s().ql_pan = (s().ql_pan0.0 + p.x - s().ql_pan_from.x, s().ql_pan0.1 + p.y - s().ql_pan_from.y);
     crate::invalidate();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_ql_info_appends_size_when_present() {
+        let with_sz = folder_ql_info("Folder".into(), Some(3), Some(2048));
+        assert!(with_sz.contains("3 "));
+        assert!(with_sz.contains(&byte_size(2048)));
+        let no_sz = folder_ql_info("Folder".into(), Some(1), None);
+        assert!(no_sz.contains("1 "));
+        assert!(!no_sz.contains(&byte_size(2048)));
+        let pending = folder_ql_info("Folder".into(), None, Some(512));
+        assert!(pending.contains("…"));
+        assert!(pending.contains(&byte_size(512)));
+    }
 }

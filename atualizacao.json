@@ -1,16 +1,16 @@
 {
-  "tag_name": "build-74",
-  "name": "build-74",
-  "published_at": "2026-12-27T01:59:29Z",
+  "tag_name": "build-75",
+  "name": "build-75",
+  "published_at": "2027-01-01T22:05:34Z",
   "html_url": "https://gitlab.com/renzyx/WacOS/-/tree/downloads",
-  "commit": "dbe4bf2089af90a6e262ee8c44163d9e9a879add",
-  "body": "- 53 community bug-fix pull requests from 14 contributors; a stability build.\n- Borderless fullscreen games no longer sit under the menu bar.\n- Finder stays usable while copying; no startup freeze with Wallpaper Engine.\n- Rebooting no longer brings back an old WacOS version.\n- Mouse wheel no longer changes the volume everywhere.\n- Tray-only apps no longer open a second copy from the Dock.\n- Dock glass opacity works; lighter Launchpad.\n- Safari comes in a later build.",
+  "commit": "8793d80bbfc6e8d858884de80a702dcaa6f8ac93",
+  "body": "- 125 community bug-fix pull requests and 63 reported issues fixed.\n- Safari (Chromium-based) is now included.\n- Windows reopening under the menu bar move below it.\n- Finder no longer loops after updating; Brave/Chrome Save As fixed.\n- Sequoia Dock no longer turns black; no white flash when it hides.\n- Alt+Tab works when holding Alt; emoji picker stays open.\n- Preview no longer uses a full CPU core after closing a PDF.\n- Security: the window loader only loads WacOS's own DLLs.",
   "assets": [
     {
-      "name": "WacOS-build-74.zip",
-      "browser_download_url": "https://gitlab.com/renzyx/WacOS/-/raw/downloads/WacOS-build-74.zip",
-      "digest": "sha256:4cfba02f8bd5963f474c80afcb88d0c619b8d44b48182f59c9cfd31900d0e032",
-      "size": 227389752
+      "name": "WacOS-build-75.zip",
+      "browser_download_url": "https://gitlab.com/renzyx/WacOS/-/raw/downloads/WacOS-build-75.zip",
+      "digest": "sha256:b3f0667be5e0b5b75ca066ef8e638f3f9b63a4cfaca654243366a2ddaa162f98",
+      "size": 230155175
     }
   ]
 }

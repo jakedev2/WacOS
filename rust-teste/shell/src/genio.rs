@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 
 use comum::windows::core::*;
-use comum::windows::Foundation::Numerics::Matrix4x4;
+use comum::windows::Foundation::Numerics::{Matrix3x2, Matrix4x4};
 use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Graphics::Direct2D::Common::*;
 use comum::windows::Win32::Graphics::Direct3D11::*;
@@ -45,6 +45,102 @@ const T_FADE: usize = 4;
 const FADE_MS: f32 = 140.0;
 const PW_RENDERFULLCONTENT: u32 = 2;
 
+/// para onde o funil escorre (issue #1608). A conta é sempre a do Dock embaixo, no "espaço do funil": y cresce em direção
+/// ao Dock e x corre ao longo da borda dele. Com o Dock de lado, só a passagem para a tela gira
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub(crate) enum Lado {
+    #[default]
+    Baixo,
+    Esquerda,
+    Direita,
+}
+impl Lado {
+    /// `pos` é o dock::posicao(). Janela do outro lado do Dock (no monitor vizinho): o funil vai ao encontro dele
+    fn de(pos: i32, win: &RECT, slot: &RECT) -> Lado {
+        let meio = (win.left + win.right) / 2;
+        match pos {
+            1 if meio < slot.left => Lado::Direita,
+            1 => Lado::Esquerda,
+            2 if meio > slot.right => Lado::Esquerda,
+            2 => Lado::Direita,
+            _ => Lado::Baixo,
+        }
+    }
+    /// retângulo da tela -> espaço do funil
+    fn gira(self, r: RECT) -> RECT {
+        match self {
+            Lado::Baixo => r,
+            Lado::Esquerda => RECT { left: r.top, top: -r.right, right: r.bottom, bottom: -r.left },
+            Lado::Direita => RECT { left: r.top, top: r.left, right: r.bottom, bottom: r.right },
+        }
+    }
+    /// faixa (l, r, ya, yb) do funil -> retângulo na tela (left, top, right, bottom)
+    fn desgira(self, (l, r, ya, yb): (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+        match self {
+            Lado::Baixo => (l, ya, r, yb),
+            Lado::Esquerda => (-yb, l, -ya, r),
+            Lado::Direita => (ya, l, yb, r),
+        }
+    }
+    /// o canto (left, top) da camada no espaço do funil: as faixas são relativas a ele
+    pub(crate) fn origem(self, left: f32, top: f32) -> (f32, f32) {
+        match self {
+            Lado::Baixo => (left, top),
+            Lado::Esquerda => (top, -left),
+            Lado::Direita => (top, left),
+        }
+    }
+    /// ponto do funil, relativo à `origem` -> ponto da camada
+    pub(crate) fn ponto(self, [x, y]: [f32; 2]) -> [f32; 2] {
+        match self {
+            Lado::Baixo => [x, y],
+            Lado::Esquerda => [-y, x],
+            Lado::Direita => [y, x],
+        }
+    }
+    /// coordenada da imagem (0..1) no funil -> na foto da janela
+    pub(crate) fn uv(self, [u, v]: [f32; 2]) -> [f32; 2] {
+        match self {
+            Lado::Baixo => [u, v],
+            Lado::Esquerda => [1.0 - v, u],
+            Lado::Direita => [v, u],
+        }
+    }
+    /// largura e altura no espaço do funil
+    pub(crate) fn medidas<T>(self, w_: T, h: T) -> (T, T) {
+        if self == Lado::Baixo {
+            (w_, h)
+        } else {
+            (h, w_)
+        }
+    }
+    /// a mesma passagem de `ponto`, para o compositor
+    fn matriz(self) -> Matrix3x2 {
+        let (a, b) = (self.ponto([1.0, 0.0]), self.ponto([0.0, 1.0]));
+        Matrix3x2 { M11: a[0], M12: a[1], M21: b[0], M22: b[1], M31: 0.0, M32: 0.0 }
+    }
+    /// a foto virada para o espaço do funil (o lado do Dock vira a última linha), em blocos por causa do cache
+    fn gira_foto(self, px: Vec<u32>, w_: i32, h: i32) -> (Vec<u32>, i32, i32) {
+        if self == Lado::Baixo {
+            return (px, w_, h);
+        }
+        const B: usize = 32;
+        let (wu, hu) = (w_ as usize, h as usize);
+        let mut out = vec![0u32; wu * hu];
+        for y0 in (0..hu).step_by(B) {
+            for x0 in (0..wu).step_by(B) {
+                for y in y0..(y0 + B).min(hu) {
+                    for x in x0..(x0 + B).min(wu) {
+                        let linha = if self == Lado::Esquerda { wu - 1 - x } else { x };
+                        out[linha * hu + y] = px[y * wu + x];
+                    }
+                }
+            }
+        }
+        (out, h, w_)
+    }
+}
+
 #[derive(Default)]
 struct Anim {
     target: HWND,
@@ -67,6 +163,8 @@ struct Anim {
     settle_at: f64,
     /// Efeito escala em vez do gênio (minimizar_efeito=escala)
     escala: bool,
+    /// a borda do Dock para onde o funil escorre
+    lado: Lado,
     /// s: DURATION vezes a velocidade das animações (anim_velocidade), fixa durante a animação
     dur: f32,
     /// onde a animação começa (0 = na tela, 1 = no Dock): uma volta no meio sai de onde a outra estava
@@ -231,14 +329,20 @@ fn genie_scurve(u: f32) -> f32 {
     let us = clamp01(u).powf(1.22);
     0.5 - 0.5 * (std::f32::consts::PI * us).cos()
 }
-/// onde fica a faixa [v0, v1] da janela (v = 0 no alto, 1 no pé) no instante p (0 = janela na tela, 1 = no Dock)
+pub(crate) fn lado() -> Lado {
+    s().a.lado
+}
+/// onde fica a faixa [v0, v1] da janela (v = 0 no alto, 1 no pé) no instante p (0 = janela na tela, 1 = no Dock), no
+/// espaço do funil (ver Lado)
 pub(crate) fn strip_at(p: f32, v0: f32, v1: f32) -> (f32, f32, f32, f32) {
     let a = &s().a;
     if a.escala {
         let (l, t, w_, h) = scale_rect(p);
         return (l, l + w_, t + v0 * h, t + v1 * h);
     }
-    let (w_, sl) = (a.win, a.slot);
+    funil(p, v0, v1, a.lado.gira(a.win), a.lado.gira(a.slot))
+}
+fn funil(p: f32, v0: f32, v1: f32, w_: RECT, sl: RECT) -> (f32, f32, f32, f32) {
     let (wh, sh) = ((w_.bottom - w_.top) as f32, (sl.bottom - sl.top) as f32);
     // Fase 1 (0..0.42): as laterais curvam fundo em S em direção ao ícone do Dock enquanto o topo ainda segura
     let f_t = clamp01(p / 0.42);
@@ -1192,6 +1296,9 @@ fn comp_start(h: HWND) -> bool {
     // Efeito escala: a janela não se deforma, então uma faixa por nível basta (eram centenas de visuais animados para
     // uma escala só); os níveis menores encolhem nas duas direções. Placa integrada: faixas de ~10 px (issue #150)
     let escala = st.a.escala;
+    let lado = st.a.lado;
+    let comprido = lado.gira(st.a.win);
+    let comprido = comprido.bottom - comprido.top; // da janela, na direção do Dock
     let leve = match shell::setting("genio_leve", "auto").as_str() {
         "1" => true,
         "0" => false,
@@ -1200,9 +1307,9 @@ fn comp_start(h: HWND) -> bool {
     let n0 = if escala {
         1
     } else if leve {
-        ((st.a.win.bottom - st.a.win.top) / 10).clamp(16, 64)
+        (comprido / 10).clamp(16, 64)
     } else {
-        ((st.a.win.bottom - st.a.win.top) / 6).clamp(24, 110)
+        (comprido / 6).clamp(24, 110)
     };
     let n_min = if leve { 8 } else { 10 };
     let strips_of = |lvl: usize| if escala { 1 } else if lvl == 0 { n0 } else { n_min.max((n0 as f32 * 0.55f32.powi(lvl as i32)).round() as i32) };
@@ -1210,6 +1317,7 @@ fn comp_start(h: HWND) -> bool {
     cm.gen = cm.gen.wrapping_add(1);
     // só o nível 0 (a foto inteira) sobe agora; os menores e as médias são feitos na thread
     diag_grava("nivel0", &px, sw, sh);
+    let (px, sw, sh) = lado.gira_foto(px, sw, sh);
     let Some(s0) = upload(&px, sw, sh) else {
         log!("gênio (compositor): superfície falhou; motor antigo");
         clear();
@@ -1239,6 +1347,7 @@ fn comp_start(h: HWND) -> bool {
     md.n = cm.levels;
     let (dev, root) = (cm.dev.clone().unwrap(), cm.root.clone().unwrap());
     unsafe {
+        let _ = root.SetTransform2(&lado.matriz()); // Dock de lado: o funil inteiro deitado
         // grupos de cada nível: o de baixo (o menor) primeiro, cada um por cima do anterior
         for k in (0..cm.levels).rev() {
             let Ok(v) = dev.CreateVisual() else {
@@ -1257,7 +1366,7 @@ fn comp_start(h: HWND) -> bool {
     const K: usize = 28; // pontos por curva (Hermite entre eles: curva S profunda sem quebras)
     let mut total = 0;
     let restore = st.a.restore;
-    let ovr = st.ov_rect;
+    let (ovx, ovy) = lado.origem(st.ov_rect.left as f32, st.ov_rect.top as f32);
     for lvl in 0..cm.levels {
         let n = strips_of(lvl);
         let mut prev: Option<IDCompositionVisual2> = None; // cada faixa entra por baixo da anterior
@@ -1288,11 +1397,11 @@ fn comp_start(h: HWND) -> bool {
                     let pp = progresso(ritmo(t, escala, s().a.dur), restore, s().a.inicio);
                     let (mut l0, mut r0, ya, _) = strip_at(pp, v0, v0);
                     let (mut l1, mut r1, yb, _) = strip_at(pp, v1, v1);
-                    l0 -= ovr.left as f32;
-                    r0 -= ovr.left as f32;
-                    l1 -= ovr.left as f32;
-                    r1 -= ovr.left as f32;
-                    let (ya, yb) = (ya - ovr.top as f32, yb - ovr.top as f32);
+                    l0 -= ovx;
+                    r0 -= ovx;
+                    l1 -= ovx;
+                    r1 -= ovx;
+                    let (ya, yb) = (ya - ovy, yb - ovy);
                     let w1 = (r1 - l1).max(0.05);
                     let w0 = (r0 - l0).max(0.3 * w1);
                     let hh = (w0 - w1) / w1;
@@ -1556,15 +1665,21 @@ fn frame() {
         real_back(); // volta cedo, escondida: tem tempo de redesenhar
     }
     let n = st.a.n;
-    let shs = st.a.src.bottom - st.a.src.top;
+    let lado = st.a.lado;
+    let src = lado.gira(st.a.src);
+    let shs = src.bottom - src.top;
     let ovr = st.ov_rect;
     for i in 0..n {
         let (v0, v1) = (i as f32 / n as f32, (i + 1) as f32 / n as f32);
         let (l, r, ya, yb) = strip_at(p, v0, v1);
+        let fonte = (src.left as f32, src.right as f32, src.top as f32 + (v0 * shs as f32).round(), src.top as f32 + (v1 * shs as f32).round());
+        let (fl, ft, fr, fb) = lado.desgira(fonte);
+        // as faixas se encostam na direção do Dock: para fora nela, arredondado na outra
+        let (dl, dt, dr, db) = lado.desgira((l.round(), r.round(), ya.floor(), yb.ceil()));
         let tp = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
-            rcSource: RECT { left: st.a.src.left, top: st.a.src.top + (v0 * shs as f32).round() as i32, right: st.a.src.right, bottom: st.a.src.top + (v1 * shs as f32).round() as i32 },
-            rcDestination: RECT { left: l.round() as i32 - ovr.left, top: ya.floor() as i32 - ovr.top, right: r.round() as i32 - ovr.left, bottom: yb.ceil() as i32 - ovr.top },
+            rcSource: RECT { left: fl as i32, top: ft as i32, right: fr as i32, bottom: fb as i32 },
+            rcDestination: RECT { left: dl as i32 - ovr.left, top: dt as i32 - ovr.top, right: dr as i32 - ovr.left, bottom: db as i32 - ovr.top },
             fVisible: (yb - ya >= 0.2 && r - l >= 1.0).into(),
             opacity: (255.0 * fade_of(p)).round() as u8, // some de todo ao entrar no Dock
             fSourceClientAreaOnly: false.into(),
@@ -1757,24 +1872,63 @@ fn esconde_anexos(h: HWND) {
         let _ = EnumWindows(Some(esconde_anexo), LPARAM(h.0 as isize));
     }
 }
+fn minimize_ja_em_curso(fase: i32) -> bool {
+    fase == 1
+}
+fn restore_ja_em_curso(fase: i32) -> bool {
+    fase == 2
+}
+#[allow(clippy::too_many_arguments)]
+fn progresso_reverso(
+    running: bool,
+    same_target: bool,
+    old_restore: bool,
+    new_restore: bool,
+    old_real_back: bool,
+    t_norm: f32,
+    escala: bool,
+    dur: f32,
+    inicio: f32,
+) -> Option<f32> {
+    if !running || !same_target || old_restore == new_restore {
+        return None;
+    }
+    if old_restore && old_real_back {
+        return Some(0.0);
+    }
+    Some(progresso(ritmo(t_norm.clamp(0.0, 1.0), escala, dur), old_restore, inicio))
+}
 fn start(h: HWND, slot: RECT, restore: bool) {
     let st = s();
     // a faixa só some depois da foto (comp_start): escondida antes, a foto saía sem ela e o gênio mostrava a
     // barra de título do próprio app (iCloud, 14/12/2026). No motor antigo ela some logo abaixo, antes das faixas
     // "Animações líquidas": minimizar e voltar no meio da outra sai de onde ela estava (interrompível)
-    let volta = if st.running && st.a.target == h && st.a.restore != restore && comum::liquido::em_tudo() {
-        let t = (((anim::now() - st.a.t0) / 1000.0) as f32 / st.a.dur.max(0.05)).min(1.0);
-        Some(progresso(ritmo(t, st.a.escala, st.a.dur), st.a.restore, st.a.inicio))
-    } else {
-        None
-    };
+    let t_prev = (((anim::now() - st.a.t0) / 1000.0) as f32 / st.a.dur.max(0.05)).clamp(0.0, 1.0);
+    // a volta do meio do caminho continua sendo só das "Animações líquidas" (como antes)
+    let volta = progresso_reverso(
+        st.running && comum::liquido::em_tudo(),
+        st.a.target == h,
+        st.a.restore,
+        restore,
+        st.a.real_back,
+        t_prev,
+        st.a.escala,
+        st.a.dur,
+        st.a.inicio,
+    );
     if st.running {
+        if st.a.target == h && st.a.restore && !restore {
+            st.a.real_back = true;
+        }
         // uma de cada vez
         if c().active {
             finish_comp();
         } else {
             finish();
         }
+    }
+    if crate::genio_gpu::is_active() {
+        crate::genio_gpu::finish();
     }
     let area = window_area(h);
     let Some((vis, src)) = area.filter(|_| slot.right > slot.left) else {
@@ -1803,8 +1957,11 @@ fn start(h: HWND, slot: RECT, restore: bool) {
         st.last_min_hwnd = h;
     }
     let escala = shell::setting("minimizar_efeito", "genio") == "escala";
+    // o efeito escala encolhe para qualquer lado sem girar nada
+    let lado = if escala { Lado::Baixo } else { Lado::de(dock::posicao(), &vis, &slot) };
+    let deitada = lado.gira(vis);
     GENIO_ALVO.store(h.0 as isize, std::sync::atomic::Ordering::Relaxed);
-    st.a = Anim { target: h, win: vis, slot, src, restore, inset, maxed, escala, dur: DURATION * anim::velocidade(), n: ((vis.bottom - vis.top) / 5).clamp(24, MAX_STRIPS), inicio: volta.unwrap_or(if restore { 1.0 } else { 0.0 }), ..Default::default() };
+    st.a = Anim { target: h, win: vis, slot, src, restore, inset, maxed, escala, lado, dur: DURATION * anim::velocidade(), n: ((deitada.bottom - deitada.top) / 5).clamp(24, MAX_STRIPS), inicio: volta.unwrap_or(if restore { 1.0 } else { 0.0 }), ..Default::default() };
     let motor = shell::setting("genio_motor", "composicao");
     if !escala && motor == "gpu" && comp_init(shell::inst()) && crate::genio_gpu::start(shell::inst(), h, st.ov_rect, restore) {
         return;
@@ -1928,7 +2085,7 @@ unsafe fn on_minimize_(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, _: i32, _: 
     if revelar::owns(h) || (oculta && !apps::oculta_com_genio(h)) || paused() {
         return; // Ocultar: só a da frente vai pelo gênio; Win+D: sem o gênio
     }
-    if busy(h) {
+    if minimize_ja_em_curso(phase(h)) {
         log!("gênio: aviso de minimizou {:.1} ms depois do começo", anim::now() - s().a.t0);
         return; // já começou pela pergunta do Windows
     }
@@ -2266,7 +2423,7 @@ pub fn on_min_rect(h: HWND, out: &mut RECT) -> bool {
     if st.ov.0.is_null() || !ligado() || !wanted(h) || revelar::owns(h) || off_screen || paused() {
         return false;
     }
-    if busy(h) {
+    if minimize_ja_em_curso(phase(h)) {
         *out = s().a.slot;
         return true;
     }
@@ -2310,6 +2467,9 @@ pub fn restore(h: HWND, from_slot: RECT) -> bool {
     if s().ov.0.is_null() || !ligado() || is_frameless_overlay(h) || jogo_sem_animacao(h) {
         return false;
     }
+    if restore_ja_em_curso(phase(h)) {
+        return true;
+    }
     start(h, from_slot, true);
     true
 }
@@ -2339,6 +2499,23 @@ mod overlay_tests {
         assert!(!frameless_overlay(WS_CAPTION | WS_MINIMIZEBOX, WS_EX_TOPMOST));
         assert!(!frameless_overlay(WS_MINIMIZEBOX, WINDOW_EX_STYLE(0)));
     }
+
+    #[test]
+    fn clique_rapido_nao_pula_minimizar_nem_duplica_restaurar() {
+        assert!(!minimize_ja_em_curso(0));
+        assert!(minimize_ja_em_curso(1));
+        assert!(!minimize_ja_em_curso(2));
+        assert!(!restore_ja_em_curso(0));
+        assert!(!restore_ja_em_curso(1));
+        assert!(restore_ja_em_curso(2));
+
+        assert_eq!(progresso_reverso(false, true, true, false, false, 0.5, false, 0.3, 1.0), None);
+        assert_eq!(progresso_reverso(true, false, true, false, false, 0.5, false, 0.3, 1.0), None);
+        assert_eq!(progresso_reverso(true, true, true, true, false, 0.5, false, 0.3, 1.0), None);
+        assert_eq!(progresso_reverso(true, true, true, false, true, 0.5, false, 0.3, 1.0), Some(0.0));
+        let mid = progresso_reverso(true, true, true, false, false, 0.5, false, 0.3, 1.0).unwrap();
+        assert!(mid > 0.0 && mid < 1.0);
+    }
 }
 #[cfg(test)]
 mod testes_fim {
@@ -2349,5 +2526,105 @@ mod testes_fim {
         assert_eq!(vencido((T_END, 1000.0), 1000.0), None); // ainda na folga: é a vez do timer
         assert_eq!(vencido((T_END, 1000.0), 1000.0 + FOLGA_MS), Some(T_END));
         assert_eq!(vencido((T_SETTLE, 1000.0), 5000.0), Some(T_SETTLE));
+    }
+}
+#[cfg(test)]
+mod testes_lado {
+    use super::*;
+    const JANELA: RECT = RECT { left: 700, top: 300, right: 1500, bottom: 900 };
+    const EMBAIXO: RECT = RECT { left: 1200, top: 1380, right: 1248, bottom: 1428 };
+    const ESQUERDA: RECT = RECT { left: 12, top: 1000, right: 60, bottom: 1048 };
+    const DIREITA: RECT = RECT { left: 2500, top: 1000, right: 2548, bottom: 1048 };
+
+    fn na_tela(lado: Lado, slot: RECT, p: f32, v0: f32, v1: f32) -> (f32, f32, f32, f32) {
+        lado.desgira(funil(p, v0, v1, lado.gira(JANELA), lado.gira(slot)))
+    }
+    fn perto(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
+        [a.0 - b.0, a.1 - b.1, a.2 - b.2, a.3 - b.3].iter().all(|d| d.abs() < 0.01)
+    }
+
+    #[test]
+    fn dock_at_the_bottom_keeps_the_same_funnel() {
+        // values from before the funnel could turn
+        let antes = |p: f32, v0: f32, v1: f32| {
+            let (w_, sl) = (JANELA, EMBAIXO);
+            let funnel = 0.5 - 0.5 * (std::f32::consts::PI * clamp01(p / 0.42)).cos();
+            let ypos = |v: f32| {
+                let (start, end) = (0.34 * (1.0 - v) + 0.06 * v, 1.00 * (1.0 - v) + 0.80 * v);
+                let k = anim::bezier(clamp01((p - start) / (end - start)), 0.32, 0.0, 0.22, 1.0);
+                let (y0, y1) = (w_.top as f32 + v * 600.0, sl.top as f32 + v * 48.0);
+                y0 + (y1 - y0) * k
+            };
+            let (ya, yb) = (ypos(v0), ypos(v1));
+            let k = genie_scurve(clamp01(((ya + yb) / 2.0 - 300.0) / 1080.0)) * funnel;
+            (700.0 + 500.0 * k, ya, 1500.0 - 252.0 * k, yb)
+        };
+        for i in 0..=20 {
+            for v in 0..10 {
+                let (p, v0, v1) = (i as f32 / 20.0, v as f32 / 10.0, (v + 1) as f32 / 10.0);
+                assert_eq!(na_tela(Lado::Baixo, EMBAIXO, p, v0, v1), antes(p, v0, v1));
+            }
+        }
+        assert_eq!(Lado::Baixo.matriz(), Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 });
+        assert_eq!(Lado::Baixo.gira_foto(vec![1, 2, 3, 4, 5, 6], 3, 2), (vec![1, 2, 3, 4, 5, 6], 3, 2));
+    }
+    #[test]
+    fn side_funnel_starts_on_the_window_and_ends_on_the_slot() {
+        for (lado, slot) in [(Lado::Esquerda, ESQUERDA), (Lado::Direita, DIREITA)] {
+            assert!(perto(na_tela(lado, slot, 0.0, 0.0, 1.0), (700.0, 300.0, 1500.0, 900.0)));
+            let fim = na_tela(lado, slot, 1.0, 0.0, 1.0);
+            assert!((fim.0 - slot.left as f32).abs() < 0.01 && (fim.2 - slot.right as f32).abs() < 0.01, "{fim:?}");
+            // at the slot the strips are as tall as the icon
+            let pe = na_tela(lado, slot, 1.0, 1.0, 1.0);
+            assert!((pe.1 - 1000.0).abs() < 0.01 && (pe.3 - 1048.0).abs() < 0.01, "{pe:?}");
+        }
+    }
+    #[test]
+    fn the_edge_next_to_the_dock_leaves_first() {
+        // the far edge only starts at 0.34
+        for (lado, slot, perto_, longe) in [(Lado::Esquerda, ESQUERDA, 700.0f32, 1500.0f32), (Lado::Direita, DIREITA, 1500.0, 700.0)] {
+            let (d, l) = (na_tela(lado, slot, 0.3, 1.0, 1.0), na_tela(lado, slot, 0.3, 0.0, 0.0));
+            assert!((l.0 - longe).abs() < 0.01, "{lado:?} {l:?}");
+            let rumo = (slot.left as f32 - perto_).signum();
+            assert!((d.0 - perto_) * rumo > 50.0, "{lado:?} {d:?}");
+            assert!(d.3 - d.1 < l.3 - l.1); // and is already narrower
+        }
+    }
+    #[test]
+    fn a_window_past_the_side_dock_flows_back_to_it() {
+        let vizinha = RECT { left: -1000, top: 100, right: -200, bottom: 700 };
+        assert_eq!(Lado::de(1, &JANELA, &ESQUERDA), Lado::Esquerda);
+        assert_eq!(Lado::de(1, &vizinha, &ESQUERDA), Lado::Direita);
+        assert_eq!(Lado::de(2, &JANELA, &DIREITA), Lado::Direita);
+        assert_eq!(Lado::de(2, &RECT { left: 2700, right: 3500, ..vizinha }, &DIREITA), Lado::Esquerda);
+        assert_eq!(Lado::de(0, &vizinha, &EMBAIXO), Lado::Baixo);
+    }
+    #[test]
+    fn photo_points_and_uv_turn_the_same_way() {
+        // 3x2: 1 2 3 / 4 5 6; the row next to the Dock comes last
+        assert_eq!(Lado::Direita.gira_foto(vec![1, 2, 3, 4, 5, 6], 3, 2), (vec![1, 4, 2, 5, 3, 6], 2, 3));
+        assert_eq!(Lado::Esquerda.gira_foto(vec![1, 2, 3, 4, 5, 6], 3, 2), (vec![3, 6, 2, 5, 1, 4], 2, 3));
+        for lado in [Lado::Baixo, Lado::Esquerda, Lado::Direita] {
+            // a big photo crosses the blocks: every pixel must land where uv() reads it
+            let (w_, h) = (70i32, 45i32);
+            let foto: Vec<u32> = (0..(w_ * h) as u32).collect();
+            let (g, gw, gh) = lado.gira_foto(foto, w_, h);
+            assert_eq!((gw, gh), lado.medidas(w_, h));
+            for y in 0..gh {
+                for x in 0..gw {
+                    let [u, v] = lado.uv([(x as f32 + 0.5) / gw as f32, (y as f32 + 0.5) / gh as f32]);
+                    let (ox, oy) = ((u * w_ as f32) as i32, (v * h as f32) as i32);
+                    assert_eq!(g[(y * gw + x) as usize], (oy * w_ + ox) as u32);
+                }
+            }
+            // ponto + origem give the same place as desgira
+            let (ox, oy) = lado.origem(100.0, 50.0);
+            let f = lado.gira(JANELA);
+            let [a, b] = lado.ponto([f.left as f32 - ox, f.top as f32 - oy]);
+            let t = lado.desgira((f.left as f32, f.right as f32, f.top as f32, f.bottom as f32));
+            assert_eq!(t, (700.0, 300.0, 1500.0, 900.0));
+            let canto = if lado == Lado::Esquerda { t.2 } else { t.0 };
+            assert_eq!((a + 100.0, b + 50.0), (canto, t.1));
+        }
     }
 }

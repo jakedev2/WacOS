@@ -2149,10 +2149,21 @@ fn track_color() -> Cor {
         col(0xE8 as f32 / 255.0, 0xE8 as f32 / 255.0, 0xE8 as f32 / 255.0, 1.0)
     }
 }
-/// a parte vazia do trilho no Tahoe e no Golden Gate: 25 % de branco por cima do vidro nos dois modos (macOS 26
-/// escuro: 100 sobre 49; macOS 27 claro: 197 sobre 178). O cinza opaco do Sequoia (0x23 no escuro) sumia no vidro
-fn tahoe_track() -> Cor {
-    col(1.0, 1.0, 1.0, 0.25)
+/// Acompanhe o tom do bloco, como os símbolos nas pontas do trilho.
+/// Branco sobre vidro claro deixava as duas partes indistinguíveis (#1538).
+fn tahoe_track(escuro: bool) -> (Cor, Cor) {
+    let tom = if escuro { 1.0 } else { 0.04 };
+    (col(tom, tom, tom, 0.25), col(tom, tom, tom, 1.0))
+}
+
+#[test]
+fn contraste_trilho() {
+    for (escuro, fundo) in [(true, 0.0), (false, 1.0)] {
+        let (vazio, cheio) = tahoe_track(escuro);
+        let trilho = vazio.r * vazio.a + fundo * (1.0 - vazio.a);
+        assert!((trilho - fundo).abs() > 0.2);
+        assert!((cheio.r - trilho).abs() > 0.7);
+    }
 }
 fn motion() -> anim::Panel {
     if c().foto.is_some() {
@@ -2196,6 +2207,10 @@ fn paint() {
     if !cs.open && !cs.closing && cs.foto.is_none() {
         return;
     }
+    // Só as molas desenhadas neste quadro podem pedir o próximo. Antes uma
+    // troca de tema ou a saída do Espelhamento deixava o relógio ligado.
+    cs.liq.movendo = false;
+    cs.esp_movendo = false;
     if tahoe() {
         paint_tahoe();
         return;
@@ -3291,8 +3306,9 @@ fn liq_slider(ki: usize, tr_: RectF, v: f32, cy: f32, id: HitId, k_px: f32, piec
     let fx = tr_.left + v.clamp(0.0, 1.0) * (tr_.right - tr_.left);
     let fill = fx + (px - fx) * vis;
     if let Some(p) = pieces.last_mut() {
-        p.camadas.push(backdrop::Camada::Cheio(tr_, th / 2.0, tahoe_track()));
-        p.camadas.push(backdrop::Camada::Cheio(rf(tr_.left, tr_.top, fill.max(tr_.left + th), tr_.bottom), th / 2.0, col(1.0, 1.0, 1.0, 1.0)));
+        let (vazio, cheio) = tahoe_track(l.escuro > 0.5);
+        p.camadas.push(backdrop::Camada::Cheio(tr_, th / 2.0, vazio));
+        p.camadas.push(backdrop::Camada::Cheio(rf(tr_.left, tr_.top, fill.max(tr_.left + th), tr_.bottom), th / 2.0, cheio));
         if vis > 0.001 {
             let pr = glass.presence;
             p.camadas.push(backdrop::Camada::Lente(glass.presence(pr * vis)));
@@ -3401,7 +3417,6 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
     if liq {
         let l = &mut c().liq;
         l.dt = l.rel.dt();
-        l.movendo = false;
         // cada bloco anda na própria histerese (Context::backdrop, adaptável): passo aqui, medida em liq_piece
         for (i, a) in l.adapta.iter_mut().enumerate() {
             if let Some((m, d)) = comum::liquido_gpu::medida(LIQ_CHAVE + i as u64) {
@@ -3607,9 +3622,10 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
     };
     let draw_track = |tr_: RectF, kx: f32| {
         let rr = (tr_.bottom - tr_.top) / 2.0;
-        br.SetColor(&tahoe_track());
+        let (vazio, cheio) = tahoe_track(if liq { LIQ_TOM.with(|t| t.get()) > 0.5 } else { dark });
+        br.SetColor(&vazio);
         dc.FillRoundedRectangle(&comum::rr(tr_, rr, rr), &br);
-        br.SetColor(&col(1.0, 1.0, 1.0, 1.0));
+        br.SetColor(&cheio);
         dc.FillRoundedRectangle(&comum::rr(rf(tr_.left, tr_.top, kx.max(tr_.left + 2.0 * rr), tr_.bottom), rr, rr), &br);
     };
     // Tela e Som: blocos largos com trilho fino e ícone nas duas pontas
@@ -4572,6 +4588,12 @@ fn run_extra(id: &str) {
 }
 fn hide_now() {
     let cs = c();
+    // Também no fechamento sem animação e quando o botão sobe fora da janela.
+    ui::frame_clock(cs.wnd, WM_CC_FRAME, false);
+    cs.liq.rel.parar();
+    cs.esp_rel.parar();
+    cs.press = pt(-1.0, -1.0);
+    cs.liq.desceu = false;
     cs.closing = false;
     if cs.detail == Some(Det::Espelhar) {
         crate::espelhar::parar();
@@ -4589,7 +4611,6 @@ fn hide_now() {
 fn fechar_ja() {
     close();
     if c().closing {
-        ui::frame_clock(c().wnd, WM_CC_FRAME, false);
         hide_now();
     }
 }
@@ -4974,6 +4995,12 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             return LRESULT(0);
         }
         WM_CC_FRAME => {
+            // WM_MOUSELEAVE ou um quadro já na fila depois de SW_HIDE.
+            if !cs.open && !cs.closing {
+                ui::frame_clock(h, WM_CC_FRAME, false);
+                ui::frame_ack(h, WM_CC_FRAME);
+                return LRESULT(0);
+            }
             let mut knobs = step_knobs();
             let now = anim::now();
             knobs |= cs.luz.passo(cs.hover.x, cs.hover.y, ((now - cs.luz_at) / 1000.0) as f32);
@@ -4981,7 +5008,6 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             paint();
             if cs.closing && motion().done {
                 hide_now();
-                ui::frame_clock(h, WM_CC_FRAME, false);
             } else if cs.open && motion().done && !knobs && !(cs.detail.is_some() && anim::now() - cs.detail_at < 450.0) && cs.press.x < 0.0 && (press_grow() < 0.001 || liq_on()) && !cs.liq.movendo && !cs.esp_movendo && !esp_anima() {
                 ui::frame_clock(h, WM_CC_FRAME, false);
                 cs.liq.rel.parar();
@@ -5063,7 +5089,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
         }
         WM_MOUSELEAVE => {
             cs.hover = pt(-1.0, -1.0);
-            if tahoe() {
+            if cs.open && tahoe() {
                 paint();
                 ui::frame_clock(h, WM_CC_FRAME, true);
             }

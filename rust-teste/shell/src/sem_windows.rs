@@ -64,6 +64,21 @@ pub fn devolver_tudo() {
         tw::avisar_windows();
     }
 }
+// O Snap nativo tem preferência sobre a opção geral de esconder telas (#1421).
+fn esconder_valor(id: &str, esconder: bool, snap_windows: bool) -> bool {
+    esconder && !(snap_windows && matches!(id, "snap_flyout" | "snap_bar"))
+}
+
+#[test]
+fn encaixe_nativo_preserva_as_opcoes_do_snap() {
+    let restaurados: Vec<_> = TELAS.iter().filter(|r| !esconder_valor(r.id, true, true)).map(|r| r.nome).collect();
+    assert_eq!(restaurados, ["EnableSnapAssistFlyout", "EnableSnapBar"]);
+    assert!(TELAS.iter().all(|r| esconder_valor(r.id, true, false)));
+    for snap in [true, false] {
+        assert!(TELAS.iter().all(|r| !esconder_valor(r.id, false, snap)));
+    }
+}
+
 /// na partida e quando o ajustes.txt muda
 pub fn sync() {
     if shell::foto() {
@@ -71,7 +86,11 @@ pub fn sync() {
     }
     let esc = esconder_ligado();
     ESCONDER.store(esc, Ordering::Relaxed);
-    let a = aplica(&TELAS, esc);
+    let snap_windows = shell::setting("encaixe_windows", "0") == "1";
+    let mut a = false;
+    for r in &TELAS {
+        a |= aplica(std::slice::from_ref(r), esconder_valor(r.id, esc, snap_windows));
+    }
     aplica(&CRASH, crash_ligado());
     if a {
         avisa();

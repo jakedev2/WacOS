@@ -55,7 +55,16 @@ pub fn load_tag_items() {
             if ![2, 3, 4, 5].contains(&t) {
                 continue; // removível, fixo, rede, CD
             }
-            let Some(mut e) = entry_with_drive_type(&root, t) else { continue };
+            let mut e = match entry_with_drive_type(&root, t) {
+                Some(e) => e,
+                None if comum::bitlocker::is_locked(&root) => Entry {
+                    path: root.clone(),
+                    dir: true,
+                    drive_type: t,
+                    ..Default::default()
+                },
+                None => continue,
+            };
             e.name = display_name(&root);
             e.label = e.name.clone();
             e.path = root;

@@ -119,6 +119,10 @@ pub fn render(gen: u32, path: &str, key: &str, px: i32) -> Option<Resultado> {
         return Some(Resultado { gen, key: key.into(), w: 0, h: 0, bgra: Vec::new(), kind: Kind::Folder });
     }
     let app = is_application(&e);
+    // Aparelho portátil (MTP) e outros itens só do Shell: o caminho começa por "::" e não tem extensão de ficheiro.
+    // A associação (".{e}") não devolve tipo nenhum para um telefone e o ícone saía como folha branca; aqui o
+    // próprio item do Shell dá o ícone dele (o do aparelho), sem passar pela associação
+    let do_shell = path.starts_with("::{");
     unsafe {
         let p = wz(path);
         let f = SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(pc(&p), None).ok();
@@ -132,6 +136,9 @@ pub fn render(gen: u32, path: &str, key: &str, px: i32) -> Option<Resultado> {
         let icon = || {
             if large && !app { return None; }
             let flags = SIIGBF_RESIZETOFIT | SIIGBF_ICONONLY;
+            if do_shell {
+                return f.as_ref()?.GetImage(size, flags).ok().filter(|h| !h.is_invalid()).map(|h| (h, Kind::Associated));
+            }
             if !app {
                 let assoc = comum::abrircom::consultar(&format!(".{e}"));
                 if let Some(target) = assoc.icone {

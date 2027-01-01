@@ -167,6 +167,18 @@ impl Drop for Attempt {
     }
 }
 
+fn should_notify_auto_install(last_notified: &str, novo: &str) -> bool {
+    !novo.is_empty() && last_notified != novo
+}
+
+#[test]
+fn auto_install_toast_shown_once_per_build() {
+    assert!(should_notify_auto_install("", "build-75"));
+    assert!(!should_notify_auto_install("build-75", "build-75"));
+    assert!(should_notify_auto_install("build-75", "build-76"));
+    assert!(!should_notify_auto_install("build-75", ""));
+}
+
 #[test]
 fn failed_update_can_be_retried_but_not_in_parallel() {
     let first = Attempt::begin().unwrap();
@@ -189,9 +201,13 @@ pub fn handle(m: u32) -> bool {
         // a próxima conferência (6 h) ainda encontrará a versão antiga.
         let Some(attempt) = Attempt::begin() else { return true };
         log!("atualização automática: instalando {novo} (instalada {atual})");
-        registrar();
-        let corpo = format!("WacOS {novo} {}", tr("está sendo instalada automaticamente. O WacOS fecha e abre de novo para aplicar."));
-        let _ = toast("atualizacao", &tr("Atualizações Disponíveis"), &corpo);
+        if should_notify_auto_install(&shell::setting("atualizacao_auto_avisada", ""), &novo) {
+            registrar();
+            let corpo = format!("WacOS {novo} {}", tr("está sendo instalada automaticamente. O WacOS fecha e abre de novo para aplicar."));
+            if toast("atualizacao", &tr("Atualizações Disponíveis"), &corpo).is_ok() {
+                shell::set_setting("atualizacao_auto_avisada", &novo);
+            }
+        }
         std::thread::spawn(move || {
             let _attempt = attempt;
             // o mesmo script do "Atualizar Agora", sem janela: baixa o pacote do GitHub, confere o SHA-256 e roda

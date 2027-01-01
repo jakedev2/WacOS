@@ -642,6 +642,29 @@ pub fn sample_caption(i: &mut Info) {
 fn bgr_to_cor(v: u32) -> u32 {
     rgb(((v >> 16) & 255) as u8, ((v >> 8) & 255) as u8, (v & 255) as u8)
 }
+/// detecta a borda inferior da barra ao lado dos botões: para tanto em uma mudança de região (2 px seguidos) quanto em
+/// um separador horizontal de 1 px (ex.: divisória fina em janelas claras do Chromium/Electron)
+fn bar_bottom_y(at: &dyn Fn(i32, i32) -> u32, right: u32, ini: i32, xr: i32, y0: i32, h: i32, sc: f32) -> i32 {
+    let min_sep_y = (24.0 * sc) as i32;
+    let span = (xr - ini + 1).max(1);
+    for y in y0..h {
+        if !perto(at(xr, y), right) && !perto(at(xr, y + 1), right) {
+            return y;
+        }
+        if y >= min_sep_y && !perto(at(xr, y), right) {
+            let mut diff = 0;
+            for x in ini..=xr {
+                if !perto(at(x, y), right) {
+                    diff += 1;
+                }
+            }
+            if diff * 5 >= span * 4 {
+                return y;
+            }
+        }
+    }
+    h
+}
 fn perto(a: u32, b: u32) -> bool {
     let d = ((a & 255) as i32 - (b & 255) as i32).abs() + (((a >> 8) & 255) as i32 - ((b >> 8) & 255) as i32).abs() + (((a >> 16) & 255) as i32 - ((b >> 16) & 255) as i32).abs();
     d <= 12
@@ -768,14 +791,8 @@ pub fn sample_bar(i: &mut Info) {
             }
             x -= 1;
         }
-        // altura da barra: desce ao lado dos botões enquanto a cor é a mesma
-        let mut bar_h = h;
-        for y in y0..h {
-            if !perto(at(xr, y), right) && !perto(at(xr, y + 1), right) {
-                bar_h = y;
-                break;
-            }
-        }
+        // altura da barra: desce ao lado dos botões enquanto a cor é a mesma (incluindo separador de 1 px)
+        let mut bar_h = bar_bottom_y(&at, right, ini, xr, y0, h, sc);
         // esquerda: a cor mais comum numa linha do topo, logo depois da faixa dos botões do Mac (só 24 pt)
         let lx = if i.custom { (patch_left(i) * sc) as i32 + 4 } else { (PATCH_L * sc) as i32 + 4 };
         // 3 pt do topo e não 5: com o gancho das abas a 1ª aba começa logo depois dos botões e a linha a 5 pt já cai dentro
@@ -1139,4 +1156,29 @@ pub fn shell_sumiu() -> bool {
     }
     let s = SEM_DESDE.load(Ordering::Relaxed);
     s != 0 && agora.wrapping_sub(s) > 20_000
+}
+
+#[cfg(test)]
+mod testes_bar_bottom {
+    use super::bar_bottom_y;
+
+    #[test]
+    fn detecta_separador_1px_em_janela_clara_150() {
+        let (h, sc) = (96i32, 1.5f32);
+        let (ini, xr, y0) = (20, 65, 7);
+        let at = |_x: i32, y: i32| {
+            if y == 42 { 0xE5E5E5 } else { 0xFFFFFF }
+        };
+        assert_eq!(bar_bottom_y(&at, 0xFFFFFF, ini, xr, y0, h, sc), 42);
+    }
+
+    #[test]
+    fn ignora_ponto_isolado_e_para_em_mudanca_de_regiao() {
+        let (h, sc) = (96i32, 1.5f32);
+        let (ini, xr, y0) = (20, 65, 7);
+        let at = |x: i32, y: i32| {
+            if y == 38 && x == xr { 0xC0C0C0 } else if y >= 50 { 0xF0F0F0 } else { 0xFFFFFF }
+        };
+        assert_eq!(bar_bottom_y(&at, 0xFFFFFF, ini, xr, y0, h, sc), 50);
+    }
 }

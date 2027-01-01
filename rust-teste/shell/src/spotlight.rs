@@ -658,10 +658,6 @@ fn free_height() -> f32 {
 pub fn fold(t: &str) -> String {
     smart::fold(t)
 }
-/// 0 = não casa. Começo do nome > começo de uma palavra > CamelCase > acrônimo > múltiplos termos > subcadeia > erro de 1 letra
-fn score(name: &str, q: &str) -> i32 {
-    smart::smart_score(name, q)
-}
 fn eh_win(target: &str) -> bool {
     target.starts_with(WIN_PREFIXO)
 }
@@ -799,29 +795,88 @@ fn learned_bonus(a: &LApp, q: &str) -> i32 {
     }
     bonus
 }
-/// apps do Dock: fixado (+20), aberto agora (+12), usado nas últimas 24 h (+6)
-fn dock_bonus(a: &LApp) -> i32 {
-    let p = a.parsing.to_lowercase();
-    let file = p.rsplit(['\\', '/']).next().unwrap_or("").to_string();
-    for d in apps::list().iter() {
-        let (id, exe, launch) = (d.id.to_lowercase(), d.exe.to_lowercase(), d.launch.to_lowercase());
-        let same = id == format!("aumid:{p}") || id == p || launch == format!("shell:appsfolder\\{p}") || (file.len() > 4 && exe.ends_with(&file)) || d.name.eq_ignore_ascii_case(&a.name);
-        if !same {
-            continue;
+/// Campos usados pela busca, na ordem do Dock. Não copiar ícones nem janelas.
+struct DockEntry<'a> {
+    id: String,
+    exe: String,
+    launch: String,
+    name: &'a str,
+    bonus: i32,
+}
+
+impl<'a> DockEntry<'a> {
+    fn new(d: &'a apps::App, now: u32) -> Self {
+        let recent = d.last_active != 0 && now.wrapping_sub(d.last_active) < 24 * 3600 * 1000;
+        Self {
+            id: d.id.to_lowercase(),
+            exe: d.exe.to_lowercase(),
+            launch: d.launch.to_lowercase(),
+            name: &d.name,
+            bonus: 20 * i32::from(d.pinned) + 12 * i32::from(!d.wins.is_empty()) + 6 * i32::from(recent),
         }
-        let mut b = 0;
-        if d.pinned {
-            b += 20;
-        }
-        if !d.wins.is_empty() {
-            b += 12;
-        }
-        if d.last_active != 0 && unsafe { GetTickCount() }.wrapping_sub(d.last_active) < 24 * 3600 * 1000 {
-            b += 6;
-        }
-        return b;
     }
-    0
+
+    fn matches(&self, parsing: &str, file: &str, name: &str) -> bool {
+        self.id == parsing
+            || self.id.strip_prefix("aumid:") == Some(parsing)
+            || self.launch.strip_prefix("shell:appsfolder\\") == Some(parsing)
+            || (file.len() > 4 && self.exe.ends_with(file))
+            || self.name.eq_ignore_ascii_case(name)
+    }
+}
+
+fn apply_dock_bonus(results: &mut [Res], dock: &[apps::App], now: u32) {
+    if results.is_empty() || dock.is_empty() {
+        return;
+    }
+    // Normalizar só até a primeira correspondência e reaproveitar esse prefixo
+    // nos próximos resultados. Não manter dados entre buscas.
+    let mut entries = Vec::with_capacity(dock.len());
+    for r in results {
+        let p = r.target.to_lowercase();
+        let file = p.rsplit(['\\', '/']).next().unwrap_or("");
+        for (i, d) in dock.iter().enumerate() {
+            if i == entries.len() {
+                entries.push(DockEntry::new(d, now));
+            }
+            if entries[i].matches(&p, file, &r.name) {
+                r.score += entries[i].bonus;
+                break; // vale o primeiro mesmo se o bônus dele for zero
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod dock_bonus_tests {
+    use super::*;
+
+    #[test]
+    fn matches_dock_identifiers_and_keeps_the_first_match() {
+        let d = apps::App {
+            id: "AUMID:Pkg!App".into(),
+            launch: "Shell:AppsFolder\\Store!App".into(),
+            exe: "C:\\Apps\\Éditeur.exe".into(),
+            name: "Editor".into(),
+            pinned: true,
+            wins: vec![apps::AppWin::default()],
+            last_active: u32::MAX - 10,
+            ..Default::default()
+        };
+        let mut results: Vec<_> = ["pkg!app", "AUMID:PKG!APP", "Store!App", "D:/Tools/ÉDITEUR.EXE", ".exe"]
+            .iter().map(|p| res(Kind::App, "Other", p, "", 10)).collect();
+        results.push(res(Kind::App, "EDITOR", "other", "", 10));
+        let first = apps::App { name: "Editor".into(), ..Default::default() };
+        apply_dock_bonus(&mut results, &[first, d], 5);
+        assert_eq!(results.iter().map(|r| r.score).collect::<Vec<_>>(), [48, 48, 48, 48, 10, 10]);
+    }
+
+    #[test]
+    fn recent_bonus_expires_after_one_day() {
+        let d = apps::App { last_active: 1, ..Default::default() };
+        assert_eq!(DockEntry::new(&d, 86_400_000).bonus, 6);
+        assert_eq!(DockEntry::new(&d, 86_400_001).bonus, 0);
+    }
 }
 /// UserAssist: contagem de aberturas de cada programa/atalho/app da loja (nomes em ROT13), mantida pelo Windows
 fn user_assist_counts() -> HashMap<String, i32> {
@@ -1018,6 +1073,7 @@ fn load_apps() {
                     let Some(item) = it[0].take() else { break };
                     let (Ok(name), Ok(parse)) = (item.GetDisplayName(SIGDN_NORMALDISPLAY), item.GetDisplayName(SIGDN_PARENTRELATIVEPARSING)) else { continue };
                     let (n, p) = (from_w(name.as_wide()), from_w(parse.as_wide()));
+                    let n = launchpad::nome_apps_folder(n, &p);
                     CoTaskMemFree(Some(name.0 as *const c_void));
                     CoTaskMemFree(Some(parse.0 as *const c_void));
                     // atalho do Menu Iniciar para um programa que não existe mais: fica de fora
@@ -1042,7 +1098,7 @@ fn load_apps() {
         }
         let le = exe.to_lowercase();
         let nm = tr(name);
-        // o app do Windows com o mesmo nome (Relógio, Terminal) sai: ficava duas vezes no Apps (Discord, Saar)
+        // o app do Windows com o mesmo nome (Relógio) sai: ficava duas vezes no Apps (Discord, Saar)
         let ln = fold(&nm);
         found.retain(|a| a.parsing.to_lowercase() != le && a.lower != ln);
         found.push(LApp { lower: fold(&nm), name: nm, parsing: exe, words: fold(&format!("{words} {name}")), ..Default::default() });
@@ -1143,6 +1199,7 @@ fn search_files(gen: i32, q: String) {
         }
         return;
     }
+    let mut scorer = smart::Scorer::new(&fq);
     if !shell::foto() {
         // índice ainda sendo feito: o do Windows Search
         let sql = format!("SELECT TOP 60 System.ItemUrl, System.ItemNameDisplay FROM SystemIndex WHERE System.FileName LIKE '%{}%' AND System.FileExtension <> '.lnk' ORDER BY System.DateModified DESC", comum::ado::like_escape(&q));
@@ -1153,7 +1210,7 @@ fn search_files(gen: i32, q: String) {
                 if let Ok(md) = std::fs::metadata(p) {
                     let name = p.rsplit('\\').next().unwrap_or(p).to_string();
                     let detail = p.rsplit_once('\\').map(|x| x.0.to_string()).unwrap_or_default();
-                    achou.push(Res { kind: kind_of(p, md.is_dir()), score: score(&name, &fq), name, target: p.to_string(), detail });
+                    achou.push(Res { kind: kind_of(p, md.is_dir()), score: scorer.score(&name), name, target: p.to_string(), detail });
                 }
             }
             gen == GEN.load(Ordering::Relaxed)
@@ -1183,7 +1240,7 @@ fn search_files(gen: i32, q: String) {
             }
             let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
             let path = format!("{d}\\{name}");
-            let sc = score(&name, &fq);
+            let sc = scorer.score(&name);
             if sc > 0 && !name.to_lowercase().ends_with(".lnk") {
                 out.push(Res { kind: kind_of(&path, is_dir), name, target: path.clone(), detail: d.clone(), score: sc });
             }
@@ -2124,10 +2181,12 @@ fn rebuild() {
         }
         return;
     }
+    let mut scorer = smart::Scorer::new(&q);
+    let query_len = q.chars().count();
     let mut apps_r: Vec<Res> = Vec::new();
     with_dados(|d| {
         for a in &d.apps {
-            let mut sc = score(&a.name, &q);
+            let mut sc = scorer.score(&a.name);
             if !a.words.is_empty() && sc < 95 {
                 // apelido: "settings" acha o Ajustes do Sistema
                 let pos = a.words.match_indices(q.as_str()).map(|m| m.0).find(|&p| p == 0 || a.words.as_bytes()[p - 1] == b' ');
@@ -2141,32 +2200,33 @@ fn rebuild() {
             if sc == 80 {
                 sc = 90; // começo de uma palavra do nome vale quase o começo do nome
             }
-            apps_r.push(res(Kind::App, &a.name, &a.parsing, "", sc + learned_bonus(a, &q) + dock_bonus(a)));
+            apps_r.push(res(Kind::App, &a.name, &a.parsing, "", sc + learned_bonus(a, &q)));
         }
     });
+    apply_dock_bonus(&mut apps_r, apps::list(), unsafe { GetTickCount() });
     let mut set_r: Vec<Res> = Vec::new();
     for (name, words, id) in SETTINGS {
-        let mut sc = score(&tr(name), &q);
+        let mut sc = scorer.score(&tr(name));
         if sc == 0 {
-            sc = score(name, &q);
+            sc = scorer.score(name);
         }
-        if sc == 0 && q.chars().count() >= 3 && fold(words).contains(&q) {
+        if sc == 0 && query_len >= 3 && fold(words).contains(&q) {
             sc = 40;
         }
         if sc > 0 {
             set_r.push(res(Kind::Setting, &tr(name), id, "", sc));
         }
     }
-    if q.chars().count() >= 2 {
+    if query_len >= 2 {
         // ajustes e ferramentas do Windows; o que já é um app com esse nome não repete
         let ja_app: BTreeSet<String> = apps_r.iter().map(|a| fold(&a.name)).collect();
         with_dados(|d| {
             for w in &d.win_items {
-                let mut sc = score(&w.pt, &q).max(score(&w.en, &q));
+                let mut sc = scorer.score(&w.pt).max(scorer.score(&w.en));
                 if sc < 55 && palavras_casam(&w.busca, &q) {
                     sc = 55;
                 }
-                if sc == 0 || (q.chars().count() < 3 && sc < 70) {
+                if sc == 0 || (query_len < 3 && sc < 70) {
                     continue;
                 }
                 if ja_app.contains(&fold(&w.en)) || ja_app.contains(&fold(&w.pt)) {
@@ -2581,9 +2641,13 @@ fn since() -> f32 {
 /// a ponta recua (40 ms); em ~100 ms são quatro contas grudadas, com 65 % da altura; o fio solta da cápsula em ~170 ms,
 /// as contas se separam em ~200-240 ms e param em ~300 ms, sem quicar. Sem espera no começo: as da direita atrasam
 /// um pouco, o que afina a cauda para a ponta
+/// vidro real no monitor onde o Spotlight está? Nos outros monitores o vidro dele é o fosco, mesmo com o ajuste ligado
+fn real_aqui() -> bool {
+    backdrop::real_em(s().back)
+}
 /// "Animações líquidas" com o vidro real: os círculos são as gotas do SplitButton do rust-glass
 fn liq_gotas() -> bool {
-    comum::liquido::ligado() && liquid::on() && !liquid::leopard() && backdrop::real()
+    comum::liquido::ligado() && liquid::on() && !liquid::leopard() && real_aqui()
 }
 /// a mola das gotas do SplitButton também nos temas sem o vidro (só o movimento; os círculos continuam os do tema)
 fn mola_gotas() -> bool {
@@ -2897,11 +2961,11 @@ pub fn paint() {
     let tint = tahoe_tint();
     let pw = if liquid::on() { pill_w().max(st.w.min(st.pill)) } else { st.w };
     let compact_ = liquid::on() && morph_t() < 0.995;
-    let real = backdrop::real();
-    let goo = compact_ && real && goo_animating() && (1.0 - morph_t()) > 0.04;
+    let real = real_aqui();
+    let goo = compact_ && goo_animating() && (1.0 - morph_t()) > 0.04;
     let fpw_key = if liquid::golden() && (real || !compact_) { st.w.min(GG_BAR_W) } else { pw };
     let bkey = BackdropKey {
-        mode: if compact_ && real { 1 } else if liquid::golden() && (real || !compact_) { 2 } else if liquid::on() && real { 3 } else { 4 },
+        mode: if compact_ { if real { 1 } else { 5 } } else if liquid::golden() && (real || !compact_) { 2 } else if liquid::on() && real { 3 } else { 4 },
         w: (st.w * k).to_bits(),
         h: (h * k).to_bits(),
         pw: (pw * k).to_bits(),
@@ -2912,12 +2976,14 @@ pub fn paint() {
     };
     if goo || LAST_BACKDROP.get().as_ref() != Some(&bkey) {
         *LAST_BACKDROP.get() = if goo { None } else { Some(bkey) };
-        if compact_ && real {
+        if compact_ {
+            // issue #1419: com ou sem o vidro real. Sem ele o vidro era só a cápsula, e o recorte dela apagava os quatro
+            // círculos (fundo, contorno e símbolo); o fosco não tem a gosma: cada círculo é uma peça também em movimento
             let cw = cap_end(pw);
             let ca = 1.0 - morph_t();
             let cdx = pw - pill_w();
             let mut pcs = Vec::new();
-            if comum::liquido::ligado() && !liquid::leopard() {
+            if real && comum::liquido::ligado() && !liquid::leopard() {
                 // "Animações líquidas": a cápsula e os quatro círculos são um vidro só do rust-glass (SplitButton): as
                 // formas se fundem por mínimo suave como gotas; a atração só existe enquanto elas se mexem
                 use comum::liquido::{Corner, Material, Vidro};
@@ -2940,7 +3006,7 @@ pub fn paint() {
                 }
                 v.fuse = 22.0 * comum::liquido::smoothstep(0.0, 0.25, lead) * (1.0 - comum::liquido::smoothstep(0.55, 0.96, tail));
                 pcs.push(backdrop::Piece { r: rf(0.0, 0.0, st.w * k, h * k), radius: h / 2.0 * k, camadas: vec![backdrop::Camada::Vidro(v, 0)], ..Default::default() });
-            } else if goo_animating() && ca > 0.04 {
+            } else if real && goo_animating() && ca > 0.04 {
                 let mut g = backdrop::Piece { r: rf(0.0, 0.0, st.w * k, h * k), radius: h / 2.0 * k, goo: true, cap: rf(0.0, 0.0, cw * k, h * k), cap_r: h / 2.0 * k, broken: st.broken, ..Default::default() };
                 for i in 0..4 {
                     let c = circle_now(i, cdx);
@@ -3011,6 +3077,12 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
         } else {
             let pw = if liquid::on() { pill_w().max(w_.min(st.pill)) } else { w_ };
             backdrop::foto_vidro(dc, rf(0.0, 0.0, pw, h), spot_r(h), tint);
+            if liquid::on() && morph_t() < 0.995 && st.reveal {
+                for i in 0..4 {
+                    let c = circle_now(i, pw - pill_w());
+                    backdrop::foto_vidro(dc, c, (c.bottom - c.top) / 2.0, tint);
+                }
+            }
         }
     }
     let r_ = spot_r(h);
@@ -3043,7 +3115,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
                 pr = c.radiusX;
             }
             if let Some(g) = vidro::gosma(ui::d2d(), rf(0.0, 0.0, ce, h), h / 2.0, &cs, st.broken) {
-                if !backdrop::real() {
+                if !real_aqui() {
                     br.SetColor(&col(1.0, 1.0, 1.0, if dark { 0.10 } else { 0.40 }));
                     dc.FillGeometry(&g, &br, None);
                 }
@@ -3063,9 +3135,6 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
                 let c = circle_now(i, cdx);
                 let cr = (c.bottom - c.top) / 2.0;
                 if !goo_animating() && !liq_borda {
-                    if !backdrop::real() {
-                        liquid::tile(&rt, c, cr, dark, 1.4);
-                    }
                     let hov = inside(&c, st.sp_hover);
                     let (lpx, lpy) = if st.sp_luz.x >= 0.0 { (st.sp_luz.x, st.sp_luz.y) } else { (st.sp_hover.x, st.sp_hover.y) };
                     let (lx, ly) = if hov { (((lpx - c.left) / (c.right - c.left)).clamp(0.0, 1.0), ((lpy - c.top) / (c.bottom - c.top)).clamp(0.0, 1.0)) } else { (-1.0, -1.0) };
@@ -3080,7 +3149,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
             dc.PopLayer();
         }
     } else if liquid::on() {
-        if (!backdrop::liquid() || backdrop::real()) && !gg {
+        if (!backdrop::liquid() || real_aqui()) && !gg {
             liquid::rim0(&rt, rf(0.0, 0.0, w_, h), r_, dark);
         }
     } else {

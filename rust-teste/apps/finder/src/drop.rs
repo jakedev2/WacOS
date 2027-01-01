@@ -391,6 +391,36 @@ fn mover_ao_soltar(paths: &[String], pasta: &str, keys: MODIFIERKEYS_FLAGS, perm
     let disco = |p: &str| p.chars().take(2).collect::<String>().to_lowercase();
     paths.iter().all(|p| disco(p) == disco(pasta))
 }
+/// Depois de resolver os conflitos, só os itens virtuais e o recorte na própria pasta
+/// ainda precisam do IDropTarget. A cópia na origem ganha o nome do Windows ("- Cópia").
+fn flags_colagem(paths: &[String], folder: &str, mover: bool) -> Option<FILEOPERATION_FLAGS> {
+    if paths.is_empty() {
+        return None;
+    }
+    let flags = FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR;
+    if paths.iter().any(|p| same_path(&parent(p), folder)) {
+        return (!mover).then_some(flags | FOF_RENAMEONCOLLISION);
+    }
+    Some(flags)
+}
+
+#[cfg(test)]
+mod colagem {
+    use super::*;
+
+    #[test]
+    fn copiar_na_origem_nao_cai_no_drop_sincrono() {
+        let paths = [r"C:\a\foto.jpg".to_string(), r"D:\b\outra.jpg".to_string()];
+        let flags = FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR;
+        assert_eq!(flags_colagem(&paths[..1], r"C:\A", false), Some(flags | FOF_RENAMEONCOLLISION));
+        assert_eq!(flags_colagem(&paths, r"D:\b", false), Some(flags | FOF_RENAMEONCOLLISION));
+        assert_eq!(flags_colagem(&paths, r"C:\dest", false), Some(flags));
+        assert_eq!(flags_colagem(&paths, r"C:\dest", true), Some(flags));
+        assert_eq!(flags_colagem(&paths, r"C:\a", true), None);
+        assert_eq!(flags_colagem(&[], r"C:\a", false), None);
+    }
+}
+
 /// Colar = soltar o conteúdo da área de transferência na pasta, com o efeito pedido por quem copiou.
 pub fn paste_into(h: HWND, folder: &str) -> HRESULT {
     unsafe {
@@ -430,12 +460,12 @@ pub fn paste_into(h: HWND, folder: &str) -> HRESULT {
             }
             return S_OK;
         }
-        // arquivos de verdade: o IFileOperation numa thread própria. Soltar o objeto da área de transferência no
-        // alvo do Windows copiava aqui mesmo (ele não é assíncrono) e o Finder parava até o fim (Discord). Colar na
-        // própria pasta continua com o Windows (o nome "- Cópia" dele)
-        if !paths.is_empty() && paths.iter().all(|p| !same_path(&parent(p), folder)) {
-            let mover = eff == DROPEFFECT_MOVE;
-            crate::conflito::executa_shell(h, &paths, folder, mover, crate::conflito::Escolha::ManterAmbos);
+        // #1298: Drop pode copiar na thread da janela. O IFileOperation roda em segundo plano
+        // também ao colar na própria pasta, sem repetir a consulta de conflitos no disco.
+        let mover = eff == DROPEFFECT_MOVE;
+        if let Some(flags) = flags_colagem(&paths, folder, mover) {
+            let pedidos = paths.into_iter().map(|origem| crate::conflito::Pedido { origem, pasta: folder.to_string(), novo: None, mover }).collect();
+            crate::conflito::em_segundo_plano(h, flags, pedidos);
             if mover {
                 let _ = OleSetClipboard(None);
             }

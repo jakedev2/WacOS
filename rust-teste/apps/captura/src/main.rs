@@ -1463,8 +1463,62 @@ unsafe fn draw_bar(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, o: &Ov) {
             let dest = rf(x0 as f32 - dx, y0 as f32 - dy, x1 as f32 - dx, y1 as f32 - dy);
             d.DrawBitmap(&b, Some(&dest), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
         }
+        // inclui o véu escuro da seleção e o realce da janela no fundo do vidro
+        if let Ok(br_f) = d.CreateSolidColorBrush(&col(1.0, 1.0, 1.0, 1.0), None) {
+            let (ww, hh) = ((o.m.rc.right - o.m.rc.left) as f32, (o.m.rc.bottom - o.m.rc.top) as f32);
+            let show_sel = s.mode == Mode::Region && ((s.drag == Drag::New && s.moved) || (s.bar && s.has_sel));
+            if show_sel {
+                let r = sel_now();
+                let f = rf(r.left as f32 - ox, r.top as f32 - oy, r.right as f32 - ox, r.bottom as f32 - oy);
+                let (l_, rr_, t_, b_) = (f.left.clamp(0.0, ww), f.right.clamp(0.0, ww), f.top.clamp(0.0, hh), f.bottom.clamp(0.0, hh));
+                br_f.SetColor(&col(0.0, 0.0, 0.0, if s.bar { 0.42 } else { 0.32 }));
+                d.FillRectangle(&rf(0.0, 0.0, ww, t_), &br_f);
+                d.FillRectangle(&rf(0.0, b_, ww, hh), &br_f);
+                d.FillRectangle(&rf(0.0, t_, l_, b_), &br_f);
+                d.FillRectangle(&rf(rr_, t_, ww, b_), &br_f);
+                if rr_ > l_ && b_ > t_ {
+                    br_f.SetColor(&col(1.0, 1.0, 1.0, 0.85));
+                    d.DrawRectangle(&inflate(f, -0.5), &br_f, 1.0, None);
+                }
+                if s.bar {
+                    for p in handle_points(&r) {
+                        let e = ell(pt(p.x as f32 - ox, p.y as f32 - oy), 4.5 * sc, 4.5 * sc);
+                        br_f.SetColor(&col(1.0, 1.0, 1.0, 1.0));
+                        d.FillEllipse(&e, &br_f);
+                        br_f.SetColor(&col(0.0, 0.0, 0.0, 0.35));
+                        d.DrawEllipse(&e, &br_f, 1.0, None);
+                    }
+                }
+            }
+            if s.mode == Mode::Window && s.hover >= 0 && (s.hover as usize) < s.wins.len() {
+                let r = s.wins[s.hover as usize].r;
+                br_f.SetColor(&col(0.30, 0.56, 1.0, 0.30));
+                d.FillRectangle(&rf(r.left as f32 - ox, r.top as f32 - oy, r.right as f32 - ox, r.bottom as f32 - oy), &br_f);
+            }
+        }
     };
-    if !(liq && comum::kit::vidro_liquido_fundo(rt, bar, 12.0 * sc, true, comum::liquido::Material::THICK, false, Some(&mut fundo))) {
+    let mut drew_glass = false;
+    if liq {
+        // recorta o vidro exatamente ao contorno arredondado da barra (com ID2D1Layer explícito no HwndRenderTarget)
+        // para que a margem retangular de desenhar_sem_d3d não sobreponha o overlay escuro ao redor da barra
+        if let (Ok(mask), Ok(layer)) = (d2d().CreateRoundedRectangleGeometry(&rr(bar, 12.0 * sc, 12.0 * sc)), rt.CreateLayer(None)) {
+            let mask_geom: ID2D1Geometry = mask.into();
+            let lp = D2D1_LAYER_PARAMETERS {
+                contentBounds: bar,
+                geometricMask: std::mem::ManuallyDrop::new(Some(mask_geom)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: mat::ident(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+            };
+            rt.PushLayer(&lp, Some(&layer));
+            drew_glass = comum::kit::vidro_liquido_fundo(rt, bar, 12.0 * sc, true, comum::liquido::Material::THICK, false, Some(&mut fundo));
+            rt.PopLayer();
+            let _ = std::mem::ManuallyDrop::into_inner(lp.geometricMask);
+        }
+    }
+    if !drew_glass {
         br.SetColor(&col(0.15, 0.15, 0.16, 0.94));
         rt.FillRoundedRectangle(&rr(bar, 12.0 * sc, 12.0 * sc), br);
     }

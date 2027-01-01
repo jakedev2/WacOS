@@ -370,6 +370,11 @@ fn mostra() {
             let _ = rt.Resize(&D2D_SIZE_U { width: ww as u32, height: hh as u32 });
         }
         for (i, (h, _)) in novas.iter().enumerate() {
+            // a minimizada não tem miniatura viva: o DWM devolve o último quadro que guardou (com o gênio, a janela em funil) e esticá-lo na caixa mostrava a janela torcida; fica o cartão com o título
+            if IsIconic(*h).as_bool() {
+                st.thumbs.push(0);
+                continue;
+            }
             let Ok(th) = DwmRegisterThumbnail(st.wnd, *h) else {
                 st.thumbs.push(0);
                 continue;
@@ -538,6 +543,42 @@ fn ponteiro_dentro() -> bool {
     unsafe { GetCursorPos(&mut c).is_ok() && GetWindowRect(st.wnd, &mut r).is_ok() && IsWindowVisible(st.wnd).as_bool() && c.x >= r.left && c.x < r.right && c.y >= r.top && c.y < r.bottom }
 }
 
+/// Pequena ponte entre a prévia e o ícone no Dock para que o painel não feche ao atravessar o espaço entre eles.
+fn na_ponte(c: POINT, preview: RECT, anchor: POINT, pos: i32, gap_px: i32) -> bool {
+    let g = gap_px.max(6);
+    match pos {
+        1 => {
+            // Dock na esquerda: o painel fica à direita de anchor.x
+            c.x >= (anchor.x - g).min(preview.left) && c.x <= preview.left && c.y >= preview.top - 4 && c.y <= preview.bottom + 4
+        }
+        2 => {
+            // Dock na direita: o painel fica à esquerda de anchor.x
+            c.x >= preview.right && c.x <= (anchor.x + g).max(preview.right) && c.y >= preview.top - 4 && c.y <= preview.bottom + 4
+        }
+        _ => {
+            // Dock embaixo: o painel fica acima de anchor.y
+            c.y >= preview.bottom && c.y <= (anchor.y + g).max(preview.bottom) && c.x >= preview.left - 4 && c.x <= preview.right + 4
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ponte_entre_dock_e_previa_cobre_tres_posicoes() {
+    // Bottom dock (pos = 0)
+    let bot = RECT { left: 400, top: 800, right: 620, bottom: 960 };
+    assert!(na_ponte(POINT { x: 510, y: 966 }, bot, POINT { x: 510, y: 970 }, 0, 12));
+    assert!(!na_ponte(POINT { x: 510, y: 990 }, bot, POINT { x: 510, y: 970 }, 0, 12));
+    // Left dock (pos = 1)
+    let left = RECT { left: 80, top: 400, right: 300, bottom: 560 };
+    assert!(na_ponte(POINT { x: 75, y: 480 }, left, POINT { x: 70, y: 480 }, 1, 12));
+    assert!(!na_ponte(POINT { x: 40, y: 480 }, left, POINT { x: 70, y: 480 }, 1, 12));
+    // Right dock (pos = 2)
+    let right = RECT { left: 1620, top: 400, right: 1840, bottom: 560 };
+    assert!(na_ponte(POINT { x: 1846, y: 480 }, right, POINT { x: 1850, y: 480 }, 2, 12));
+    assert!(!na_ponte(POINT { x: 1880, y: 480 }, right, POINT { x: 1850, y: 480 }, 2, 12));
+}
+
 unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
     let st = s();
     match m {
@@ -559,13 +600,17 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
                 }
             } else if w_.0 == T_VIGIA {
                 let mut c = POINT::default();
+                let mut r = RECT::default();
                 let _ = GetCursorPos(&mut c);
+                let _ = GetWindowRect(st.wnd, &mut r);
                 let sob = WindowFromPoint(c);
                 let raiz = GetAncestor(sob, GA_ROOT);
                 let no_dock = crate::dock::eh_dock(sob) || crate::dock::eh_dock(raiz);
-                if !ponteiro_dentro() && !no_dock && !st.fechando {
-                    log!("dock: prévia fechada (o ponteiro saiu sem aviso)");
-                    esconde();
+                let em_ponte = IsWindowVisible(st.wnd).as_bool() && na_ponte(c, r, st.anchor, st.pos, (10.0 * st.sc).round() as i32);
+                if !ponteiro_dentro() && !no_dock && !em_ponte && !st.fechando {
+                    log!("dock: prévia iniciando espera para fechar (ponteiro fora)");
+                    st.fechando = true;
+                    SetTimer(h, T_FECHA, 350, None);
                 }
             } else if w_.0 == T_FECHA {
                 let _ = KillTimer(h, T_FECHA);

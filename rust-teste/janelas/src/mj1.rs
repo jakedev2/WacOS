@@ -682,6 +682,22 @@ fn chrome_da_google() -> bool {
     G.load(Ordering::Relaxed) == 1
 }
 
+// Durante a criação o Spotify pode ainda anunciar a altura de uma barra do Windows.
+// Retirar WS_SYSMENU nesse instante muda a origem do cliente antes da primeira pintura.
+fn spotify_em_transicao(cls: &str, exe: &str, estilo: u32) -> bool {
+    let principal = WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0;
+    cls == "Chrome_WidgetWin_1" && exe == "spotify.exe" && estilo & principal == principal
+}
+
+#[test]
+fn spotify_preserva_origem_do_cliente() {
+    let estilo = WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0 | WS_CAPTION.0;
+    assert!(spotify_em_transicao("Chrome_WidgetWin_1", "spotify.exe", estilo));
+    assert!(!spotify_em_transicao("Chrome_WidgetWin_1", "spotify.exe", WS_CAPTION.0));
+    assert!(!spotify_em_transicao("#32770", "spotify.exe", estilo));
+    assert!(!spotify_em_transicao("Chrome_WidgetWin_1", "chrome.exe", estilo));
+}
+
 /// 0: não mexe; 1: barra padrão do Windows; 2: barra desenhada pelo próprio app (Chromium/Electron e afins).
 /// showing: chamada no WM_SHOWWINDOW, antes de ficar visível
 pub fn mode(h: HWND, showing: bool) -> i32 {
@@ -711,6 +727,12 @@ pub fn mode(h: HWND, showing: bool) -> i32 {
     if class_name(h) == "#32770" && unsafe { FindWindowExW(h, None, w!("msctls_progress32"), None) }.is_ok_and(|c| !c.0.is_null()) {
         return 0;
     }
+    // Paint.NET guarda cada painel (Werkzeuge, Farben, Verlauf, Ebenen) na própria janela, presa à principal: a barra do
+    // Mac ia parar em cima do cabeçalho de cada painel e sobrava no desktop quando a janela principal saía (28/12/2026).
+    // Painel = janela com dono ou sem o fechar; só a janela principal do programa ganha a barra
+    if exe_name() == "paintdotnet.exe" && (!owner_of(h).0.is_null() || st & WS_SYSMENU.0 == 0) {
+        return 0;
+    }
     // janela de ferramenta: só a que tem barra de título e dono (plug-in do Ableton) ou, sem dono, com o fechar (Cubase)
     let caption = st & WS_CAPTION.0 == WS_CAPTION.0;
     if ex & WS_EX_TOOLWINDOW.0 != 0 && (!caption || (owner_of(h).0.is_null() && st & WS_SYSMENU.0 == 0)) {
@@ -728,6 +750,9 @@ pub fn mode(h: HWND, showing: bool) -> i32 {
     // o Office desenha botões próprios na barra de título: os semáforos cobriam o Salvar do Word e, sem os botões
     // do Windows, a direita ficava vazia. Fica a barra do Windows (o mesmo do quadro UWP, 07/12/2026)
     if caption && !jogos::classe_office(&class_name(h)) && cap as f32 >= 20.0 * sc && cap as f32 <= 90.0 * sc {
+        if spotify_em_transicao(&class_name(h), &exe_name(), st) {
+            return 0; // reavaliada na próxima enumeração, quando a faixa própria estiver pronta
+        }
         return 1;
     }
     if caption && unified_bar(h) > 0 {
@@ -1159,10 +1184,21 @@ pub fn lead_w(i: &Info) -> f32 {
 pub fn vazio_a_mostra(i: &mut Info) -> bool {
     i.vazio_x1 > i.vazio_x0 && !(unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0 && ponteiro_na_barra(i))
 }
+/// altura (pt) da área desenhada da barra própria, reservando a última linha de 1 px para o separador inferior
+pub fn bar_content_h(i: &Info, hh: f32) -> f32 {
+    bar_content_h_pt(i.custom, i.bar_h, scale(i.owner), hh)
+}
+fn bar_content_h_pt(custom: bool, bar_h: i32, sc: f32, hh: f32) -> f32 {
+    if custom && bar_h > 1 {
+        ((bar_h - 1) as f32 / sc).min(hh)
+    } else {
+        hh
+    }
+}
 /// altura (pt) do centro dos botões: no meio da barra do app (a linha das abas no Chrome, como no Mac)
 pub fn lights_y(i: &Info, hh: f32) -> f32 {
     if i.custom && i.bar_h != 0 {
-        return i.bar_h as f32 / scale(i.owner) / 2.0;
+        return bar_content_h(i, hh) / 2.0;
     }
     hh / 2.0
 }
@@ -1309,6 +1345,15 @@ pub fn dc_soltar(i: &mut Info) {
         let _ = d.dev.Commit();
     }
 }
+/// espessura da borda fina desenhada pelo DWM (px) quando a faixa solta (!i.filho) fica por cima dela
+fn dwm_border_px(i: &Info) -> i32 {
+    if !(i.phoenix || (!i.filho && !i.capas)) || zoomed(i.owner) {
+        return 0;
+    }
+    let mut v = 0u32;
+    let ok = unsafe { DwmGetWindowAttribute(i.owner, DWMWINDOWATTRIBUTE(37), &mut v as *mut _ as *mut _, 4).is_ok() }; // VISIBLE_FRAME_BORDER_THICKNESS
+    (if ok { v.clamp(1, 4) } else { 1 }) as i32
+}
 /// as miniaturas ao vivo (DWM) da própria janela na faixa: o grupo movido e o ˅ do Chrome na ponta direita
 pub fn minis(i: &mut Info) {
     unsafe {
@@ -1349,12 +1394,15 @@ pub fn minis(i: &mut Info) {
             let t = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_RECTSOURCE | DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY, rcSource: src, rcDestination: dst, fVisible: TRUE, opacity: 255, fSourceClientAreaOnly: FALSE };
             let _ = DwmUpdateThumbnailProperties(*th, &t);
         };
+        let borda_px = dwm_border_px(i);
+        let ct = i.chunk_top.max(borda_px);
+        let ch = (i.chunk_h - (ct - i.chunk_top)).max(0);
         let (fx, fy, ox, oy) = (f.left - wr.left, f.top - wr.top, f.left - r.left, f.top - r.top);
         put(
             &mut i.th_grupo,
-            i.chunk_w > 0,
-            RECT { left: fx + i.chunk_src, top: fy + i.chunk_top, right: fx + i.chunk_src + i.chunk_w, bottom: fy + i.chunk_top + i.chunk_h },
-            RECT { left: ox + i.chunk_dst, top: oy + i.chunk_top, right: ox + i.chunk_dst + i.chunk_w, bottom: oy + i.chunk_top + i.chunk_h },
+            i.chunk_w > 0 && ch > 0,
+            RECT { left: fx + i.chunk_src, top: fy + ct, right: fx + i.chunk_src + i.chunk_w, bottom: fy + ct + ch },
+            RECT { left: ox + i.chunk_dst, top: oy + ct, right: ox + i.chunk_dst + i.chunk_w, bottom: oy + ct + ch },
         );
         let ww = r.right - r.left;
         let m = (8.0 * scale(owner)).round() as i32;
@@ -1593,6 +1641,9 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
     let Some(f) = fab() else { return };
     let owner = i.owner;
     if i.custom {
+        // Faixa solta (!i.filho, ex.: Discord novo ou fallback sem DirectComposition): fica por cima da borda fina e dos
+        // cantos que o DWM desenha (a filha fica por baixo deles): deixa a borda à mostra e acompanha o canto dos dois lados
+        let borda = dwm_border_px(i) as f32 / sc;
         // fundo da cor da barra do app atrás dos botões do Mac, e por cima dos botões do app (cantos da janela)
         let fill = |c: u32, rr_: RectF, left_corner: bool| {
             b.SetColor(&cor_d2d(c, 1.0));
@@ -1604,9 +1655,9 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
             } else if i.phoenix {
                 18.0 // a curva da borda dele mede ~16 pt: com folga, o que sobra no canto e o fundo do proprio app
             } else if leopard::on() {
-                4.0
+                (4.0 - borda).max(0.0)
             } else {
-                8.0
+                (8.0 - borda).max(0.0)
             };
             let sqc = i.capas && rad > 0.0;
             let e = if sqc { sq_ext(rad, 1e6, hh) } else { rad };
@@ -1637,24 +1688,16 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
                 rt.FillGeometry(&g, b, None);
             }
         };
-        // Discord novo: a faixa solta fica por cima da borda fina e dos cantos que o DWM desenha (a filha fica por baixo
-        // deles): deixa a borda à mostra e acompanha o canto dos dois lados
-        let borda = if i.phoenix && !zoomed(owner) {
-            let mut v = 0u32;
-            let ok = DwmGetWindowAttribute(owner, DWMWINDOWATTRIBUTE(37), &mut v as *mut _ as *mut _, 4).is_ok(); // VISIBLE_FRAME_BORDER_THICKNESS
-            (if ok { v.clamp(1, 4) } else { 1 }) as f32 / sc
-        } else {
-            0.0
-        };
+        let ch = bar_content_h(i, hh);
         if !i.sem_botoes_dir && patch_left(i) > 0.0 {
             // gancho das abas: até depois do traço separador do Chrome, e com a linha de 1 px do topo dele por cima,
             // para a faixa não parecer uma caixa à parte na linha das abas
             let pl = patch_left(i) + i.sep_ext.max(0) as f32 / sc;
-            if i.borda_topo != CLR_INVALID && i.borda_topo != i.left_color && !i.phoenix {
-                fill(i.borda_topo, rf(borda, borda, pl, hh), true);
-                fill(i.left_color, rf(borda, borda + 1.0 / sc, pl, hh), true);
+            if i.borda_topo != CLR_INVALID && i.borda_topo != i.left_color && borda == 0.0 {
+                fill(i.borda_topo, rf(borda, borda, pl, ch), true);
+                fill(i.left_color, rf(borda, borda + 1.0 / sc, pl, ch), true);
             } else {
-                fill(i.left_color, rf(borda, borda, pl, hh), true);
+                fill(i.left_color, rf(borda, borda, pl, ch), true);
             }
         }
         // por cima dos botões do Windows: canto reto. Quem arredonda a janela é o DWM; o nosso arco de 8 pt não casava com o
@@ -1663,11 +1706,11 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
         if pr > 0.0 {
             // Zen sem botões do Windows à direita: a cor do próprio topo é a medida à esquerda
             let c = if i.sem_botoes_dir { i.left_color } else { i.right_color };
-            if i.phoenix {
-                fill(c, rf(ww - pr, borda, ww - borda, hh), false);
+            if borda > 0.0 {
+                fill(c, rf(ww - pr, borda, ww - borda, ch), false);
             } else {
                 b.SetColor(&cor_d2d(c, 1.0));
-                rt.FillRectangle(&rf(ww - pr, 0.0, ww, hh), b);
+                rt.FillRectangle(&rf(ww - pr, 0.0, ww, ch), b);
             }
         }
         // Edge: o vazio da linha das abas entre o "+" e a faixa da direita ele não desenha (preto puro, medido na
@@ -1675,9 +1718,8 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
         if vazio_a_mostra(i) {
             let fr = frame_rect(owner);
             let ox = (fr.left - r.left) as f32 / sc;
-            let bh = if i.bar_h > 0 { i.bar_h as f32 / sc } else { hh };
             b.SetColor(&cor_d2d(i.left_color, 1.0));
-            rt.FillRectangle(&rf(ox + i.vazio_x0 as f32 / sc, 0.0, ox + i.vazio_x1 as f32 / sc, bh.min(hh)), b);
+            rt.FillRectangle(&rf(ox + i.vazio_x0 as f32 / sc, 0.0, ox + i.vazio_x1 as f32 / sc, ch), b);
         }
         if i.filho {
             // o grupo movido e o ˅ (cópias da foto do app), no lugar deles na faixa
@@ -1808,6 +1850,10 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
     let st = i.style as u32;
     let can = [true, st & WS_MINIMIZEBOX.0 != 0, st & WS_MAXIMIZEBOX.0 != 0];
     let (_, _, lr) = lights_layout(i);
+    let clip_lights = i.custom && i.bar_h > 1;
+    if clip_lights {
+        rt.PushAxisAlignedClip(&rf(0.0, 0.0, ww, bar_content_h(i, hh)), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    }
     for k in 0..3 {
         let c = pt(light_x(i, k, ww), lights_y(i, hh));
         let lit = (i.active || i.hover_lights) && can[k];
@@ -1858,6 +1904,9 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
         } else {
             comum::draw_strokes(rt, b, &[(pt(c.x - 3.2, c.y), pt(c.x + 3.2, c.y)), (pt(c.x, c.y - 3.2), pt(c.x, c.y + 3.2))], 1.3, None);
         }
+    }
+    if clip_lights {
+        rt.PopAxisAlignedClip();
     }
     // título centralizado
     let t = window_text(owner);
@@ -2468,14 +2517,51 @@ pub struct Borda {
     pub in_a: f32,
     pub id: i32,
 }
-pub fn borda_do_tema(dark: bool, sc: f32) -> Borda {
-    if leopard::on() {
+fn borda_para(dark: bool, sc: f32, leopard: bool, golden: bool, tahoe: bool) -> Borda {
+    if leopard {
         return Borda { out_w: 1.0, out_a: if dark { 0.60 } else { 0.38 }, in_w: 0.0, in_a: 0.0, id: 3 };
     }
-    if tema_golden() {
+    if golden {
         return Borda { out_w: (0.5 * sc).clamp(0.75, 1.0), out_a: if dark { 0.95 } else { 0.20 }, in_w: if dark { sc } else { 0.0 }, in_a: if dark { 0.10 } else { 0.0 }, id: 2 };
     }
-    Borda { out_w: 1.0, out_a: if dark { 0.55 } else { 0.22 }, in_w: 1.0, in_a: if dark { 0.16 } else { 0.0 }, id: if tema_tahoe() { 1 } else { 0 } }
+    Borda { out_w: 1.0, out_a: if dark { 0.55 } else { 0.22 }, in_w: if dark { sc.max(1.0) } else { 0.0 }, in_a: if dark { 0.16 } else { 0.0 }, id: if tahoe { 1 } else { 0 } }
+}
+pub fn borda_do_tema(dark: bool, sc: f32) -> Borda {
+    let leo = leopard::on();
+    let golden = !leo && tema_golden();
+    let tahoe = !leo && !golden && tema_tahoe();
+    borda_para(dark, sc, leo, golden, tahoe)
+}
+#[cfg(test)]
+mod testes_borda {
+    use super::*;
+
+    #[test]
+    fn sequoia_e_tahoe_escalam_borda_interna_escura_por_dpi() {
+        let seq_1x = borda_para(true, 1.0, false, false, false);
+        assert_eq!((seq_1x.out_w, seq_1x.in_w, seq_1x.in_a, seq_1x.id), (1.0, 1.0, 0.16, 0));
+
+        let seq_light = borda_para(false, 2.0, false, false, false);
+        assert_eq!((seq_light.out_w, seq_light.in_w, seq_light.in_a, seq_light.id), (1.0, 0.0, 0.0, 0));
+
+        let seq_2x = borda_para(true, 2.0, false, false, false);
+        assert_eq!((seq_2x.out_w, seq_2x.in_w, seq_2x.id), (1.0, 2.0, 0));
+
+        let seq_25x = borda_para(true, 2.5, false, false, false);
+        assert_eq!((seq_25x.out_w, seq_25x.in_w, seq_25x.id), (1.0, 2.5, 0));
+
+        let tahoe_2x = borda_para(true, 2.0, false, false, true);
+        assert_eq!((tahoe_2x.out_w, tahoe_2x.in_w, tahoe_2x.in_a, tahoe_2x.id), (1.0, 2.0, 0.16, 1));
+
+        let seq_low_dpi = borda_para(true, 0.75, false, false, false);
+        assert_eq!(seq_low_dpi.in_w, 1.0);
+
+        let golden_2x = borda_para(true, 2.0, false, true, true);
+        assert_eq!((golden_2x.out_w, golden_2x.in_w, golden_2x.id), (1.0, 2.0, 2));
+
+        let leo_2x = borda_para(true, 2.0, true, false, false);
+        assert_eq!((leo_2x.out_w, leo_2x.in_w, leo_2x.in_a, leo_2x.id), (1.0, 0.0, 0.0, 3));
+    }
 }
 pub fn hide_corners(i: &mut Info) {
     for c in i.corner {
@@ -2852,6 +2938,19 @@ mod testes_menu_local {
     }
 
     #[test]
+    fn menu_sem_titulos_fica_na_janela() {
+        unsafe {
+            let menu = CreateMenu().unwrap();
+            assert!(!menu_com_texto(menu));
+            AppendMenuW(menu, MF_SEPARATOR, 0, None).unwrap();
+            assert!(!menu_com_texto(menu));
+            AppendMenuW(menu, MF_STRING, 1, w!("Arquivo")).unwrap();
+            assert!(menu_com_texto(menu));
+            DestroyMenu(menu).unwrap();
+        }
+    }
+
+    #[test]
     fn titulo_respeita_menu_owner_draw_e_volta_ao_normal_sem_menu() {
         unsafe {
             let classe = w!("WacOSTesteMenuLocal");
@@ -2906,5 +3005,19 @@ mod testes_menu_local {
             DestroyWindow(normal).unwrap();
             UnregisterClassW(classe, inst).unwrap();
         }
+    }
+
+    #[test]
+    fn bar_content_h_reserva_separador_de_1px() {
+        // 150% scaling: bar_h = 42 px (28 pt), botoes_h = 44 px (29.33 pt) -> conteúdo fica em 41 px (27.33 pt)
+        let ch = bar_content_h_pt(true, 42, 1.5, 44.0 / 1.5);
+        assert!((ch * 1.5 - 41.0).abs() < 0.01);
+        // 100% scaling: bar_h = 32 px, hh = 32 pt -> 31 px
+        assert!((bar_content_h_pt(true, 32, 1.0, 32.0) - 31.0).abs() < 0.01);
+        // não passa de hh quando a janela já é mais baixa
+        assert!((bar_content_h_pt(true, 48, 1.5, 28.0) - 28.0).abs() < 0.01);
+        // barras nativas (não custom) e bar_h <= 1 ficam inalteradas
+        assert!((bar_content_h_pt(false, 42, 1.5, 44.0 / 1.5) - 44.0 / 1.5).abs() < 0.01);
+        assert!((bar_content_h_pt(true, 0, 1.5, 32.0) - 32.0).abs() < 0.01);
     }
 }

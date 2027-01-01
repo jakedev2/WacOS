@@ -400,6 +400,11 @@ fn format_num(v: f64, sig: i32) -> String {
 fn plain_num(v: f64) -> String {
     format_num_g(v, 15, false).replace('−', "-")
 }
+// A mantissa cheia ainda precisa aceitar os dígitos do expoente.
+fn parte_em_edicao(s: &str) -> &str {
+    s.split_once('e').map_or(s, |(_, exponent)| exponent)
+}
+
 fn parse_f(s: &str) -> f64 {
     let s = s.trim_end_matches(['e', '-', '.']);
     s.parse().unwrap_or(0.0)
@@ -542,7 +547,7 @@ fn bin(op: &str, x: f64, y: f64) -> f64 {
         }
         "^" => x.powf(y),
         "√" => yroot(x, y),
-        "log" => x.ln() / y.ln(),
+        "log" if x.is_finite() && x > 0.0 && y.is_finite() && y > 0.0 && y != 1.0 => x.ln() / y.ln(),
         _ => f64::NAN,
     }
 }
@@ -614,7 +619,7 @@ impl<'a> Parser<'a> {
                 v: match k {
                     TK::Pow => x.v.powf(y.v),
                     TK::YRoot => yroot(x.v, y.v),
-                    _ => x.v.ln() / y.v.ln(),
+                    _ => bin("log", x.v, y.v),
                 },
                 pct: false,
             };
@@ -1594,7 +1599,7 @@ fn std_press(id: i32) {
         let d = char::from_digit(id as u32, 10).unwrap();
         let t = &mut a().toks;
         if let Some(b) = t.last_mut().filter(|b| b.k == TK::Num) {
-            if b.s.chars().filter(|c| c.is_ascii_digit()).count() >= 16 {
+            if parte_em_edicao(&b.s).chars().filter(|c| c.is_ascii_digit()).count() >= 16 {
                 return;
             }
             if b.s == "0" {
@@ -1886,11 +1891,18 @@ fn rpn_press(id: i32) {
             if !a.entry.is_empty() && !a.entry.contains('e') {
                 a.entry.push('e');
             }
-        } else if a.entry.len() < 18 {
+        } else if parte_em_edicao(&a.entry).len() < 18 {
             if a.entry == "0" {
                 a.entry.clear();
             }
             a.entry.push(char::from_digit(id as u32, 10).unwrap());
+        }
+        return;
+    }
+    // O sinal logo após EE pertence ao expoente, sem consumir a pilha.
+    if matches!(id, K_ADD | K_SUB) && a().entering && a().entry.ends_with('e') {
+        if id == K_SUB {
+            a().entry.push('-');
         }
         return;
     }
@@ -3752,6 +3764,9 @@ fn main() {
 #[cfg(test)]
 mod testes {
     use super::*;
+    // Os testes que simulam teclas reinicializam e usam o mesmo App global.
+    static APP_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn calc(teclas: &str) -> f64 {
         *A.get() = None;
         let _ = std::panic::catch_unwind(|| ());
@@ -3824,6 +3839,20 @@ mod testes {
         });
     }
     #[test]
+    fn logarithm_checks_domain_in_both_modes() {
+        let log_y = |x, base| {
+            eval(vec![tk(TK::Val, "", x, false), tk(TK::LogY, "", 0.0, false), tk(TK::Val, "", base, false)]).unwrap()
+        };
+        for (x, base) in [(8.0, 0.0), (8.0, -0.0), (8.0, 1.0), (8.0, -2.0), (0.0, 2.0), (-1.0, 2.0), (8.0, f64::INFINITY)] {
+            assert!(log_y(x, base).is_nan(), "expression: log base {base} of {x}");
+            assert!(bin("log", x, base).is_nan(), "RPN: log base {base} of {x}");
+        }
+        for (x, base, expected) in [(8.0, 2.0, 3.0), (8.0, 0.5, -3.0), (1.0, 10.0, 0.0)] {
+            assert!((log_y(x, base) - expected).abs() < 1e-12);
+            assert!((bin("log", x, base) - expected).abs() < 1e-12);
+        }
+    }
+    #[test]
     fn roots_and_factorials_respect_numeric_limits() {
         for value in [0.0, 1.0, 8.0, -8.0] {
             assert!(yroot(value, 0.0).is_nan());
@@ -3838,6 +3867,7 @@ mod testes {
     }
     #[test]
     fn operator_after_unary_minus_replaces_the_pending_operator() {
+        let _guard = APP_TEST.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(calc("5*-+2="), 7.0);
         assert_eq!(calc("5+-*2="), 10.0);
         assert_eq!(calc("8/-/2="), 4.0);
@@ -3855,6 +3885,7 @@ mod testes {
     }
     #[test]
     fn contas() {
+        let _guard = APP_TEST.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(calc("2+3×4="), 14.0);
         assert_eq!(calc("(2+3)×4="), 20.0);
         assert_eq!(calc("50+10%="), 55.0);
@@ -3867,6 +3898,17 @@ mod testes {
             assert_eq!(calc(expr), expected, "{expr}");
             assert_eq!(eval(a().done_expr.clone()), Some(expected), "{expr}");
         }
+        for rpn in [false, true] {
+            for expr in ["1.234567890123456e12", "1234567890123456e123", "123456789012345e23"] {
+                main_estado();
+                a().rpn = rpn;
+                paste_text(expr);
+                assert_eq!(current_value(), expr.parse::<f64>().unwrap(), "{expr}, RPN={rpn}");
+            }
+        }
+        main_estado();
+        paste_text("1.234567890123456e-12");
+        assert_eq!(current_value(), 1.234567890123456e-12);
         for (decimal, group, expr, expected) in [
             (',', '.', "10.25*4", 41.0), ('.', ',', "3,14", 3.14),
             (',', '.', "1.500", 1500.0), ('.', ',', "1.500", 1.5),
@@ -3880,6 +3922,16 @@ mod testes {
             assert_eq!(current_value(), expected, "{expr}");
             paste_text("+1..2");
             assert_eq!(current_value(), expected, "{expr}");
+        }
+        for (expr, expected) in [("2.5e-2", 0.025), ("3E+2", 300.0), ("4E−1", 0.4), ("5e2", 500.0)] {
+            main_estado();
+            a().rpn = true;
+            a().stack.push(7.0);
+            paste_text(expr);
+            assert_eq!(current_value(), expected, "{expr}");
+            assert_eq!(a().stack, [7.0], "{expr}");
+            press(K_SUB);
+            assert_eq!(a().stack, [7.0 - expected], "{expr}");
         }
         assert_eq!(calc("2^10="), 1024.0);
         assert_eq!(calc("5!="), 120.0);

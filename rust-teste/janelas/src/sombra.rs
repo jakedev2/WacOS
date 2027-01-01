@@ -122,6 +122,12 @@ impl Sombra {
         }
         unsafe {
             let o = self.owner;
+            // respect Windows "Show shadows under windows" (Performance Options > Visual Effects)
+            let mut drop_shadow = BOOL(1);
+            if SystemParametersInfoW(SPI_GETDROPSHADOW, 0, Some(&mut drop_shadow as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_ok() && !drop_shadow.as_bool() {
+                let _ = ShowWindow(self.wnd, SW_HIDE);
+                return;
+            }
             let mut cloaked = 0i32;
             let cl = DwmGetWindowAttribute(o, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4).is_ok() && cloaked != 0;
             if !IsWindow(o).as_bool() || !IsWindowVisible(o).as_bool() || IsIconic(o).as_bool() || IsZoomed(o).as_bool() || cl {

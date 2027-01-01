@@ -379,8 +379,10 @@ pub fn nossa(h: HWND) -> bool {
 /// tira a janela de minimizada (numa de administrador o ShowWindow de fora é recusado; o WM_SYSCOMMAND passa)
 pub fn restaurar(h: HWND) {
     unsafe {
-        let _ = ShowWindow(h, SW_RESTORE);
-        if IsIconic(h).as_bool() {
+        // Uma janela minimizada pode estar sem bombear mensagens. Não prenda o
+        // Dock e o seletor esperando por ela. Se o pedido entrou na fila, a janela
+        // ainda pode estar minimizada agora: não mande um segundo comando.
+        if !ShowWindowAsync(h, SW_RESTORE).as_bool() && IsIconic(h).as_bool() {
             let _ = PostMessageW(h, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
         }
     }
@@ -855,4 +857,38 @@ mod testes_alheias {
         let _ = filho.wait();
         assert!(achou);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn restore_does_not_wait_for_minimized_app() {
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    let (ready, window) = channel();
+    let (resume, wait) = channel();
+    let owner = std::thread::spawn(move || unsafe {
+        let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), None, WS_POPUP | WS_MINIMIZE | WS_VISIBLE, -9000, -9000, 8, 8, None, None, None, None).unwrap();
+        assert!(IsIconic(h).as_bool());
+        ready.send(h.0 as usize).unwrap();
+        // A fila do app só anda quando restaurar volta. O timeout solta a
+        // chamada síncrona em caso de regressão, sem travar o teste.
+        let blocked = wait.recv_timeout(Duration::from_secs(2)).is_err();
+        let start = Instant::now();
+        let mut returned = !blocked;
+        while !returned || IsIconic(h).as_bool() {
+            returned |= wait.try_recv().is_ok();
+            assert!(start.elapsed() < Duration::from_secs(3), "window not restored");
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+            std::thread::yield_now();
+        }
+        DestroyWindow(h).unwrap();
+        blocked
+    });
+    restaurar(HWND(window.recv().unwrap() as _));
+    resume.send(()).unwrap();
+    assert!(!owner.join().unwrap(), "Shell waited for minimized app");
 }

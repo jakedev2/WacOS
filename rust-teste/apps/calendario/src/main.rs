@@ -1171,6 +1171,11 @@ fn windows_zone_minutes(name: &str, date: &chrono::NaiveDateTime) -> Option<i64>
     }
     None
 }
+fn set_ics_start(event: &mut Ev, key: &str, value: &str) {
+    // O valor já distingue DATE de DATE-TIME, que têm o mesmo prefixo.
+    (event.start, event.all_day) = ics_property_time(key, value);
+}
+
 fn ics_property_time(key: &str, value: &str) -> (i64, bool) {
     use chrono::TimeZone;
     let zone = key.split(';').find_map(|part| part.strip_prefix("TZID="));
@@ -1223,6 +1228,20 @@ mod ics_zone_tests {
         assert_eq!(ics_split("SUMMARY:Lunch: noon"), ("SUMMARY", "Lunch: noon"));
         assert_eq!(ics_split("BEGIN"), ("BEGIN", ""));
     }
+}
+
+#[test]
+fn explicit_date_time_is_not_an_all_day_event() {
+    let import = |start: &str| {
+        let (key, value) = ics_split(start);
+        let mut event = Ev::default();
+        set_ics_start(&mut event, key, value);
+        event
+    };
+    let explicit = import("DTSTART;VALUE=DATE-TIME:20270115T093000Z");
+    assert!(!explicit.all_day);
+    assert_eq!(explicit.start, import("DTSTART:20270115T093000Z").start);
+    assert!(import("DTSTART;VALUE=DATE:20270115").all_day);
 }
 
 fn ics_time(v: &str) -> (i64, bool) {
@@ -1281,10 +1300,34 @@ fn import_ics() {
         }
     }
     let mut n = 0;
+    import_events(&un, |mut event| {
+        event.id = a().next_id;
+        a().next_id += 1;
+        a().ev.push(event);
+        n += 1;
+    });
+    save();
+    message_box(&cf!(tr("%d eventos importados."), n), &tr("Calendário"), MB_OK | MB_ICONINFORMATION);
+    invalidate();
+}
+
+fn import_events(un: &[String], mut on_event: impl FnMut(Ev)) {
+    let mut in_alarm = false;
     let mut cur = Ev::default();
     let mut duration = None;
     let mut dentro = false;
-    for l in &un {
+    for l in un {
+        // SUMMARY e DURATION de VALARM pertencem ao lembrete, não ao evento.
+        if l == "BEGIN:VALARM" && dentro {
+            in_alarm = true;
+            continue;
+        }
+        if l == "END:VALARM" || l == "END:VEVENT" || l == "BEGIN:VEVENT" {
+            in_alarm = false;
+        }
+        if in_alarm {
+            continue;
+        }
         let (key, val) = ics_split(l);
         let k = key.split(';').next().unwrap_or("");
         if l == "BEGIN:VEVENT" {
@@ -1294,8 +1337,6 @@ fn import_ics() {
         } else if l == "END:VEVENT" && dentro {
             dentro = false;
             if cur.start != 0 {
-                cur.id = a().next_id;
-                a().next_id += 1;
                 if cur.end == 0 {
                     if let Some((days, minutes)) = duration {
                         if days <= 365_000 && minutes <= 525_600_000 {
@@ -1308,13 +1349,10 @@ fn import_ics() {
                 if cur.end == 0 || cur.end <= cur.start {
                     cur.end = if cur.all_day { add_days(cur.start, 1) } else { cur.start + 60 };
                 }
-                a().ev.push(cur.clone());
-                n += 1;
+                on_event(std::mem::take(&mut cur));
             }
         } else if dentro && k == "DTSTART" {
-            let (t, ad) = ics_property_time(key, val);
-            cur.start = t;
-            cur.all_day = ad || key.contains("VALUE=DATE");
+            set_ics_start(&mut cur, key, val);
         } else if dentro && k == "DTEND" {
             cur.end = ics_property_time(key, val).0;
         } else if dentro && k == "DURATION" {
@@ -1334,9 +1372,15 @@ fn import_ics() {
             cur.title = t;
         }
     }
-    save();
-    message_box(&cf!(tr("%d eventos importados."), n), &tr("Calendário"), MB_OK | MB_ICONINFORMATION);
-    invalidate();
+}
+
+#[test]
+fn nested_alarm_summary_does_not_replace_event_title() {
+    let data = "BEGIN:VEVENT\nDTSTART:20270115T093000Z\nSUMMARY:Meeting\nBEGIN:VALARM\nACTION:EMAIL\nSUMMARY:Reminder\nTRIGGER:-PT15M\nEND:VALARM\nEND:VEVENT";
+    let mut events = Vec::new();
+    let lines: Vec<_> = data.lines().map(str::to_string).collect();
+    import_events(&lines, |event| events.push(event));
+    assert_eq!(events[0].title, "Meeting");
 }
 
 fn rename_cal(r: RectF, id: i32, nome: &str) {

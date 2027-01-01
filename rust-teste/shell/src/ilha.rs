@@ -485,6 +485,8 @@ struct S {
     prev: Mode,
     mode_at: f64,
     frame_at: f64,
+    /// quanto levou o quadro anterior, em ms (0 = a animação acabou de começar)
+    frame_ms: f64,
     w: Spr,
     /// 18/12/2026 ("a animação na ilha precisa ser refeita"): como a Dynamic Island do iPhone, UMA mola (resposta
     /// 0,5 s, amortecimento 0,8) leva a forma inteira (largura, altura e cantos juntos) de `de` até o alvo (w/h/rt/rb.t);
@@ -608,6 +610,7 @@ fn s() -> &'static mut S {
         prev: Mode::Hidden,
         mode_at: 0.0,
         frame_at: 0.0,
+        frame_ms: 0.0,
         w: Spr::default(),
         mola: comum::liquido::Spring::new(1.0),
         de: Size { w: 0.0, h: 0.0, rt: 0.0, rb: 0.0 },
@@ -893,6 +896,36 @@ fn hash_art(px: &[u8]) -> u64 {
         h = h.wrapping_mul(1099511628211);
     }
     h
+}
+fn chave_midia(out: &Media) -> String {
+    format!("{}\x1f{}\x1f{}\x1f{}", out.title, out.artist, out.album, out.aumid)
+}
+
+#[cfg(test)]
+mod chave_midia_tests {
+    use super::{chave_midia, Media};
+
+    #[test]
+    fn mesma_faixa_em_outro_album_precisa_de_nova_capa() {
+        let mut md = Media { title: "Luz".into(), artist: "Sul".into(), aumid: "app".into(), ..Media::default() };
+        let sem_album = chave_midia(&md);
+        md.album = "Dia".into();
+        let dia = chave_midia(&md);
+        assert_ne!(sem_album, dia);
+        md.album = "Noite".into();
+        assert_ne!(dia, chave_midia(&md));
+    }
+
+    #[test]
+    fn a_capa_pertence_ao_app_e_nao_a_posicao() {
+        let mut md = Media { title: "Luz".into(), artist: "Sul".into(), album: "Dia".into(), aumid: "app".into(), ..Media::default() };
+        let key = chave_midia(&md);
+        md.pos = 42.0;
+        md.playing = true;
+        assert_eq!(key, chave_midia(&md));
+        md.aumid = "outro".into();
+        assert_ne!(key, chave_midia(&md));
+    }
 }
 /// as últimas capas lidas, pela faixa e pelo app. Ao trocar entre dois apps com mídia, a capa de quem volta aparece na
 /// hora, sem esperar o app nem a internet outra vez
@@ -1385,12 +1418,34 @@ fn extract_mvod_m3u8(html: &str) -> Option<String> {
     let me = mk + html[mk..].find(".m3u8")? + 5;
     Some(html[mk..me].to_string())
 }
-fn query_itunes_art(term: &str, primary_artist: &str) -> Option<(u32, u32, Vec<u8>)> {
+// A busca também tenta melhorar uma miniatura válida do app. A ordem dos
+// resultados não garante que sejam da mesma faixa ou da mesma edição.
+fn escolhe_capa<'a>(songs: &'a [ItunesSong], title: &str, primary_artist: &str, album: &str) -> Option<&'a ItunesSong> {
+    let title = norm_words(title);
+    let artist = norm_words(primary_artist);
+    let album = norm_words(album);
+    if title.is_empty() {
+        return None;
+    }
+    songs.iter().find(|s| {
+        !s.artwork_100.is_empty()
+            && norm_words(&s.track) == title
+            && (artist.is_empty() || norm_words(&primary_artist_str(&s.artist)) == artist)
+            && (album.is_empty() || norm_words(&s.collection) == album)
+    })
+}
+fn query_itunes_art(term: &str, title: &str, primary_artist: &str, album: &str, upgrade: bool) -> Option<(u32, u32, Vec<u8>)> {
     let songs = query_itunes_songs(term, 4);
-    let pick = songs
-        .iter()
-        .find(|s| !s.artwork_100.is_empty() && artists_match(primary_artist, primary_artist, &s.artist))
-        .or_else(|| songs.iter().find(|s| !s.artwork_100.is_empty()))?;
+    // trocar a miniatura do app exige a mesma faixa e edição; sem capa nenhuma do app, vale o primeiro resultado com
+    // imagem (do mesmo artista, se houver), como antes
+    let pick = if upgrade {
+        escolhe_capa(&songs, title, primary_artist, album)?
+    } else {
+        songs
+            .iter()
+            .find(|s| !s.artwork_100.is_empty() && artists_match(primary_artist, primary_artist, &s.artist))
+            .or_else(|| songs.iter().find(|s| !s.artwork_100.is_empty()))?
+    };
     let url = pick.artwork_100.replace("100x100bb", "600x600bb");
     decode_bytes(&http_get(&url)?)
 }
@@ -1575,24 +1630,27 @@ fn fetch_apple_motion_mp4(titulo: &str, artista: &str, album: &str) -> Option<St
     }
     Some(dest.to_string_lossy().into_owned())
 }
-fn capa_da_internet(titulo: &str, artista: &str) -> Option<(u32, u32, Vec<u8>)> {
-    let (clean_t, base_t, clean_a, primary, _) = clean_track_artist_for_lookup(titulo, artista, "");
+fn capa_da_internet(titulo: &str, artista: &str, album: &str, upgrade: bool) -> Option<(u32, u32, Vec<u8>)> {
+    let (clean_t, base_t, clean_a, primary, _) = clean_track_artist_for_lookup(titulo, artista, album);
+    if upgrade && primary.is_empty() {
+        return None;
+    }
     if !primary.is_empty() {
-        if let Some(res) = query_itunes_art(&format!("{primary} {clean_t}"), &primary) {
+        if let Some(res) = query_itunes_art(&format!("{primary} {clean_t}"), &clean_t, &primary, album, upgrade) {
             return Some(res);
         }
         if base_t != clean_t && !base_t.is_empty() {
-            if let Some(res) = query_itunes_art(&format!("{primary} {base_t}"), &primary) {
+            if let Some(res) = query_itunes_art(&format!("{primary} {base_t}"), &clean_t, &primary, album, upgrade) {
                 return Some(res);
             }
         }
     }
     if norm_words(&clean_a) != norm_words(&primary) && !clean_a.is_empty() {
-        if let Some(res) = query_itunes_art(&format!("{clean_a} {clean_t}"), &primary) {
+        if let Some(res) = query_itunes_art(&format!("{clean_a} {clean_t}"), &clean_t, &primary, album, upgrade) {
             return Some(res);
         }
     }
-    query_itunes_art(clean_t.trim(), &primary)
+    query_itunes_art(clean_t.trim(), &clean_t, &primary, album, upgrade)
 }
 /// GitHub #197: espera um pedido WinRT da mídia no máximo `ms`. O .get() esperava para sempre por um app que não
 /// responde (a thread da mídia parava e a ilha ficava presa no estado antigo); passado o prazo, o pedido é cancelado
@@ -1662,7 +1720,7 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
             pos += age;
         }
     }
-    let key = format!("{}\x1f{}\x1f{}", out.title, out.artist, out.aumid);
+    let key = chave_midia(&out);
     let new_track = key != *last_key;
     let agora = anim::now();
     if out.len <= 1.0 {
@@ -1757,6 +1815,7 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
         if m.md.title != out.title
             || m.md.artist != out.artist
             || m.md.album != out.album
+            || m.md.aumid != out.aumid
             || (!out.has && !m.md.anim_mp4.is_empty())
         {
             anim_track_changed = out.has && !out.title.trim().is_empty();
@@ -1797,6 +1856,7 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
             let at = out.title.clone();
             let aa = out.artist.clone();
             let aal = out.album.clone();
+            let anim_key = key.clone();
             std::thread::spawn(move || {
                 static ANIM_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Option<String>>>> = std::sync::OnceLock::new();
                 let ck = format!("{}|{}|{}", at.trim().to_lowercase(), aa.trim().to_lowercase(), aal.trim().to_lowercase());
@@ -1822,7 +1882,7 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
                 if let Some(mp4) = res {
                     let mut ok = false;
                     with_m(|m| {
-                        if m.md.has && m.md.title == at && m.md.artist == aa {
+                        if m.md.has && chave_midia(&m.md) == anim_key {
                             m.md.anim_mp4 = mp4;
                             m.md.anim_gen = m.md.anim_gen.wrapping_add(1);
                             ok = true;
@@ -1838,8 +1898,9 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
     if out.has && settled {
         *last_key = key.clone(); // só trava a faixa com a capa resolvida
         if let Some((ht, ha, orig_hash, orig_w, orig_h)) = hi_upgrade {
+            let album = out.album.clone();
             std::thread::spawn(move || {
-                let net = capa_da_internet(&ht, &ha);
+                let net = capa_da_internet(&ht, &ha, &album, orig_hash != 0);
                 if orig_hash == 0 {
                     log!("ilha: '{ht}' sem capa do app; {}", if net.is_some() { "capa da internet" } else { "nem na internet" });
                 }
@@ -1849,10 +1910,11 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
                         ui::downscale(&mut hi, 600);
                         let hi_hash = hash_art(&hi.px);
                         let hi_tint = art_tint(&hi.px);
-                        guarda_capa(&key, hi.clone());
                         let mut upgraded = false;
                         with_m(|m| {
-                            if m.md.has && m.md.title == ht && m.md.artist == ha && m.art_hash == orig_hash {
+                            if m.md.has && m.art_hash == orig_hash && chave_midia(&m.md) == key {
+                                // Uma resposta atrasada também não deve sobrescrever o cache.
+                                guarda_capa(&key, hi.clone());
                                 m.md.tint = hi_tint;
                                 m.md.aw = hi.w;
                                 m.md.ah = hi.h;
@@ -3005,6 +3067,23 @@ pub fn barra_revelada(on: bool) {
     }
     update();
 }
+/// Borda direita da Ilha em pixels da tela, apenas se ela cruza esta barra.
+pub fn limite_letra(barra: RECT) -> Option<i32> {
+    let st = s();
+    if !st.on || !st.shown || st.wnd.0.is_null() || st.foto.is_some() || st.mode == Mode::Hidden {
+        return None;
+    }
+    let mut wr = RECT::default();
+    unsafe { GetWindowRect(st.wnd, &mut wr).ok()? };
+    let k = sc();
+    let b = box_of(st.mode);
+    let right = wr.left + (b.right * k).ceil() as i32;
+    let left = wr.left + (b.left * k).floor() as i32;
+    let top = wr.top + (b.top * k).floor() as i32;
+    let bottom = wr.top + (b.bottom * k).ceil() as i32;
+    (left < barra.right && right > barra.left && top < barra.bottom && bottom > barra.top).then_some(right)
+}
+
 fn point_in_top_span(px: i32, py: i32, left: i32, right: i32, top: i32, bottom: i32, margin: i32) -> bool {
     px >= left - margin && px <= right + margin && py >= top - 2 && py <= bottom
 }
@@ -3050,6 +3129,34 @@ mod top_hitbox_tests {
         assert!(!point_in_top_span(960, 40, 860, 1060, 0, 32, 8));
     }
 }
+#[cfg(test)]
+mod quadro_tests {
+    use super::quadro_ms;
+
+    fn anda(quadro: f64, n: usize) -> f32 {
+        let mut anterior = 0.0;
+        (0..n)
+            .map(|_| {
+                let d = quadro_ms(quadro, anterior);
+                anterior = quadro;
+                d
+            })
+            .sum()
+    }
+
+    #[test]
+    fn slow_frames_keep_real_time_and_a_single_hitch_does_not_jump() {
+        assert!((anda(8.0, 100) - 800.0).abs() < 0.1);
+        // 10 quadros de 120 ms = 1,2 s: só o primeiro é limitado
+        assert!((anda(120.0, 10) - 1130.0).abs() < 0.1);
+        // um engasgo sozinho no meio de quadros normais
+        assert_eq!(quadro_ms(400.0, 8.0), 50.0);
+        assert_eq!(quadro_ms(8.0, 400.0), 8.0);
+        // nunca anda mais que 250 ms de uma vez, nem para trás
+        assert_eq!(quadro_ms(5000.0, 5000.0), 250.0);
+        assert_eq!(quadro_ms(-3.0, 0.0), 1.0);
+    }
+}
 fn start_frames() {
     let st = s();
     if st.running || st.foto.is_some() {
@@ -3057,6 +3164,7 @@ fn start_frames() {
     }
     st.running = true;
     st.frame_at = anim::now();
+    st.frame_ms = 0.0;
     ui::frame_clock(st.wnd, WM_IL_FRAME, true);
 }
 /// aberta: liga o relógio que espera o clique fora (uma vez só; o SetTimer repetido adiaria o disparo)
@@ -8519,7 +8627,7 @@ fn mola_passo(now: f64, dt_ms: f32) -> bool {
         st.cont = comum::liquido::Spring::new(c);
         mexe |= c < 1.0;
     } else {
-        let dt = dt_ms * anim::rapidez() / 1000.0;
+        let dt = dt_ms / 1000.0; // a mola do rust-glass já conta a "Velocidade das animações"
         let tu = ilha_mola();
         mexe |= st.mola.step_within(1.0, tu, dt, 0.0005);
         mexe |= st.cont.step_within(1.0, tu, dt, 0.0005);
@@ -8893,11 +9001,18 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
         }
     }
 }
+/// quanto a animação anda neste quadro, em ms. Um engasgo sozinho anda no máximo 50 ms (sem salto); quadros lentos
+/// seguidos andam o tempo de verdade, senão a animação ficava em câmera lenta num PC que desenha devagar (issue #1399)
+fn quadro_ms(durou: f64, anterior: f64) -> f32 {
+    durou.clamp(1.0, anterior.clamp(50.0, 250.0)) as f32
+}
 fn frame() {
     let st = s();
     let now = anim::now();
-    let dt = (now - st.frame_at).clamp(1.0, 50.0) as f32;
+    let durou = now - st.frame_at;
+    let dt = quadro_ms(durou, st.frame_ms);
     st.frame_at = now;
+    st.frame_ms = durou;
     let mut moving = mola_passo(now, dt);
     // a segunda atividade (gota ao lado): música tocando com o timer correndo, a ilha fechada. Sai da pílula na mola
     // dela (como no iOS) e o conteúdo dela segue a regra de aparecer/sumir da ilha
@@ -8905,7 +9020,7 @@ fn frame() {
     if anim::reduce_motion() {
         st.dupla = comum::liquido::Spring::new(st.dupla_alvo);
     } else {
-        moving |= st.dupla.step(st.dupla_alvo, ILHA_MOLA, dt * anim::rapidez() / 1000.0);
+        moving |= st.dupla.step(st.dupla_alvo, ILHA_MOLA, dt / 1000.0);
     }
     // saindo por cima, some um pouco depois de subir; voltando, desce com um quique leve
     let saindo = st.sobe.t > 0.5;
@@ -11157,5 +11272,43 @@ mod capas_tests {
             guarda_capa(&format!("b{i}"), img(3));
         }
         assert!(capa_guardada("a").is_none());
+    }
+}
+
+#[cfg(test)]
+mod escolha_capa_tests {
+    use super::{escolhe_capa, ItunesSong};
+
+    fn song(track: &str, artist: &str, collection: &str) -> ItunesSong {
+        ItunesSong {
+            track: track.into(),
+            artist: artist.into(),
+            collection: collection.into(),
+            collection_url: String::new(),
+            artwork_100: "cover".into(),
+        }
+    }
+
+    #[test]
+    fn pula_outra_faixa_e_outra_edicao_do_mesmo_artista() {
+        let songs = [song("Sul", "Lua", "Dia"), song("Norte", "Lua", "Ao vivo"), song("Norte", "Lua", "Dia")];
+        let pick = escolhe_capa(&songs, "NORTE", "lua", "dia").unwrap();
+        assert_eq!((pick.track.as_str(), pick.collection.as_str()), ("Norte", "Dia"));
+    }
+
+    #[test]
+    fn sem_correspondencia_nao_substitui_a_capa_do_app() {
+        let songs = [song("Norte", "Lua Azul", "Dia"), song("Norte (Live)", "Lua", "Dia")];
+        assert!(escolhe_capa(&songs, "Norte", "Lua", "Dia").is_none());
+        assert!(escolhe_capa(&songs, "Norte", "Sol", "").is_none());
+    }
+
+    #[test]
+    fn aceita_metadados_parciais_e_ignora_resultado_sem_imagem() {
+        let mut songs = [song("北方", "月", "白天"), song("北方", "月", "夜晚")];
+        songs[0].artwork_100.clear();
+        assert_eq!(escolhe_capa(&songs, "北方", "月", "").unwrap().collection, "夜晚");
+        assert!(escolhe_capa(&songs, "北方", "", "").is_some());
+        assert!(escolhe_capa(&songs, "", "", "").is_none());
     }
 }

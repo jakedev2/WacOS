@@ -252,7 +252,9 @@ fn apply(on: bool) {
         EXCLUSIVE_WINDOW.store(0, Ordering::Relaxed);
         GAME_PID.store(0, Ordering::Relaxed);
         crate::aviso_jogo::sumir();
+        crate::principal::apply_work_area();
         mesa::depois_do_jogo(); // a troca de tela que ficou para depois
+        mesa::atualizar_area_explorador();
     }
 }
 fn check(fg: HWND, periodic: bool) {

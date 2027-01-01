@@ -44,6 +44,8 @@ pub struct JobResult {
     pub escolha: Escolha,
     /// `(source_path, created_or_moved_dst_path)`
     pub completed: Vec<(String, String)>,
+    /// Paths that were newly created during Copy/Duplicate (safe to undo without removing pre-existing items).
+    pub created: Vec<String>,
     pub skipped: usize,
     pub failed: usize,
     pub access_denied: Vec<String>,
@@ -165,14 +167,38 @@ fn stream_into(in_f: &mut File, mut out_f: File, cancel: &AtomicBool, on_bytes: 
     Ok(())
 }
 
+/// Moves a single existing path to the Recycle Bin so overwritten files remain recoverable.
+fn recycle_one(path: &Path) -> bool {
+    use comum::windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    let s = path.to_string_lossy().into_owned();
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let moved = undo_batch_copy(std::slice::from_ref(&s)) > 0;
+    if com_hr.is_ok() {
+        unsafe { CoUninitialize() };
+    }
+    moved
+}
+
 /// Copies a single file. When `replace && dst.exists()`, writes to a sibling temporary file first,
-/// preserves NTFS color tags, and atomically swaps via `MoveFileExW`.
+/// preserves NTFS color tags, moves the replaced file to the Recycle Bin, and swaps via `MoveFileExW`.
 pub fn copy_file_atomic(src: &Path, dst: &Path, replace: bool, cancel: &AtomicBool, on_bytes: &mut impl FnMut(u64)) -> io::Result<()> {
+    copy_file_atomic_tracked(src, dst, replace, cancel, on_bytes, None)
+}
+
+fn copy_file_atomic_tracked(
+    src: &Path,
+    dst: &Path,
+    replace: bool,
+    cancel: &AtomicBool,
+    on_bytes: &mut impl FnMut(u64),
+    created: Option<&mut Vec<String>>,
+) -> io::Result<()> {
     let exists = fs::symlink_metadata(dst).is_ok();
     if exists && !replace {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, "destination exists"));
     }
     let mask = tags::read(&src.to_string_lossy());
+    let origin = crate::zipar::read_origin_mark(src);
     if exists && replace {
         let parent = dst.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent"))?;
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -184,6 +210,11 @@ pub fn copy_file_atomic(src: &Path, dst: &Path, replace: bool, cancel: &AtomicBo
         if mask != 0 {
             let _ = tags::write(&tmp.to_string_lossy(), mask);
         }
+        if let Some(origin) = &origin {
+            crate::zipar::write_origin_mark(&tmp, origin);
+        }
+        // Keep the overwritten version recoverable in the Recycle Bin before replacing it.
+        let _ = recycle_one(dst);
         let a = HSTRING::from(tmp.to_string_lossy().as_ref());
         let b = HSTRING::from(dst.to_string_lossy().as_ref());
         let r = unsafe { MoveFileExW(&a, &b, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) };
@@ -196,6 +227,12 @@ pub fn copy_file_atomic(src: &Path, dst: &Path, replace: bool, cancel: &AtomicBo
     stream_copy_with_cancel(src, dst, cancel, on_bytes)?;
     if mask != 0 {
         let _ = tags::write(&dst.to_string_lossy(), mask);
+    }
+    if let Some(origin) = &origin {
+        crate::zipar::write_origin_mark(dst, origin);
+    }
+    if let Some(list) = created {
+        list.push(dst.to_string_lossy().into_owned());
     }
     Ok(())
 }
@@ -222,28 +259,54 @@ fn copy_symlink(src: &Path, dst: &Path, ty: fs::FileType, replace: bool) -> io::
 }
 
 pub fn copy_entry_recursive(src: &Path, dst: &Path, replace: bool, cancel: &AtomicBool, on_bytes: &mut impl FnMut(u64)) -> io::Result<()> {
+    copy_entry_recursive_tracked(src, dst, replace, cancel, on_bytes, None)
+}
+
+fn copy_entry_recursive_tracked(
+    src: &Path,
+    dst: &Path,
+    replace: bool,
+    cancel: &AtomicBool,
+    on_bytes: &mut impl FnMut(u64),
+    mut created: Option<&mut Vec<String>>,
+) -> io::Result<()> {
     if cancel.load(Ordering::Relaxed) {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
     }
     let md = fs::symlink_metadata(src)?;
     if md.file_type().is_symlink() {
-        return copy_symlink(src, dst, md.file_type(), replace);
+        let existed = fs::symlink_metadata(dst).is_ok();
+        copy_symlink(src, dst, md.file_type(), replace)?;
+        if !existed {
+            if let Some(list) = created {
+                list.push(dst.to_string_lossy().into_owned());
+            }
+        }
+        return Ok(());
     }
     if md.is_dir() {
         if is_descendant(src, dst) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "cannot copy directory into itself"));
         }
+        let dir_existed = fs::symlink_metadata(dst).is_ok();
         fs::create_dir_all(dst)?;
+        if !dir_existed {
+            if let Some(list) = created.as_deref_mut() {
+                list.push(dst.to_string_lossy().into_owned());
+            }
+        }
         preserve_tags_and_mtime(src, dst);
         for ent in fs::read_dir(src)? {
             let ent = ent?;
             let child_src = ent.path();
             let child_dst = dst.join(ent.file_name());
-            copy_entry_recursive(&child_src, &child_dst, replace, cancel, on_bytes)?;
+            // When the parent folder is newly created, recording it alone is enough to undo the subtree.
+            let child_created = if dir_existed { created.as_deref_mut() } else { None };
+            copy_entry_recursive_tracked(&child_src, &child_dst, replace, cancel, on_bytes, child_created)?;
         }
         return Ok(());
     }
-    copy_file_atomic(src, dst, replace, cancel, on_bytes)
+    copy_file_atomic_tracked(src, dst, replace, cancel, on_bytes, created)
 }
 
 pub fn move_entry(src: &Path, dst: &Path, replace: bool, cancel: &AtomicBool, on_bytes: &mut impl FnMut(u64)) -> io::Result<()> {
@@ -336,6 +399,7 @@ pub fn execute_batch(paths: &[String], dest_dir: &str, kind: OpKind, escolha: Es
         dest_dir: dest_dir.to_string(),
         escolha,
         completed: Vec::new(),
+        created: Vec::new(),
         skipped: 0,
         failed: 0,
         access_denied: Vec::new(),
@@ -362,9 +426,9 @@ pub fn execute_batch(paths: &[String], dest_dir: &str, kind: OpKind, escolha: Es
         snap.current_name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         on_progress(&snap);
         let op_res = match kind {
-            OpKind::Copy | OpKind::Duplicate => copy_entry_recursive(&src, &dst, replace, cancel, &mut |b| {
+            OpKind::Copy | OpKind::Duplicate => copy_entry_recursive_tracked(&src, &dst, replace, cancel, &mut |b| {
                 snap.done_bytes = snap.done_bytes.saturating_add(b);
-            }),
+            }, Some(&mut res.created)),
             OpKind::Move => move_entry(&src, &dst, replace, cancel, &mut |b| {
                 snap.done_bytes = snap.done_bytes.saturating_add(b);
             }),
@@ -495,7 +559,9 @@ pub unsafe fn on_fileop_msg(dono: HWND, w: WPARAM, l: LPARAM) {
                 if res.kind == OpKind::Duplicate && dsts.len() == 1 {
                     crate::estado::s().select_after_reload = file_name(&dsts[0]);
                 }
-                push_undo(UndoOp::BatchCopy(dsts));
+                if !res.created.is_empty() {
+                    push_undo(UndoOp::BatchCopy(res.created.clone()));
+                }
             }
         }
     }
@@ -670,6 +736,67 @@ mod tests {
         assert_eq!(undo_batch_copy(&created), 1);
         assert!(!copy_path.exists());
         assert!(f1.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_file_atomic_preserves_zone_identifier() {
+        let root = temp_dir("zone");
+        let src = root.join("downloaded.exe");
+        let dst = root.join("copied.exe");
+        let existing = root.join("existing.exe");
+        fs::write(&src, b"new-bin").unwrap();
+        fs::write(&existing, b"old-bin").unwrap();
+
+        let mark = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+        crate::zipar::write_origin_mark(&src, mark);
+
+        let cancel = AtomicBool::new(false);
+        copy_file_atomic(&src, &dst, false, &cancel, &mut |_| {}).unwrap();
+        assert_eq!(crate::zipar::read_origin_mark(&dst).as_deref(), Some(mark.as_slice()));
+
+        copy_file_atomic(&src, &existing, true, &cancel, &mut |_| {}).unwrap();
+        assert_eq!(fs::read(&existing).unwrap(), b"new-bin");
+        assert_eq!(crate::zipar::read_origin_mark(&existing).as_deref(), Some(mark.as_slice()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folder_replace_and_undo_preserves_existing_files() {
+        let root = temp_dir("replace-undo");
+        let src_folder = root.join("src").join("docs");
+        let dst_root = root.join("dst");
+        let dst_folder = dst_root.join("docs");
+        fs::create_dir_all(&src_folder).unwrap();
+        fs::create_dir_all(&dst_folder).unwrap();
+        fs::write(src_folder.join("new.txt"), b"added").unwrap();
+        fs::write(src_folder.join("shared.txt"), b"updated").unwrap();
+        fs::write(dst_folder.join("existing.txt"), b"keep-me").unwrap();
+        fs::write(dst_folder.join("shared.txt"), b"original").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let res = execute_batch(
+            &[src_folder.to_string_lossy().into()],
+            &dst_root.to_string_lossy(),
+            OpKind::Copy,
+            Escolha::Substituir,
+            &cancel,
+            |_| {},
+        );
+        assert_eq!(res.completed.len(), 1);
+        // Only the newly created file should be tracked for undo — not the existing destination folder.
+        assert_eq!(res.created, vec![dst_folder.join("new.txt").to_string_lossy().into_owned()]);
+
+        unsafe {
+            use comum::windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        assert_eq!(undo_batch_copy(&res.created), 1);
+        assert!(!dst_folder.join("new.txt").exists());
+        assert!(dst_folder.exists());
+        assert_eq!(fs::read(dst_folder.join("existing.txt")).unwrap(), b"keep-me");
+        assert_eq!(fs::read(dst_folder.join("shared.txt")).unwrap(), b"updated");
         let _ = fs::remove_dir_all(&root);
     }
 }
