@@ -235,6 +235,9 @@ struct Entry {
     usada: Option<RECT>,
     /// real glass: the copy of the screen with the widgets used in the last drawing (0 = the usual screen)
     sobre_gen: u64,
+    /// real glass: the scale of the window's opening animation and the point it grows from (px of the window). The glass
+    /// is drawn at that size, so that the background behind it stays where it is (rg::pose)
+    escala: (f32, f32, f32),
     /// vidro real: quando o vidro foi redesenhado porque a janela andou (rg::andou)
     andou_em: f64,
     /// vidro real: a montagem do fundo usada no último desenho (0 = desenhar de novo)
@@ -887,6 +890,7 @@ pub fn attach(h: HWND) -> bool {
             last_rect: RECT::default(),
             usada: None,
             sobre_gen: 0,
+            escala: (1.0, 0.0, 0.0),
             andou_em: 0.0,
             rg_gen: 0,
             ws_glass_cache: Vec::new(),
@@ -1037,6 +1041,17 @@ pub fn fade(h: HWND, opacity: f32, scale: f32, cx: f32, cy: f32) {
     let _ = e.root.SetOpacity(opacity.clamp(0.0, 1.0));
     let _ = e.root.SetCenterPoint(Vector3 { X: cx, Y: cy, Z: 0.0 });
     let _ = e.root.SetScale(Vector3 { X: scale, Y: scale, Z: 1.0 });
+    escala_do_vidro(e, scale, cx, cy);
+}
+/// the scale of the animation changed: the real glass is drawn again at the new size
+fn escala_do_vidro(e: &mut Entry, scale: f32, cx: f32, cy: f32) {
+    let nova = if scale == 1.0 { (1.0, 0.0, 0.0) } else { (scale.max(0.02), cx, cy) };
+    if e.escala != nova {
+        e.escala = nova;
+        if e.real && e.has_set {
+            rg::redraw(e);
+        }
+    }
 }
 fn ms(v: f32) -> TimeSpan {
     TimeSpan { Duration: (v.max(1.0) * 10_000.0) as i64 }
@@ -1048,6 +1063,7 @@ pub fn fade_anim(h: HWND, cx: f32, cy: f32, escala: &[f32], opac: &[f32], passo_
         return;
     }
     let Some(comp) = st().comp.clone() else { return };
+    escala_do_vidro(e, 1.0, 0.0, 0.0); // the DWM plays this one by itself: the glass can't be drawn at each size
     let r = (|| -> Result<()> {
         e.root.SetCenterPoint(Vector3 { X: cx, Y: cy, Z: 0.0 })?;
         let lin = comp.CreateLinearEasingFunction()?;

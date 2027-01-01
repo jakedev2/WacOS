@@ -3026,13 +3026,50 @@ pub mod rg {
         }
     }
 
-    unsafe fn draw_piece_and_lentes(dc: &ID2D1DeviceContext, e: &Entry, ox: f32, oy: f32, wx: f32, wy: f32, px: f32, cromatico: i32) {
-        draw_piece(dc, ox, oy, wx, wy, e.w, e.h, e.radius, px, e.tint_in, false, 0.0, 0.0);
-        draw_lentes(dc, e, ox, oy, wx, wy, px, cromatico);
+    /// Where and how big the glass is drawn while its window grows from a point (`Entry::escala`). The picture of the
+    /// glass has the background in it, so scaling the finished picture made the background grow too. The shapes are
+    /// drawn at the scaled size instead, each one reading the screen right behind it, and the brush undoes the scale of
+    /// the visual (`desfaz_escala`).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Pose {
+        ox: f32,
+        oy: f32,
+        wx: f32,
+        wy: f32,
+        px: f32,
+        s: f32,
+    }
+    /// `o`: the origin of the surface; `w`: the window on the composed screen; (s, cx, cy): `Entry::escala`
+    fn pose(o: (f32, f32), w: (f32, f32), px: f32, (s, cx, cy): (f32, f32, f32)) -> Pose {
+        let (dx, dy) = (cx * (1.0 - s), cy * (1.0 - s));
+        Pose { ox: o.0 + dx, oy: o.1 + dy, wx: w.0 + dx, wy: w.1 + dy, px: px * s, s }
+    }
+    /// the brush transform that cancels the scale of the visual: what is at a pixel of the surface shows at that pixel
+    fn desfaz_escala((s, cx, cy): (f32, f32, f32)) -> comum::windows::Foundation::Numerics::Matrix3x2 {
+        let k = 1.0 / s;
+        comum::windows::Foundation::Numerics::Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: cx * (1.0 - k), M32: cy * (1.0 - k) }
+    }
+    fn escala_rect(r: &RectF, s: f32) -> RectF {
+        rf(r.left * s, r.top * s, r.right * s, r.bottom * s)
+    }
+    /// the piece at the scaled size (its layers stay in DIPs: `Pose::px` scales them)
+    fn escala_peca(p: &Piece, s: f32) -> Piece {
+        Piece {
+            r: escala_rect(&p.r, s),
+            radius: p.radius * s,
+            cap: escala_rect(&p.cap, s),
+            cap_r: p.cap_r * s,
+            circ: p.circ.iter().map(|c| D2D1_ELLIPSE { point: pt(c.point.x * s, c.point.y * s), radiusX: c.radiusX * s, radiusY: c.radiusY * s }).collect(),
+            ..p.clone()
+        }
+    }
+    unsafe fn draw_piece_and_lentes(dc: &ID2D1DeviceContext, e: &Entry, q: Pose, cromatico: i32) {
+        draw_piece(dc, q.ox, q.oy, q.wx, q.wy, e.w * q.s, e.h * q.s, e.radius * q.s, q.px, e.tint_in, false, 0.0, 0.0);
+        draw_lentes(dc, e, q, cromatico);
     }
     /// as lentes dos ícones de vidro (Dock, Transparente/Tingido) por cima do vidro da janela
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_lentes(dc: &ID2D1DeviceContext, e: &Entry, ox: f32, oy: f32, wx: f32, wy: f32, px: f32, cromatico: i32) {
+    unsafe fn draw_lentes(dc: &ID2D1DeviceContext, e: &Entry, q: Pose, cromatico: i32) {
+        let Pose { ox, oy, wx, wy, px, s: esc } = q;
         // ícones de vidro (Dock, estilo Transparente/Tingido): uma lente do shader atrás de cada um, lendo a
         // mesma tela de fundo, com a borda mais grossa que a do Dock (peça pequena e funda, como no macOS 26)
         if !e.lentes.is_empty() && gpu::ligado() {
@@ -3044,13 +3081,14 @@ pub mod rg {
             gpu::ICONE.store(true, Ordering::Relaxed);
             for (l, lr) in &e.lentes {
                 let d = 0.5 * px;
+                let l = escala_rect(l, esc);
                 let l = rf(l.left + d, l.top + d, l.right - d, l.bottom - d);
                 let (lw, lh) = (l.right - l.left, l.bottom - l.top);
                 if lw < 4.0 || lh < 4.0 {
                     continue;
                 }
                 let hh = lw.min(lh);
-                let rad = (*lr).min(hh / 2.0);
+                let rad = (*lr * esc).min(hh / 2.0);
                 gpu::desenhar(dc, ox + l.left, oy + l.top, wx + l.left, wy + l.top, lw, lh, rad, px, sigma, hh * 0.50, hh * 1.30 * (0.4 + k), false, cromatico == 1);
             }
             gpu::ICONE.store(false, Ordering::Relaxed);
@@ -3092,7 +3130,8 @@ pub mod rg {
         let wr_mon = offset(wr, -mon_left, -mon_top);
         let (wx, wy) = (wr_mon.left as f32, wr_mon.top as f32);
 
-        let can_cache = !sobre && e.pieces.is_empty() && !comum::liquido::ligado() && e.w >= 1.0 && e.h >= 1.0 && e.w <= 3840.0 && e.h <= 2160.0 && only_wallpaper_behind(r, &wr_mon);
+        let esc = e.escala;
+        let can_cache = esc.0 == 1.0 && !sobre && e.pieces.is_empty() && !comum::liquido::ligado() && e.w >= 1.0 && e.h >= 1.0 && e.w <= 3840.0 && e.h <= 2160.0 && only_wallpaper_behind(r, &wr_mon);
         let mut cached_bmp: Option<ID2D1Bitmap1> = None;
         let (cw, ch) = (e.w.ceil().max(1.0) as u32, e.h.ceil().max(1.0) as u32);
         if can_cache {
@@ -3123,7 +3162,7 @@ pub mod rg {
                         u.BeginDraw();
                         u.SetTransform(&mat::ident());
                         u.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
-                        draw_piece_and_lentes(&u, e, 0.0, 0.0, wx, wy, px, cromatico);
+                        draw_piece_and_lentes(&u, e, pose((0.0, 0.0), (wx, wy), px, esc), cromatico);
                         let ok = u.EndDraw(None, None).is_ok();
                         u.SetTarget(None);
                         if ok {
@@ -3141,22 +3180,27 @@ pub mod rg {
         unsafe {
             dc.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
             let (ox, oy) = (off.x as f32, off.y as f32);
+            let q = pose((ox, oy), (wx, wy), px, esc);
+            let win = (e.w * q.s, e.h * q.s);
+            if let Some(b) = &e.surf_brush {
+                let _ = b.SetTransformMatrix(desfaz_escala(esc));
+            }
             if let Some(bm) = cached_bmp {
                 dc.DrawBitmap(&bm, Some(&rf(ox, oy, ox + cw as f32, oy + ch as f32)), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
             } else if e.pieces.is_empty() {
                 // "Animações líquidas": todo vidro do Shell (painéis da barra, alertas, Quick Look, Prateleira...) vira o
                 // vidro do rust-glass; se o shader não der, o de sempre
                 let auto = vidro_automatico(rf(0.0, 0.0, e.w, e.h), e.radius, px);
-                if !(auto.is_some() && draw_camadas(&dc, auto.as_ref().unwrap(), ox, oy, wx, wy, px, (e.w, e.h))) {
-                    draw_piece_and_lentes(&dc, e, ox, oy, wx, wy, px, cromatico);
+                if !(auto.is_some() && draw_camadas(&dc, auto.as_ref().unwrap(), q.ox, q.oy, q.wx, q.wy, q.px, win)) {
+                    draw_piece_and_lentes(&dc, e, q, cromatico);
                 } else if !e.lentes.is_empty() {
-                    draw_lentes(&dc, e, ox, oy, wx, wy, px, cromatico);
+                    draw_lentes(&dc, e, q, cromatico);
                 }
             } else if let Ok(f) = dc.GetFactory() {
                 let liquido = comum::liquido::ligado();
                 for p0 in &e.pieces {
                     // "Animações líquidas": a peça pelo shader do rust-glass (vidro, trilho e lente); se não der, a de sempre
-                    if liquido && !p0.camadas.is_empty() && draw_camadas(&dc, p0, ox, oy, wx, wy, px, (e.w, e.h)) {
+                    if liquido && !p0.camadas.is_empty() && draw_camadas(&dc, p0, q.ox, q.oy, q.wx, q.wy, q.px, win) {
                         continue;
                     }
                     // a de sempre no lugar do vidro dela (não na janela inteira: a do Dock tem a margem da sombra em volta)
@@ -3171,11 +3215,20 @@ pub mod rg {
                     };
                     if p.camadas.is_empty() && !p.goo {
                         if let Some(a) = vidro_automatico(p.r, p.radius, px) {
-                            if draw_camadas(&dc, &a, ox, oy, wx, wy, px, (e.w, e.h)) {
+                            if draw_camadas(&dc, &a, q.ox, q.oy, q.wx, q.wy, q.px, win) {
                                 continue;
                             }
                         }
                     }
+                    // from here on the piece in px, at the size it has in this frame
+                    let menor;
+                    let p = if q.s == 1.0 {
+                        p
+                    } else {
+                        menor = escala_peca(p, q.s);
+                        &menor
+                    };
+                    let Pose { ox, oy, wx, wy, px, .. } = q;
                     let (pw, ph) = (p.r.right - p.r.left, p.r.bottom - p.r.top);
                     let g: Option<ID2D1Geometry> = if p.goo {
                         // cápsula + círculos numa peça só de "líquido"
@@ -3204,7 +3257,7 @@ pub mod rg {
                 }
                 // os ícones de vidro também por cima das peças (o Dock com as animações líquidas)
                 if !e.lentes.is_empty() {
-                    draw_lentes(&dc, e, ox, oy, wx, wy, px, cromatico);
+                    draw_lentes(&dc, e, q, cromatico);
                 }
             }
             let _ = si.EndDraw();
@@ -3277,6 +3330,40 @@ pub mod rg {
     }
 
     include!("backdrop_gpu.rs");
+
+    #[cfg(test)]
+    mod escala_tests {
+        use super::*;
+        /// Control Center opening: each point of the glass is where the scaled window puts it, and reads the screen there
+        #[test]
+        fn the_background_stays_put_while_the_window_grows() {
+            let (o, w, px) = ((40.0, 24.0), (1610.0, 40.0), 1.25);
+            for s in [0.10f32, 0.35, 0.8, 1.0, 1.03] {
+                let esc = (s, 237.0, 0.0);
+                let q = pose(o, w, px, esc);
+                let m = desfaz_escala(esc);
+                for (x, y) in [(0.0f32, 0.0f32), (100.0, 80.0), (296.0, 450.0)] {
+                    // the point (px of the window) after the animation's scale
+                    let na_janela = (esc.1 + (x - esc.1) * s, esc.2 + (y - esc.2) * s);
+                    let na_superficie = (q.ox + x * s - o.0, q.oy + y * s - o.1);
+                    let na_tela = (q.wx + x * s, q.wy + y * s);
+                    assert!((na_superficie.0 - na_janela.0).abs() < 0.01 && (na_superficie.1 - na_janela.1).abs() < 0.01);
+                    assert!((na_tela.0 - w.0 - na_janela.0).abs() < 0.01 && (na_tela.1 - w.1 - na_janela.1).abs() < 0.01);
+                    // the brush and then the visual: the pixel of the surface ends where it was drawn
+                    let (bx, by) = (na_superficie.0 * m.M11 + m.M31, na_superficie.1 * m.M22 + m.M32);
+                    let fim = (esc.1 + (bx - esc.1) * s, esc.2 + (by - esc.2) * s);
+                    assert!((fim.0 - na_superficie.0).abs() < 0.01 && (fim.1 - na_superficie.1).abs() < 0.01);
+                }
+            }
+        }
+        #[test]
+        fn the_piece_scales_whole() {
+            let p = Piece { r: rf(10.0, 20.0, 110.0, 60.0), radius: 20.0, cap: rf(0.0, 0.0, 50.0, 40.0), cap_r: 20.0, circ: vec![D2D1_ELLIPSE { point: pt(70.0, 20.0), radiusX: 20.0, radiusY: 20.0 }], ..Default::default() };
+            let m = escala_peca(&p, 0.5);
+            assert_eq!((m.r.left, m.r.top, m.r.right, m.r.bottom, m.radius), (5.0, 10.0, 55.0, 30.0, 10.0));
+            assert_eq!((m.cap.right, m.cap_r, m.circ[0].point.x, m.circ[0].radiusX), (25.0, 10.0, 35.0, 10.0));
+        }
+    }
 
     #[cfg(test)]
     mod corematerial_tests {
