@@ -233,6 +233,8 @@ struct Entry {
     /// the part of the window its glass uses (px of the window); None = all of it. The Dock's window spans the whole
     /// edge of the screen and only this part has to be captured
     usada: Option<RECT>,
+    /// real glass: the copy of the screen with the widgets used in the last drawing (0 = the usual screen)
+    sobre_gen: u64,
     /// vidro real: quando o vidro foi redesenhado porque a janela andou (rg::andou)
     andou_em: f64,
     /// vidro real: a montagem do fundo usada no último desenho (0 = desenhar de novo)
@@ -884,6 +886,7 @@ pub fn attach(h: HWND) -> bool {
             surf_h: 0,
             last_rect: RECT::default(),
             usada: None,
+            sobre_gen: 0,
             andou_em: 0.0,
             rg_gen: 0,
             ws_glass_cache: Vec::new(),
