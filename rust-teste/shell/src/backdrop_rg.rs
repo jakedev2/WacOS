@@ -28,6 +28,7 @@ pub mod rg {
     use std::sync::{Arc, Mutex, OnceLock, Weak};
 
     const WM_RG_FRAME: u32 = WM_APP + 140;
+    const WM_RG_ANDOU: u32 = WM_APP + 141;
     const T_RG: usize = 1;
     const FMT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
     const PAPEL_CACHE_MAX: usize = 6;
@@ -587,6 +588,11 @@ pub mod rg {
         if m == WM_DISPLAYCHANGE {
             conferir_tela();
         }
+        if m == WM_RG_ANDOU {
+            ui::frame_ack(h, WM_RG_ANDOU);
+            alcanca();
+            return LRESULT(0);
+        }
         if m == WM_RG_FRAME {
             // quadro novo, ou janela apareceu/sumiu/mudou de ordem: monta o fundo já (até 60 por segundo)
             POSTED.store(false, Ordering::SeqCst);
@@ -727,6 +733,78 @@ pub mod rg {
             return LRESULT(1); // a Captura de Tela avisa antes da foto; as peças já aparecem sempre
         }
         DefWindowProcW(h, m, w, l)
+    }
+
+    /// ms between glass redraws while a glass window moves: once per monitor refresh (the 0.8 leaves room for a mouse
+    /// message that comes a little early); at most 60 a second in light mode or when saving power
+    fn passo_andando(periodo: f64, leve: bool) -> f64 {
+        let p = periodo.clamp(2.0, 42.0);
+        0.8 * if leve { p.max(1000.0 / 60.0) } else { p }
+    }
+    /// the window of this glass moved (drag, spring): redraw now, in the same frame as the move. Too early for the next
+    /// monitor refresh: the frame clock catches up, so the last position is never left behind
+    pub(super) fn andou(h: HWND) {
+        let r = rg();
+        if !r.active || r.busy || r.screen.is_none() {
+            return;
+        }
+        let Some(e) = entry(h) else { return };
+        if !e.real || e.surf.is_none() || !unsafe { IsWindowVisible(h).as_bool() } || win_rect(h) == e.last_rect {
+            return;
+        }
+        let passo = passo_andando(crate::desempenho::periodo_ms(), crate::leve::ativo() || crate::leve::economia());
+        if crate::anim::now() - e.andou_em >= passo {
+            segue(e);
+        } else {
+            ui::frame_clock(r.msg_wnd, WM_RG_ANDOU, true);
+        }
+    }
+    /// redraws the glass where its window is now; true if it did
+    fn segue(e: &mut Entry) -> bool {
+        e.andou_em = crate::anim::now();
+        if composed(e.hwnd) {
+            redraw(e);
+        } else if !covered_by_fullscreen(e.hwnd) {
+            // it left the part of the background that is ready: build that again (it redraws the glass over it). Only the
+            // glass moved, so the window list is not read again, as redraw() would
+            CAP_DIRTY.store(true, Ordering::SeqCst);
+            ALL_DIRTY.store(true, Ordering::SeqCst);
+            poll(false);
+        }
+        win_rect(e.hwnd) == e.last_rect
+    }
+    /// frame clock tick: the glass that moved after its last redraw. Nothing left to follow: the clock stops
+    fn alcanca() {
+        let atrasados: Vec<isize> = st().entries.iter().filter(|(_, e)| e.real && e.surf.is_some() && win_rect(e.hwnd) != e.last_rect && unsafe { IsWindowVisible(e.hwnd).as_bool() }).map(|(k, _)| *k).collect();
+        let mut algum = false;
+        for k in atrasados {
+            if let Some(e) = st().entries.get_mut(&k) {
+                algum |= segue(e);
+            }
+        }
+        if !algum {
+            ui::frame_clock(rg().msg_wnd, WM_RG_ANDOU, false);
+        }
+    }
+    #[cfg(test)]
+    mod andou_tests {
+        use super::*;
+        #[test]
+        fn one_redraw_per_monitor_refresh() {
+            for hz in [60.0, 144.0, 240.0] {
+                let p = 1000.0 / hz;
+                let passo = passo_andando(p, false);
+                assert!(passo < p && passo > p / 2.0, "{hz} Hz: {passo}");
+            }
+            assert!(passo_andando(1000.0 / 240.0, true) > 13.0); // light mode: about 60 a second
+        }
+        #[test]
+        fn only_plain_moves() {
+            assert!(so_andou(SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE));
+            assert!(!so_andou(SWP_NOMOVE | SWP_NOSIZE));
+            assert!(!so_andou(SWP_NOZORDER));
+            assert!(!so_andou(SWP_NOSIZE | SWP_SHOWWINDOW));
+        }
     }
 
     /// o próximo tique da montagem: 16 ms; na bateria, 33 (issue #490)
@@ -1565,7 +1643,11 @@ pub mod rg {
         for c in &r.caps {
             // quem está atrás de alguma peça: só o quadro novo dessas monta o fundo de novo
             let b = offset(bounds(c.hwnd()), -mon.left, -mon.top);
-            c.relevant.store(areas.iter().any(|a| inter(&b, a).is_some()), Ordering::Relaxed);
+            let atras = areas.iter().any(|a| inter(&b, a).is_some());
+            if atras && !c.relevant.swap(atras, Ordering::Relaxed) {
+                c.ritmo_cheio(); // the glass came over this window: its frames come at the full rate, not 4 a second
+            }
+            c.relevant.store(atras, Ordering::Relaxed);
         }
         if areas.is_empty() {
             return;
