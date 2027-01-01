@@ -509,6 +509,14 @@ pub mod rg {
         }
         r
     }
+    /// where the glass of this window is on the screen: the window, or the part of it in use (`set_usada`)
+    fn area_usada(e: &Entry) -> RECT {
+        let w = win_rect(e.hwnd);
+        match e.usada {
+            Some(u) => inter(&offset(u, w.left, w.top), &w).unwrap_or(w),
+            None => w,
+        }
+    }
     fn win_rect(h: HWND) -> RECT {
         let mut r = RECT::default();
         unsafe {
@@ -1210,7 +1218,7 @@ pub mod rg {
             if !(e.real || r_.aquecendo) || !unsafe { IsWindowVisible(e.hwnd).as_bool() } || covered_by_fullscreen(e.hwnd) {
                 continue;
             }
-            let r = offset(win_rect(e.hwnd), -r_.mon.left, -r_.mon.top);
+            let r = offset(area_usada(e), -r_.mon.left, -r_.mon.top);
             let mg = margin_for(e, &r);
             let r = RECT { left: r.left - mg, top: r.top - mg, right: r.right + mg, bottom: r.bottom + mg };
             let Some(r) = inter(&r, &all) else { continue };
@@ -1247,7 +1255,8 @@ pub mod rg {
     fn composed(h: HWND) -> bool {
         let r_ = rg();
         let all = RECT { left: 0, top: 0, right: r_.tex_w as i32, bottom: r_.tex_h as i32 };
-        match inter(&offset(win_rect(h), -r_.mon.left, -r_.mon.top), &all) {
+        let area = st().entries.get(&(h.0 as isize)).map(area_usada).unwrap_or_else(|| win_rect(h));
+        match inter(&offset(area, -r_.mon.left, -r_.mon.top), &all) {
             None => true,
             Some(r) => inside(&r, &r_.composed),
         }
@@ -1944,7 +1953,7 @@ pub mod rg {
             let ks: Vec<isize> = st().entries.iter().filter(|(_, e)| e.real && unsafe { IsWindowVisible(e.hwnd).as_bool() }).map(|(k, _)| *k).collect();
             for k in ks {
                 let Some(e) = st().entries.get_mut(&k) else { continue };
-                let wr = offset(win_rect(e.hwnd), -mon.left, -mon.top);
+                let wr = offset(area_usada(e), -mon.left, -mon.top);
                 if dirty.iter().any(|a| inter(&wr, a).is_some()) {
                     r.busy = false; // redraw pode pedir uma montagem nova: aqui não
                     r.busy = true;

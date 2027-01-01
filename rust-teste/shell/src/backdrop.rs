@@ -230,6 +230,9 @@ struct Entry {
     surf_w: i32,
     surf_h: i32,
     last_rect: RECT,
+    /// the part of the window its glass uses (px of the window); None = all of it. The Dock's window spans the whole
+    /// edge of the screen and only this part has to be captured
+    usada: Option<RECT>,
     /// vidro real: quando o vidro foi redesenhado porque a janela andou (rg::andou)
     andou_em: f64,
     /// vidro real: a montagem do fundo usada no último desenho (0 = desenhar de novo)
@@ -880,6 +883,7 @@ pub fn attach(h: HWND) -> bool {
             surf_w: 0,
             surf_h: 0,
             last_rect: RECT::default(),
+            usada: None,
             andou_em: 0.0,
             rg_gen: 0,
             ws_glass_cache: Vec::new(),
@@ -1252,6 +1256,12 @@ pub fn set_lentes(h: HWND, lentes: &[(RectF, f32)]) {
     e.lentes = lentes.to_vec();
     if e.real && e.has_set && rg::gpu::ligado() {
         rg::redraw(e);
+    }
+}
+/// says which part of the window the next pieces use (None = the whole window); call it before `set_pieces`
+pub fn set_usada(h: HWND, r: Option<RECT>) {
+    if let Some(e) = entry(h) {
+        e.usada = r;
     }
 }
 /// avisa (PostMessage(to, msg)) quando o que foi desenhado no vidro já chegou à tela (commit do compositor)

@@ -385,6 +385,8 @@ struct D {
     liq_layout_mov: bool,
     /// a margem (px) em volta do vidro para a sombra do material (o vidro de trás fica maior)
     liq_margem: i32,
+    /// where the bar starts inside the glass window (px): the window is fixed, the bar moves inside it
+    liq_desl: (f32, f32),
     glass: bool,
     /// issue #214: a última tentativa de pôr o vidro da Composição (GetTickCount), quando a 1ª falhou
     vidro_tentado: u32,
@@ -559,6 +561,7 @@ fn new_d() -> D {
         liq_rel_layout: Default::default(),
         liq_layout_mov: false,
         liq_margem: 0,
+        liq_desl: (0.0, 0.0),
         glass: false,
         fullscreen: false,
         hidden: false,
@@ -2083,6 +2086,22 @@ pub static VIDRO_TROCAS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// desenhando numa janela WS_EX_NOREDIRECTIONBITMAP com WS_EX_LAYERED sem SetLayeredWindowAttributes, e WindowFromPoint
 /// passa a dar a de baixo. Só nas janelas da Composição: o acrílico antigo (GDI) com WS_EX_LAYERED sumiria
 const VIDRO_SEM_CLIQUE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0);
+/// The glass window along the Dock's edge: the whole strip, whatever the size of the bar. It used to follow the bar on
+/// every frame of the magnification. The window moves at once and the glass drawn in it arrives with the compositor's
+/// next commit, so the glass jumped sideways and back under the icons. Now only the drawing changes
+fn janela_do_vidro(barra: RECT, faixa: RECT, m: i32, em_pe: bool) -> RECT {
+    let r = RECT { left: barra.left - m, top: barra.top - m, right: barra.right + m, bottom: barra.bottom + m };
+    if em_pe {
+        RECT { top: r.top.min(faixa.top), bottom: r.bottom.max(faixa.bottom), ..r }
+    } else {
+        RECT { left: r.left.min(faixa.left), right: r.right.max(faixa.right), ..r }
+    }
+}
+/// where the bar starts along the edge, in px of the glass window: at rest on a whole pixel (a sharp border), and
+/// between pixels while it grows, like the icons
+fn inicio_da_barra(exato: f32, inteiro: i32, janela: i32, ampliando: bool) -> f32 {
+    (if ampliando { exato } else { inteiro as f32 }) - janela as f32
+}
 fn dock_liq_margem(k: f32) -> i32 {
     if !comum::liquido::ligado() || !backdrop::real() || comum::liquido_gpu::falhou() {
         return 0;
@@ -2103,19 +2122,17 @@ unsafe fn dock_liq(w: i32, h: i32, rad: f32, k: f32) -> bool {
         st.liq_mov = false;
         return false;
     }
-    // (a janela do vidro já foi posta com a margem por quem chamou, numa chamada só: antes ela ia para o tamanho do
-    // Dock e logo depois crescia a margem, duas vezes por quadro, e o Dock piscava ao ampliar e ao tocar)
-    let (w, h) = (w + 2 * mpx, h + 2 * mpx);
-    let m = mpx as f32 / k;
+    // (`w` x `h` is the glass window, already placed by the caller, and the bar starts at `liq_desl` inside it)
+    let (dx, dy) = (st.liq_desl.0 / k, st.liq_desl.1 / k);
     // tudo em DIPs da janela do vidro: o retângulo local do Dock (deitado ou em pé) passado para a janela
     let bgw = rect_to_win(st.bg);
     let jan = |r: RectF| {
         let q = rect_to_win(r);
-        rf(q.left - bgw.left + m, q.top - bgw.top + m, q.right - bgw.left + m, q.bottom - bgw.top + m)
+        rf(q.left - bgw.left + dx, q.top - bgw.top + dy, q.right - bgw.left + dx, q.bottom - bgw.top + dy)
     };
     let pjan = |p: Ponto| {
         let q = to_win(p.x, p.y);
-        V2 { x: q.x - bgw.left + m, y: q.y - bgw.top + m }
+        V2 { x: q.x - bgw.left + dx, y: q.y - bgw.top + dy }
     };
     let bg = st.bg;
     let dt = st.liq_rel.dt();
@@ -2168,6 +2185,10 @@ unsafe fn dock_liq(w: i32, h: i32, rad: f32, k: f32) -> bool {
     }
     let v = Vidro::new(bar, Corner::Radius(rad), m).darkness(ui::dark() as u32 as f32);
     let pcs = [backdrop::Piece { r: rf(0.0, 0.0, w as f32, h as f32), radius: rad * k, camadas: vec![backdrop::Camada::Vidro(v, 0)], ..Default::default() }];
+    // only the bar and its shadow need what is behind them, not the whole window
+    let px = |v: f32| v * k;
+    let usada = RECT { left: px(bar.left).floor() as i32 - mpx, top: px(bar.top).floor() as i32 - mpx, right: px(bar.right).ceil() as i32 + mpx, bottom: px(bar.bottom).ceil() as i32 + mpx };
+    backdrop::set_usada(st.back, Some(usada));
     backdrop::set_pieces(st.back, w as f32, h as f32, &pcs, glass_tint(), 0.0);
     true
 }
@@ -2315,18 +2336,28 @@ fn paint_back() {
         let rad = dock_radius();
         if st.glass {
             let m = dock_liq_margem(k);
-            let alvo = RECT { left: x - m, top: y - m, right: x + w + m, bottom: y + h + m };
+            let faixa = strip();
+            let alvo = if m == 0 { bgs } else { janela_do_vidro(bgs, faixa, m, vert()) };
+            let (jw, jh) = (alvo.right - alvo.left, alvo.bottom - alvo.top);
+            let bgw = rect_to_win(st.bg);
+            let ampliando = st.mag_amt > 0.0;
+            st.liq_desl = if vert() {
+                ((x - alvo.left) as f32, inicio_da_barra(faixa.top as f32 + bgw.top * k, y, alvo.top, ampliando))
+            } else {
+                (inicio_da_barra(faixa.left as f32 + bgw.left * k, x, alvo.left, ampliando), (y - alvo.top) as f32)
+            };
             let mut agora = RECT::default();
             let _ = GetWindowRect(st.back, &mut agora);
             if !was_visible {
-                log!("dock: vidro mostrado em {}x{} (margem {m})", w + 2 * m, h + 2 * m);
+                log!("dock: vidro mostrado em {jw}x{jh} (barra {w}x{h}, margem {m})");
             } else if agora != alvo {
                 VIDRO_TROCAS.fetch_add(1, Ordering::Relaxed);
             }
-            let _ = SetWindowPos(st.back, after, x - m, y - m, w + 2 * m, h + 2 * m, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            if dock_liq(w, h, rad, k) {
+            let _ = SetWindowPos(st.back, after, alvo.left, alvo.top, jw, jh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            if dock_liq(jw, jh, rad, k) {
                 return;
             }
+            backdrop::set_usada(st.back, None);
             backdrop::set(st.back, w as f32, h as f32, rad * k, glass_tint());
             return;
         }
@@ -2913,8 +2944,8 @@ fn paint_v() {
     if !st.back.0.is_null() {
         if st.liq_margem != 0 {
             // o vidro de trás está maior (a sombra do rust-glass): as lentes andam junto
-            let m = st.liq_margem as f32;
-            let l: Vec<(RectF, f32)> = st.lentes.iter().map(|(r, rr)| (rf(r.left + m, r.top + m, r.right + m, r.bottom + m), *rr)).collect();
+            let (x, y) = st.liq_desl;
+            let l: Vec<(RectF, f32)> = st.lentes.iter().map(|(r, rr)| (rf(r.left + x, r.top + y, r.right + x, r.bottom + y), *rr)).collect();
             backdrop::set_lentes(st.back, &l);
         } else {
             backdrop::set_lentes(st.back, &st.lentes);
@@ -5749,6 +5780,28 @@ mod mola_tests {
 #[cfg(test)]
 mod dock_apple_curves_tests {
     use super::*;
+
+    /// the glass window stays put while the bar grows inside it (it used to move on every frame of the magnification)
+    #[test]
+    fn glass_window_does_not_move_while_the_bar_grows() {
+        let faixa = RECT { left: 0, top: 800, right: 1920, bottom: 1080 };
+        let parado = janela_do_vidro(RECT { left: 560, top: 1000, right: 1360, bottom: 1070 }, faixa, 41, false);
+        for d in 0..300 {
+            let barra = RECT { left: 560 - d, top: 1000, right: 1360 + d, bottom: 1070 };
+            let j = janela_do_vidro(barra, faixa, 41, false);
+            assert_eq!(j, parado);
+            // the bar drawn in the window lands where the bar is on the screen
+            let exato = barra.left as f32 + 0.4;
+            assert!((j.left as f32 + inicio_da_barra(exato, barra.left, j.left, true) - exato).abs() < 0.001);
+            assert_eq!(j.left as f32 + inicio_da_barra(exato, barra.left, j.left, false), barra.left as f32);
+        }
+        // on the side of the screen it is the height that stays; sliding away still moves the window
+        let lado = RECT { left: 1700, top: 30, right: 1920, bottom: 1080 };
+        let a = janela_do_vidro(RECT { left: 1840, top: 300, right: 1910, bottom: 800 }, lado, 41, true);
+        let b = janela_do_vidro(RECT { left: 1840, top: 200, right: 1910, bottom: 900 }, lado, 41, true);
+        assert_eq!(a, b);
+        assert_eq!((a.top, a.bottom, a.left), (30, 1080, 1799));
+    }
 
     /// apertar um ícone ampliado (52 -> 128) não estica a barra até o alto dele
     #[test]
