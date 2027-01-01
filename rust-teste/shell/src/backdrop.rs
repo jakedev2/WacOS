@@ -527,6 +527,29 @@ fn pecas_sem_real(e: &mut Entry, ativo: bool) -> Result<()> {
     }
     e.blur.SetIsVisible(false) // o fosco da janela inteira some
 }
+/// The tint laid over the dark "Apple Liquid Glass": none, unless it is a color (the accent of the Tinted widgets). That
+/// glass already has its face, and the slider only blurs it; this layer got denser along the slider (0 to 81 % of a dark
+/// grey), so the widgets and the menu bar panels still got darker towards Tinted
+fn tinta_sobre_apple(t: Cor) -> Cor {
+    let cinza = t.r.max(t.g).max(t.b) - t.r.min(t.g).min(t.b) < 0.08;
+    if cinza {
+        Cor { a: 0.0, ..t }
+    } else {
+        t
+    }
+}
+#[cfg(test)]
+mod tinta_apple_tests {
+    use super::*;
+    #[test]
+    fn grey_goes_and_the_accent_stays() {
+        for a in [0.0, 0.38, 0.81] {
+            assert_eq!(tinta_sobre_apple(col(0.10, 0.10, 0.11, a)).a, 0.0); // the widgets in dark mode
+            assert_eq!(tinta_sobre_apple(col(1.0, 1.0, 1.0, a)).a, 0.0); // the "Transparent" widgets
+            assert_eq!(tinta_sobre_apple(col(0.04, 0.52, 1.0, a)).a, a); // the accent color of the "Tinted" ones
+        }
+    }
+}
 fn apply(e: &mut Entry) -> Result<()> {
     if !e.has_set {
         return Ok(());
@@ -560,6 +583,10 @@ fn apply(e: &mut Entry) -> Result<()> {
     set_liquid_visible(e, true)?;
     // vidro real (captura + refração) quando ligado; senão fica o fosco do make_frost
     rg::use_(e, s.real && !e.menu_frost);
+    if e.real && dark && comum::liquido::apple() && !comum::liquido_gpu::falhou() {
+        let t = tinta_sobre_apple(t);
+        e.tint_brush.SetColor(ucol(t.r, t.g, t.b, t.a))?;
+    }
     if !e.pieces.is_empty() {
         // várias peças: a tinta e o contorno são de cada peça (desenhados por quem pediu)
         e.tint_brush.SetColor(ucol(0.0, 0.0, 0.0, 0.0))?;
