@@ -310,6 +310,20 @@ pub mod rg {
         mon: RECT,
         msg_wnd: HWND,
         caps: Vec<Arc<WinCap>>,
+        /// the desktop widgets, from top to bottom, and where each one is (px of the monitor): see `refresh_widgets`
+        w_caps: Vec<(Arc<WinCap>, RECT)>,
+        w_pend: Vec<isize>,
+        w_falhou: HashMap<isize, u32>,
+        /// windows of other apps above the lowest widget
+        w_acima: Vec<isize>,
+        /// the copy of the screen with the widgets, which areas of it are ready, and for which `sobre_gen`
+        sobre_tex: Option<ID3D11Texture2D>,
+        sobre_screen: Option<ID2D1Bitmap1>,
+        sobre_target: Option<ID2D1Bitmap1>,
+        sobre: Vec<RECT>,
+        sobre_de: u64,
+        /// goes up when the composed screen or a widget changes
+        sobre_gen: u64,
         cap_failed: HashMap<isize, u32>,
         pending: Vec<isize>,
         composed: Vec<RECT>,
@@ -339,7 +353,7 @@ pub mod rg {
     }
     static RG: Global<Option<Rg>> = Global::new(None);
     fn rg() -> &'static mut Rg {
-        RG.get().get_or_insert_with(|| Rg { last_n: -1, cromatico: -1, ..Default::default() })
+        RG.get().get_or_insert_with(|| Rg { last_n: -1, cromatico: -1, sobre_gen: 1, ..Default::default() })
     }
     pub fn active() -> bool {
         rg().active
@@ -420,6 +434,8 @@ pub mod rg {
         r.tex = None;
         r.screen = None;
         r.target = None;
+        solta_sobre();
+        r.w_falhou.clear();
         r.noise = None;
         r.maps.clear();
         r.specs.clear();
@@ -862,7 +878,7 @@ pub mod rg {
                 m: Mutex::new(CapIn::default()),
                 size: Mutex::new(size),
                 rect: Mutex::new(RECT::default()),
-                relevant: AtomicBool::new(true),
+                relevant: AtomicBool::new(!e_widget(&cl)),
                 fresh: AtomicBool::new(true),
                 mesa,
                 preto: AtomicI32::new(-1),
@@ -987,6 +1003,16 @@ pub mod rg {
         for c in rg().caps.drain(..) {
             c.close();
         }
+        for (c, _) in rg().w_caps.drain(..) {
+            c.close();
+        }
+        solta_sobre();
+    }
+    fn solta_sobre() {
+        let r = rg();
+        (r.sobre_tex, r.sobre_screen, r.sobre_target) = (None, None, None);
+        r.sobre.clear();
+        r.sobre_gen += 1;
     }
 
     /// Margem da montagem em volta de uma janela de vidro: o que as peças dela leem fora de si (desfoque 3σ + a lente)
@@ -1635,6 +1661,7 @@ pub mod rg {
         r.screen = None;
         r.target = None;
         r.tex = None;
+        solta_sobre();
         if init() {
             ALL_DIRTY.store(true, Ordering::SeqCst);
             CAP_DIRTY.store(true, Ordering::SeqCst);
@@ -1761,6 +1788,7 @@ pub mod rg {
             hr
         };
         drop(locks);
+        r.sobre_gen += !r.last_dirty.is_empty() as u64;
         if let Some(m) = menu {
             m.finish(&r.last_dirty, hr.is_ok());
         }
@@ -1862,6 +1890,9 @@ pub mod rg {
             if let Some(t) = &r.tex {
                 save_tex(t, r.tex_w, r.tex_h, &format!("{dir}\\vidro-fundo.bmp"));
             }
+            if let Some(t) = &r.sobre_tex {
+                save_tex(t, r.tex_w, r.tex_h, &format!("{dir}\\vidro-widgets.bmp"));
+            }
             let mut lista = String::new();
             for (i, c) in r.caps.iter().enumerate() {
                 let wr = win_rect(c.hwnd());
@@ -1880,6 +1911,315 @@ pub mod rg {
             let _ = std::fs::write(format!("{dir}\\vidro-lista.txt"), lista);
         }
         log!("vidro real: diagnóstico gravado ({} janelas)", r.caps.len());
+    }
+
+    /// a texture the size of the screen: the one to draw from a shader, to read from D2D and to compose into
+    unsafe fn nova_tela(d3d: &ID3D11Device, util: &ID2D1DeviceContext, w: u32, h: u32) -> Result<(ID3D11Texture2D, ID2D1Bitmap1, ID2D1Bitmap1)> {
+        let nd = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+            ..Default::default()
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        d3d.CreateTexture2D(&nd, None, Some(&mut tex))?;
+        let tex = tex.ok_or(Error::from(E_FAIL))?;
+        let sf: IDXGISurface = tex.cast()?;
+        let mk = |opt, alpha| D2D1_BITMAP_PROPERTIES1 { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: alpha }, dpiX: 96.0, dpiY: 96.0, bitmapOptions: opt, colorContext: std::mem::ManuallyDrop::new(None) };
+        let screen = util.CreateBitmapFromDxgiSurface(&sf, Some(&mk(D2D1_BITMAP_OPTIONS_NONE, D2D1_ALPHA_MODE_IGNORE)))?;
+        let target = util.CreateBitmapFromDxgiSurface(&sf, Some(&mk(D2D1_BITMAP_OPTIONS_TARGET, D2D1_ALPHA_MODE_PREMULTIPLIED)))?;
+        Ok((tex, screen, target))
+    }
+    // ---- the desktop widgets behind the other glass
+    //
+    // The widgets are Shell windows, so the composed screen (`tex`) leaves them out and Control Center or a menu over
+    // them showed the wallpaper with no widgets. They can't just go into `tex`: the widgets are glass too and read it,
+    // so each one would see itself behind itself, again and again (the saturated widgets of the first attempt). They go
+    // into a second copy of the screen that only the glass that is not a widget reads.
+    static READY_W: Mutex<Vec<(isize, Option<Arc<WinCap>>)>> = Mutex::new(Vec::new());
+    fn e_widget(classe: &str) -> bool {
+        classe == "ShellWidget" || classe == "ShellWidgetFundo"
+    }
+    /// does a piece of glass read the copy with the widgets? Not the widgets themselves, and only over one of them
+    fn le_widgets(widget: bool, area: &RECT, widgets: &[RECT]) -> bool {
+        !widget && widgets.iter().any(|w| inter(w, area).is_some())
+    }
+    fn quer_sobre(e: &Entry) -> bool {
+        let r = rg();
+        if r.w_caps.is_empty() {
+            return false;
+        }
+        let area = offset(area_usada(e), -r.mon.left, -r.mon.top);
+        let rects: Vec<RECT> = r.w_caps.iter().map(|(_, w)| *w).collect();
+        le_widgets(false, &area, &rects) && le_widgets(e_widget(&class_of(e.hwnd)), &area, &rects)
+    }
+    /// the widget windows on the screen, from top to bottom, and the windows of other apps above the lowest of them
+    fn acha_widgets() -> (Vec<isize>, Vec<isize>) {
+        struct Cx {
+            me: u32,
+            widgets: Vec<isize>,
+            outras: Vec<isize>,
+            acima: usize,
+        }
+        unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
+            let cx = &mut *(lp.0 as *mut Cx);
+            if !IsWindowVisible(h).as_bool() {
+                return TRUE;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid != cx.me {
+                cx.outras.push(h.0 as isize);
+                return TRUE;
+            }
+            let c = class_of(h);
+            if e_widget(&c) {
+                cx.widgets.push(h.0 as isize);
+                cx.acima = cx.outras.len();
+            }
+            BOOL::from(c != "SequoiaMesa")
+        }
+        unsafe {
+            let mut cx = Cx { me: GetCurrentProcessId(), widgets: Vec::new(), outras: Vec::new(), acima: 0 };
+            let _ = EnumWindows(Some(cb), LPARAM(&mut cx as *mut _ as isize));
+            cx.outras.truncate(cx.acima);
+            (cx.widgets, cx.outras)
+        }
+    }
+    /// keeps a capture of each widget, at 4 frames a second while no glass is over it, so it is ready when Control
+    /// Center opens. On battery the capture only starts when some glass is over the widget
+    fn refresh_widgets() {
+        let r = rg();
+        let got = std::mem::take(&mut *READY_W.lock().unwrap());
+        for (h, c) in got {
+            r.w_pend.retain(|x| *x != h);
+            match c {
+                Some(c) if !r.w_caps.iter().any(|(o, _)| o.h == h) => r.w_caps.push((c, RECT::default())),
+                Some(c) => c.close(),
+                None => {
+                    r.w_falhou.insert(h, tick());
+                }
+            }
+        }
+        let (achadas, acima) = acha_widgets();
+        let telas: Vec<RECT> = st()
+            .entries
+            .values()
+            .filter(|e| e.real && unsafe { IsWindowVisible(e.hwnd).as_bool() } && !e_widget(&class_of(e.hwnd)))
+            .map(|e| offset(area_usada(e), -r.mon.left, -r.mon.top))
+            .collect();
+        let all = RECT { left: 0, top: 0, right: r.tex_w as i32, bottom: r.tex_h as i32 };
+        let economia = crate::leve::economia();
+        let mut antes = std::mem::take(&mut r.w_caps);
+        let mut mudou = acima != r.w_acima;
+        r.w_acima = acima;
+        let mut iniciar: Vec<isize> = Vec::new();
+        for h in achadas {
+            let rect = offset(win_rect(HWND(h as *mut _)), -r.mon.left, -r.mon.top);
+            if inter(&rect, &all).is_none() {
+                continue;
+            }
+            let coberta = telas.iter().any(|t| inter(t, &rect).is_some());
+            if let Some(i) = antes.iter().position(|(c, _)| c.h == h) {
+                let (c, velho) = antes.remove(i);
+                mudou |= velho != rect;
+                if coberta && !c.relevant.swap(true, Ordering::Relaxed) {
+                    c.ritmo_cheio();
+                    mudou = true;
+                }
+                c.relevant.store(coberta, Ordering::Relaxed);
+                r.w_caps.push((c, rect));
+            } else if (coberta || !economia) && !r.w_pend.contains(&h) && !r.w_falhou.get(&h).is_some_and(|t| tick().wrapping_sub(*t) < 30_000) {
+                r.w_pend.push(h);
+                iniciar.push(h);
+            }
+        }
+        for (c, _) in antes {
+            c.close(); // the widget was hidden or closed
+            mudou = true;
+        }
+        if r.w_falhou.len() > 64 {
+            r.w_falhou.clear();
+        }
+        if mudou {
+            r.sobre_gen += 1;
+            CAP_DIRTY.store(true, Ordering::SeqCst);
+        }
+        if !iniciar.is_empty() {
+            std::thread::spawn(move || {
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                }
+                for h in iniciar {
+                    let c = start_cap(HWND(h as *mut _));
+                    READY_W.lock().unwrap().push((h, c));
+                    post_frame(0);
+                }
+                unsafe { CoUninitialize() };
+            });
+        }
+    }
+    /// a widget drew something since the last look: the copies made before are old
+    fn colhe_widgets() {
+        let r = rg();
+        let mut novo = false;
+        for (c, _) in &r.w_caps {
+            novo |= c.fresh.swap(false, Ordering::Relaxed);
+        }
+        r.sobre_gen += novo as u64;
+    }
+    /// gets the copy with the widgets ready behind this piece. false = the piece reads the usual screen
+    fn prepara_sobre(e: &mut Entry) -> bool {
+        e.sobre_gen = 0;
+        if !quer_sobre(e) {
+            return false;
+        }
+        colhe_widgets();
+        let r = rg();
+        if r.sobre_de != r.sobre_gen || r.sobre.len() > 16 {
+            r.sobre.clear();
+            r.sobre_de = r.sobre_gen;
+        }
+        let all = RECT { left: 0, top: 0, right: r.tex_w as i32, bottom: r.tex_h as i32 };
+        let a = offset(area_usada(e), -r.mon.left, -r.mon.top);
+        let mg = margin_for(e, &a);
+        let Some(a) = inter(&RECT { left: a.left - mg, top: a.top - mg, right: a.right + mg, bottom: a.bottom + mg }, &all) else { return false };
+        if !inside(&a, &r.sobre) {
+            let a = com_folga(a, &r.sobre, &all);
+            if let Err(er) = unsafe { compose_sobre(a) } {
+                static AVISOU: AtomicBool = AtomicBool::new(false);
+                if !AVISOU.swap(true, Ordering::Relaxed) {
+                    log!("vidro real: widgets atrás do vidro não montados ({:08X})", er.code().0 as u32);
+                }
+                return false;
+            }
+            r.sobre.push(a);
+        }
+        e.sobre_gen = r.sobre_gen;
+        true
+    }
+    /// `area` of the copy: the composed screen, the widgets over it, and back on top of them the app windows that cover
+    /// them (the widgets live on the desktop, below every app)
+    unsafe fn compose_sobre(area: RECT) -> Result<()> {
+        let r = rg();
+        let falta = || Error::from(E_FAIL);
+        if r.sobre_tex.is_none() {
+            let (tex, screen, target) = nova_tela(r.d3d.as_ref().ok_or_else(falta)?, r.util.as_ref().ok_or_else(falta)?, r.tex_w, r.tex_h)?;
+            (r.sobre_tex, r.sobre_screen, r.sobre_target) = (Some(tex), Some(screen), Some(target));
+            log!("vidro real: {} janelas de widgets entram atrás do vidro que passa por cima delas", r.w_caps.len());
+        }
+        let util = r.util.clone().ok_or_else(falta)?;
+        let tela = r.screen.clone().ok_or_else(falta)?;
+        let alvo = r.sobre_target.clone().ok_or_else(falta)?;
+        let f = |a: &RECT| rf(a.left as f32, a.top as f32, a.right as f32, a.bottom as f32);
+        // each frame stays locked until EndDraw: the capture thread gives the old one back when a new one arrives
+        let widgets: Vec<_> = r.w_caps.iter().rev().filter(|(_, w)| inter(w, &area).is_some()).map(|(c, w)| (c.m.lock().unwrap(), *w)).collect();
+        let mut rects: Vec<RECT> = Vec::new();
+        for (_, w) in &widgets {
+            if !rects.contains(w) {
+                rects.push(*w);
+            }
+        }
+        let apps: Vec<_> = r
+            .caps
+            .iter()
+            .filter(|c| !c.mesa && r.w_acima.contains(&c.h))
+            .map(|c| (offset(bounds(c.hwnd()), -r.mon.left, -r.mon.top), c))
+            .filter(|(b, _)| rects.iter().any(|w| inter(w, b).is_some()))
+            .map(|(b, c)| (c.m.lock().unwrap(), offset(win_rect(c.hwnd()), -r.mon.left, -r.mon.top), b))
+            .collect();
+        util.SetTarget(&alvo);
+        util.BeginDraw();
+        util.SetTransform(&mat::ident());
+        util.PushAxisAlignedClip(&f(&area), D2D1_ANTIALIAS_MODE_ALIASED);
+        util.DrawBitmap(&tela, Some(&f(&area)), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&f(&area)), None);
+        for (m, w) in &widgets {
+            let _ = desenha_quadro(&util, m, w, w);
+        }
+        for w in &rects {
+            util.PushAxisAlignedClip(&f(w), D2D1_ANTIALIAS_MODE_ALIASED);
+            for (m, janela, visivel) in &apps {
+                let _ = desenha_quadro(&util, m, janela, visivel);
+            }
+            util.PopAxisAlignedClip();
+        }
+        util.PopAxisAlignedClip();
+        let hr = util.EndDraw(None, None);
+        util.SetTarget(None);
+        hr
+    }
+    /// the last frame of a captured window at its place: the whole window, or only its visible part
+    unsafe fn desenha_quadro(util: &ID2D1DeviceContext, m: &CapIn, janela: &RECT, visivel: &RECT) -> Result<()> {
+        let Some(frame) = m.frame.as_ref() else { return Ok(()) };
+        let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+        let sf: IDXGISurface = access.GetInterface()?;
+        let cs = frame.ContentSize()?;
+        let bp = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        let bmp = util.CreateBitmapFromDxgiSurface(&sf, Some(&bp))?;
+        let at = if cs.Width != janela.right - janela.left || cs.Height != janela.bottom - janela.top { visivel } else { janela };
+        let (x, y, w, h) = (at.left as f32, at.top as f32, cs.Width as f32, cs.Height as f32);
+        util.DrawBitmap(&bmp, Some(&rf(x, y, x + w, y + h)), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&rf(0.0, 0.0, w, h)), None);
+        Ok(())
+    }
+    /// while it lives, the glass being drawn reads the copy with the widgets in place of the usual screen
+    struct LeSobre(bool);
+    impl LeSobre {
+        fn novo(sim: bool) -> Self {
+            if sim {
+                Self::troca();
+            }
+            LeSobre(sim)
+        }
+        fn troca() {
+            let r = rg();
+            std::mem::swap(&mut r.tex, &mut r.sobre_tex);
+            std::mem::swap(&mut r.screen, &mut r.sobre_screen);
+        }
+    }
+    impl Drop for LeSobre {
+        fn drop(&mut self) {
+            if self.0 {
+                Self::troca();
+            }
+        }
+    }
+    #[cfg(test)]
+    mod widgets_tests {
+        use super::*;
+        const fn r(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+            RECT { left, top, right, bottom }
+        }
+        /// a widget never reads the copy it is in (it would see itself behind its own glass, more saturated each time)
+        #[test]
+        fn a_widget_never_sees_itself() {
+            let widgets = [r(1540, 46, 1900, 216), r(1540, 232, 1710, 402)];
+            for w in &widgets {
+                assert!(!le_widgets(true, w, &widgets));
+            }
+            for c in ["ShellWidget", "ShellWidgetFundo"] {
+                assert!(e_widget(c));
+            }
+            assert!(!e_widget("ShellCentral"));
+        }
+        #[test]
+        fn only_glass_over_a_widget_reads_the_copy() {
+            let widgets = [r(1540, 46, 1900, 216)];
+            assert!(le_widgets(false, &r(1610, 40, 1906, 490), &widgets)); // Control Center
+            assert!(!le_widgets(false, &r(0, 0, 1920, 30), &widgets)); // the menu bar above it
+            assert!(!le_widgets(false, &r(500, 980, 1400, 1075), &widgets)); // the Dock
+            assert!(!le_widgets(false, &r(1610, 40, 1906, 490), &[]));
+        }
     }
 
     /// refresh: relê a lista de janelas (só quando algo abriu/fechou/mexeu)
@@ -1904,6 +2244,7 @@ pub mod rg {
         let t0 = crate::anim::now();
         if refresh {
             refresh_windows(menu.as_deref_mut());
+            refresh_widgets();
             r.aquece_listou = true;
         }
         if r.aquecendo && r.aquece_listou {
@@ -1948,13 +2289,17 @@ pub mod rg {
             r.last_frame_compose = crate::anim::now();
             ST_COMPOSES.fetch_add(1, Ordering::Relaxed);
             crate::ui::diag::trecho("vidro real: montagem", || compose(menu));
+            colhe_widgets();
             let mon = r.mon;
             let dirty = r.last_dirty.clone();
             let ks: Vec<isize> = st().entries.iter().filter(|(_, e)| e.real && unsafe { IsWindowVisible(e.hwnd).as_bool() }).map(|(k, _)| *k).collect();
             for k in ks {
                 let Some(e) = st().entries.get_mut(&k) else { continue };
                 let wr = offset(area_usada(e), -mon.left, -mon.top);
-                if dirty.iter().any(|a| inter(&wr, a).is_some()) {
+                // over a widget: the widget changed, came or went (the widgets themselves only follow the usual screen,
+                // or each drawing of a widget would ask for the next one)
+                let widget_mudou = if quer_sobre(e) { e.sobre_gen != r.sobre_gen } else { e.sobre_gen != 0 };
+                if widget_mudou || dirty.iter().any(|a| inter(&wr, a).is_some()) {
                     r.busy = false; // redraw pode pedir uma montagem nova: aqui não
                     r.busy = true;
                     redraw(e); // o fundo atrás desta peça mudou
@@ -2089,26 +2434,10 @@ pub mod rg {
                 *MON.lock().unwrap() = r.mon;
                 r.tex_w = (r.mon.right - r.mon.left) as u32;
                 r.tex_h = (r.mon.bottom - r.mon.top) as u32;
-                let nd = D3D11_TEXTURE2D_DESC {
-                    Width: r.tex_w,
-                    Height: r.tex_h,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
-                    ..Default::default()
-                };
-                let mut tex: Option<ID3D11Texture2D> = None;
-                r.d3d.as_ref().unwrap().CreateTexture2D(&nd, None, Some(&mut tex))?;
-                let tex = tex.ok_or(Error::from(E_FAIL))?;
-                let sf: IDXGISurface = tex.cast()?;
-                let util = r.util.as_ref().unwrap();
-                let mk = |opt, alpha| D2D1_BITMAP_PROPERTIES1 { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: alpha }, dpiX: 96.0, dpiY: 96.0, bitmapOptions: opt, colorContext: std::mem::ManuallyDrop::new(None) };
+                let (tex, screen, target) = nova_tela(r.d3d.as_ref().unwrap(), r.util.as_ref().unwrap(), r.tex_w, r.tex_h)?;
                 MONTAGEM.fetch_add(1, Ordering::SeqCst);
-                r.screen = Some(util.CreateBitmapFromDxgiSurface(&sf, Some(&mk(D2D1_BITMAP_OPTIONS_NONE, D2D1_ALPHA_MODE_IGNORE)))?);
-                r.target = Some(util.CreateBitmapFromDxgiSurface(&sf, Some(&mk(D2D1_BITMAP_OPTIONS_TARGET, D2D1_ALPHA_MODE_PREMULTIPLIED)))?);
+                r.screen = Some(screen);
+                r.target = Some(target);
                 r.tex = Some(tex);
             }
             Ok(())
@@ -2756,12 +3085,14 @@ pub mod rg {
         let mon_left = r.mon.left;
         let mon_top = r.mon.top;
         let cromatico = r.cromatico;
+        let sobre = prepara_sobre(e);
+        let _sobre = LeSobre::novo(sobre);
         let util_dc = r.util.clone();
         let papel_key = r.papel_key;
         let wr_mon = offset(wr, -mon_left, -mon_top);
         let (wx, wy) = (wr_mon.left as f32, wr_mon.top as f32);
 
-        let can_cache = e.pieces.is_empty() && !comum::liquido::ligado() && e.w >= 1.0 && e.h >= 1.0 && e.w <= 3840.0 && e.h <= 2160.0 && only_wallpaper_behind(r, &wr_mon);
+        let can_cache = !sobre && e.pieces.is_empty() && !comum::liquido::ligado() && e.w >= 1.0 && e.h >= 1.0 && e.w <= 3840.0 && e.h <= 2160.0 && only_wallpaper_behind(r, &wr_mon);
         let mut cached_bmp: Option<ID2D1Bitmap1> = None;
         let (cw, ch) = (e.w.ceil().max(1.0) as u32, e.h.ceil().max(1.0) as u32);
         if can_cache {
