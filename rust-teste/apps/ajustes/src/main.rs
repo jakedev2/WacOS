@@ -2815,6 +2815,8 @@ fn draw_lights(c: &Ctx) {
     for k in 0..3 {
         // padrão do projeto: 14 pt, 23 entre centros; semaforos_direita=1 espelha para a direita
         let p = pt(semaforo::luz_x(k as i32, cw, 23.0, 23.0), 25.0);
+        // "Apple Liquid Glass" (experimental): the button stretches when pulled
+        let _puxa = comum::elastico::puxar(&c.rt, a().hwnd, k as i32, p, 7.0);
         unsafe {
             fill_ellipse(c, p, 7.0, if lit {
                 on[k]

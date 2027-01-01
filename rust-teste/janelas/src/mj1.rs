@@ -1811,6 +1811,8 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
     for k in 0..3 {
         let c = pt(light_x(i, k, ww), lights_y(i, hh));
         let lit = (i.active || i.hover_lights) && can[k];
+        // "Apple Liquid Glass" (experimental): the button stretches when pulled
+        let _puxa = comum::elastico::puxar_com(rt, i.overlay, k as i32, c, lr, can[k] && G_APPLE.load(Ordering::SeqCst), G_PARADO.load(Ordering::SeqCst), Some(repinta_faixa));
         b.SetColor(&if lit {
             on[k]
         } else if i.dark {
@@ -2322,6 +2324,8 @@ fn ler_tema() {
     G_PROPRIA.store(s.contains("barra_mac_propria=1"), Ordering::SeqCst);
     G_DIREITA.store(direita, Ordering::SeqCst);
     G_CANTOS_DWM.store(s.contains("cantos_dwm=1"), Ordering::SeqCst);
+    G_APPLE.store(s.contains("vidro_apple=1") && s.contains("liquid_glass=1"), Ordering::SeqCst);
+    G_PARADO.store(s.contains("reduzir_movimento=1"), Ordering::SeqCst);
     // O pool de leitura e os ganchos da DLL só compartilham a decisão para este processo.
     G_MENU_NATIVO.store(usa_menu_nativo(&String::from_utf8_lossy(&buf), &exe_name()), Ordering::SeqCst);
     // os controles do Mac dentro das janelas (controles.rs): controles_mac=0 desliga em todos, native_controls_apps
@@ -2333,6 +2337,9 @@ fn ler_tema() {
     // o tema dos botões (semaforo.h com SEMAFORO_SEM_ESPERA): lido aqui, fora da thread da janela
     semaforo::definir_externo(semaforo::ler_do_arquivo());
 }
+/// "Apple Liquid Glass" (experimental) and the reduced motion setting, read with the rest and never on the window's thread
+static G_APPLE: AtomicBool = AtomicBool::new(false);
+static G_PARADO: AtomicBool = AtomicBool::new(false);
 static G_MENU_NATIVO: AtomicBool = AtomicBool::new(false);
 static G_CTL_LIGADO: AtomicBool = AtomicBool::new(true);
 static G_CTL_NATIVO: AtomicBool = AtomicBool::new(false);

@@ -11,6 +11,7 @@ pub use windows;
 pub mod abrircom;
 pub mod ado;
 pub mod edicao;
+pub mod elastico;
 pub mod versao;
 pub mod associacoes; // os apps do WacOS em "Abrir com" e em Aplicativos padrão do Windows
 pub mod ajustes;

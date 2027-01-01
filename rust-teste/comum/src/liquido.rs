@@ -127,6 +127,8 @@ const F_REDUZIR_TRANSP: u32 = 4;
 const F_CONTRASTE: u32 = 8;
 /// "Onde usar: Em tudo" (vidro_animacoes_escopo=tudo)
 const F_EM_TUDO: u32 = 16;
+/// Settings > Experimental > "Apple Liquid Glass" (vidro_apple)
+const F_APPLE: u32 = 32;
 
 fn flags() -> u32 {
     let f = FLAGS.load(Ordering::Relaxed);
@@ -203,6 +205,10 @@ pub fn recarregar() {
     if um("vidro_animacoes", "1") && um("liquid_glass", "0") && !este_sem {
         f |= F_LIGADO;
     }
+    // the experimental glass is drawn by the same shader, so it turns the liquid path on as well
+    if um("vidro_apple", "0") && um("liquid_glass", "0") && !este_sem {
+        f |= F_APPLE | F_LIGADO;
+    }
     // System 1 guarda o jeito do Mac de 1984: o que lá era instantâneo continua instantâneo (sem molas)
     let system1 = !um("liquid_glass", "0") && um("system1", "0");
     if um("reduzir_movimento", "0") || system1 {
@@ -255,6 +261,30 @@ pub fn em_tudo() -> bool {
 pub fn set_ligado(v: bool) {
     let f = flags();
     FLAGS.store(if v { f | F_LIGADO } else { f & !F_LIGADO }, Ordering::Relaxed);
+}
+/// Settings > Experimental > "Apple Liquid Glass" (vidro_apple, off by default): the glass with Apple's measured recipe
+/// (`receita`) and controls that stretch when pulled (`elastico`)
+pub fn apple() -> bool {
+    match FORCA_APPLE.load(Ordering::Relaxed) {
+        0 => flags() & F_APPLE != 0,
+        v => v == 2,
+    }
+}
+static FORCA_APPLE: AtomicU32 = AtomicU32::new(0);
+static FORCA_POSICAO: AtomicU32 = AtomicU32::new(NAO_LIDO);
+/// the test programs: on or off, and the place of the slider, without touching the person's settings (None = as set)
+pub fn forcar_apple(v: Option<bool>, posicao: Option<f32>) {
+    FORCA_APPLE.store(v.map_or(0, |v| 1 + v as u32), Ordering::Relaxed);
+    FORCA_POSICAO.store(posicao.map_or(NAO_LIDO, f32::to_bits), Ordering::Relaxed);
+}
+/// Apple's glass slider, 0 (Clear) to 1 (Tinted): WacOS's own (vidro_tinta), as it is
+fn posicao_apple() -> f32 {
+    let f = FORCA_POSICAO.load(Ordering::Relaxed);
+    if f != NAO_LIDO {
+        return f32::from_bits(f);
+    }
+    let _ = tinta_vidro(); // reads the setting the first time
+    f32::from_bits(TINTA.load(Ordering::Relaxed))
 }
 /// Theme::reduce_motion
 pub fn reduzir_movimento() -> bool {
@@ -673,7 +703,7 @@ impl Toque {
         if held {
             if let Some(p) = r.pointer {
                 let d = p - r.press_origin;
-                let lim = ((rest.bottom - rest.top) * 0.42).clamp(8.0, 18.0);
+                let lim = ((rest.bottom - rest.top) * if apple() { 0.6 } else { 0.42 }).clamp(8.0, if apple() { 26.0 } else { 18.0 });
                 pull = v2(rubber_band(d.x, lim), rubber_band(d.y, lim));
             }
         }
@@ -691,7 +721,9 @@ impl Toque {
             tuning(if held { Tuning::new(0.24, 0.78) } else { Tuning::new(0.40, 0.80) }),
             dt,
         );
-        shaped |= s.pull.step(pull, tuning(Tuning::new(if held { 0.16 } else { 0.42 }, 0.62)), dt);
+        // the experimental glass: the springs measured in Apple's (follow 0.15/0.85, let go 0.4/0.5, which wobbles)
+        let mola = if apple() { Tuning::new(if held { 0.15 } else { 0.40 }, if held { 0.85 } else { 0.50 }) } else { Tuning::new(if held { 0.16 } else { 0.42 }, 0.62) };
+        shaped |= s.pull.step(pull, tuning(mola), dt);
         let c = centro(rest);
         if held {
             if let Some(p) = r.pointer {
@@ -709,7 +741,9 @@ impl Toque {
         let size = tamanho(rest);
         let grow = (size.y * 0.16).min(7.0) * s.press.value * motion;
         let p = s.pull.value() * motion;
-        let stretch = v2(p.x.abs() * 0.55 - p.y.abs() * 0.22, p.y.abs() * 0.55 - p.x.abs() * 0.22);
+        // (and it gets thinner across by half of what it gains along)
+        let (ao_longo, de_lado) = if apple() { (0.80, 0.40) } else { (0.55, 0.22) };
+        let stretch = v2(p.x.abs() * ao_longo - p.y.abs() * de_lado, p.y.abs() * ao_longo - p.x.abs() * de_lado);
         let rect = de_centro(c + p * 0.5, (size + V2::splat(grow) + stretch).max(V2::splat(4.0)));
         Aperto {
             rect: if shaped || held { rect } else { rest },
@@ -1336,6 +1370,12 @@ pub struct Inst {
     pub brilho: [f32; 4],
     /// o miolo desenhado em meia resolução (x0, y0, x1, y1); vazio = tudo aqui
     pub interior: [f32; 4],
+    /// "Apple Liquid Glass": on, lens, lift, chroma gain
+    pub maca: [f32; 4],
+    /// "Apple Liquid Glass": emission, transmittance, border, border directionality
+    pub cara: [f32; 4],
+    /// "Apple Liquid Glass": glint, inner shadow, clear, unused
+    pub brio: [f32; 4],
     /// por forma: (centro.x, centro.y, meia largura, meia altura), (raio x, raio y, expoente, 0), tinta rgba
     pub formas: [[[f32; 4]; 3]; MAX_FORMAS],
 }
@@ -1416,9 +1456,71 @@ pub fn instancia(g: &Vidro, s: f32, o: V2) -> Option<Inst> {
     inst.sombra = [shadow * presence, m.shadow_radius * s, m.shadow_y * s, m.shadow_tint];
     let gp = px(glow_at.x, glow_at.y);
     inst.brilho = [gp[0], gp[1], glow * presence, glow_radius * s];
+    if apple() && receita(&mut inst, m, d, min_half * 2.0, solid_ui, presence, s) {
+        return Some(inst);
+    }
     sem_luz(&mut inst);
     Some(inst)
 }
+/// The value of a setting of Apple's glass slider: clear (0), middle (0.5), tinted (1)
+fn deslizador(s: f32, claro: f32, meio: f32, tingido: f32) -> f32 {
+    let s = s.clamp(0.0, 1.0);
+    if s <= 0.5 {
+        lerp(claro, meio, s * 2.0)
+    } else {
+        lerp(meio, tingido, s * 2.0 - 1.0)
+    }
+}
+/// "Apple Liquid Glass" (experimental). The numbers are measurements of Apple's own glass that others published; the
+/// code is ours. From whynotmake-it/flutter_liquid_glass (Apache-2.0, pull requests 171 and 174, fitted against
+/// UIGlassEffect on iOS 27): the bevel (20 pt, 60 pt, quarter circle, no dispersion), the face, the glint and the
+/// border. From the macOS 26.6 measurements of spacedouut/liquid-glass: the blur that grows with the short side.
+/// Returns false for a glass that is not a surface (a plain blur, the tab labels), which stays as it was.
+fn receita(inst: &mut Inst, m: &Material, d: f32, lado: f32, solid: f32, presence: f32, s: f32) -> bool {
+    if m.rim <= 0.0 || m.sideways > 0.0 || m.refraction <= 0.0 {
+        return false;
+    }
+    let meia = lado * 0.5;
+    // the thumb that turns into a lens while held: Apple's loupe, with no wash
+    let lente = m.glass_tint_response <= 0.0;
+    // the clear variant, which ignores the slider
+    let claro = (lente || m.light_range.0 < 0.3) as u32 as f32;
+    let frost = posicao_apple();
+    let (altura, desvio) = if lente {
+        ((8.0f32).min(meia * 0.5), (34.5f32).min(meia))
+    } else {
+        // regular glass fits its shape, clear glass does not
+        (lerp((20.0f32).min(meia * 0.5), (20.0f32).min(meia), claro), lerp((60.0f32).min(meia), 60.0, claro))
+    };
+    inst.lente = [desvio * presence * s, altura.max(0.1) * s, 0.0, 0.1];
+    inst.pinch[0] = 0.0;
+    inst.disp[0] = 0.0;
+    // the larger the glass, the softer what is behind it
+    let base = 1.6 * (4.0 - (160.0 - lado) / 42.0).clamp(4.0 / 3.0, 4.0);
+    let cresce = (frost.min(0.5) + 2.0 * (frost - 0.5).max(0.0)).exp();
+    let regular = base * cresce;
+    let sigma = if lente { 0.0 } else { lerp(regular, 0.35, claro) + 12.0 * solid };
+    inst.disp[1] = SIGMA_PARA_RAIO * sigma * s * presence.sqrt();
+    // the face: light glass is a near-white wash, dark glass a constant 32/255 that gets denser with size
+    let grande = smoothstep(75.0, 105.0, lado);
+    let t_claro = deslizador(frost, 0.592, 0.468, 0.286);
+    let t_escuro = deslizador(frost, lerp(0.597, 0.447, grande), lerp(0.596, 0.346, grande), lerp(0.295, 0.195, grande));
+    let limpa = if lente { (0.0, 1.0) } else { (0.126, 0.954) };
+    let fosco = 1.0 - 0.9 * solid;
+    let t = lerp(lerp(t_claro * fosco, t_escuro * fosco, d), limpa.1, claro);
+    let e = lerp(lerp((1.0 - t_claro * fosco) * 0.99, 32.0 / 255.0, d), limpa.0, claro);
+    let lift = lerp(lerp(0.13, deslizador(frost, 1.0, 1.58, 1.13), d), 0.0, claro);
+    let croma = lerp(lerp(deslizador(frost, 1.17, 0.982, 0.751), deslizador(frost, 1.02, 0.955, 0.572), d), if lente { 1.0 } else { 1.057 }, claro);
+    inst.maca = [1.0, lente as u32 as f32, lift, croma];
+    let hc = if aumentar_contraste() { 0.4 } else { 0.0 };
+    inst.cara = [e, t, (lerp(lerp(0.43, 0.88, d), 0.36, claro) + hc).min(1.0), lerp(lerp(0.77, 1.0, d), 1.0, claro) * (1.0 - hc)];
+    inst.brio = [0.252 * if lente { 0.9 } else { 1.0 }, lerp(0.036, 0.0, claro), claro, 0.0];
+    // dark glass casts a weaker shadow
+    inst.sombra[0] *= lerp(1.0, 0.6, d);
+    true
+}
+/// the radius `sample_bg` takes for a Gaussian of 1 px (measured by WacOSVidroApple)
+const SIGMA_PARA_RAIO: f32 = 1.4;
 /// O vidro do WacOS sem a luz do rust-glass (pedido do usuário, 18-19/12: "remover essa luz embaixo de tudo"): sem a
 /// luz que atravessa o corpo e acende a borda de baixo (inner_glow e o halo dela), sem o fundo de fora puxado para a
 /// borda (light_spill), o aro igual em volta toda (rim_base = 1, fino e uniforme), a sombra neutra (shadow_tint = 0) e

@@ -2805,6 +2805,22 @@ pub fn trackpad() -> Page {
 pub fn experimental() -> Page {
     let mut p = Page::default();
     p.groups.push(plain(hero(0xE945, C_ORANGE, "Experimental", "Recursos que ainda estão em teste. Podem mudar ou ter falhas: ligue para experimentar e conte o que achou no GitLab do WacOS.")));
+    // the glass with Apple's measured recipe and the controls that stretch (comum::liquido `receita`, comum::elastico)
+    let mut maca = toggle(
+        &tr_pick("Apple Liquid Glass", "Apple Liquid Glass"),
+        || setting("vidro_apple", "0") == "1",
+        |v| {
+            set_setting("vidro_apple", if v { "1" } else { "0" });
+            comum::liquido::recarregar();
+            rebuild();
+        },
+        &tr_pick(
+            "Vidro feito a partir de medidas publicadas do vidro da Apple: a curva na borda, as cores e o fio de luz. Os botões da janela e os controles de vidro esticam quando puxados e voltam quicando.",
+            "Glass built from published measurements of Apple's: how it bends at the edge, its colors and its glint. Window buttons and glass controls stretch when you pull them and snap back.",
+        ),
+    );
+    maca.enabled = setting("liquid_glass", "0") == "1" && setting("reduzir_transparencia", "0") != "1";
+    p.groups.push(g(vec![maca], "Liquid Glass", ""));
     // a barra de título do Mac nos programas do Windows (WacOSWindow.dll): ligada por padrão; desligar reinicia o Shell
     let tit = toggle("Barra de título do Mac em todos os apps", || setting("janelas_mac", "1") != "0", |v| {
         set_setting("janelas_mac", if v { "1" } else { "0" });

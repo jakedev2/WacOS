@@ -1488,6 +1488,8 @@ unsafe fn render_into(rt: &ID2D1RenderTarget) {
         // padrão do projeto: 14 pt, 23 entre centros; barra fina: o primeiro em 19
         // semaforos_direita=1: os três botões vão para o canto direito, como os da DLL
         let c = pt(semaforo::luz_x(k as i32, sw, 19.0, 23.0), TITLE_H / 2.0);
+        // "Apple Liquid Glass" (experimental): the button stretches when pulled
+        let _puxa = comum::elastico::puxar(rt, a().hwnd, k as i32, c, 7.0);
         br.SetColor(&if lit { fill[k] } else { col(0.30, 0.30, 0.31, 1.0) });
         rt.FillEllipse(&ell(c, 7.0, 7.0), &br);
         semaforo::gloss(rt, c, 7.0, &br);

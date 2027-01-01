@@ -41,6 +41,7 @@ cbuffer C : register(b0) {
     float4 lente; float4 disp; float4 face; float4 aro;
     float4 luz; float4 pinch; float4 sombra; float4 brilho;
     float4 interior;
+    float4 maca; float4 cara; float4 brio;
     float4 F[18];
     float4 G0; // tamanho válido do fundo (px), tamanho da textura do nível 0
     float4 G1; // luz.xy, pixels por ponto, qualidade
@@ -334,6 +335,93 @@ float4 shade(float2 p) {
     }
     return outc;
 }
+// ---- "Apple Liquid Glass" (experimental, liquido::apple): written for WacOS from published measurements of Apple's
+// glass (see liquido.rs, `receita`). maca = on, lens, lift, chroma gain; cara = emission, transmittance, border,
+// border directionality; brio = glint, inner shadow, clear (0..1), scale of the 20 pt bevel
+float lum709(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+// outside the captured background: mirrored, not a stretched edge pixel
+float2 espelha(float2 p) { float2 s = G0.xy; p = abs(p); return clamp(s - abs(s - p), 0.5, s - 0.5); }
+float desvio(float depth) { return lente.x * bevel(depth / max(lente.y, 0.5)); }
+float4 shade_maca(float2 p) {
+    float ppp = G1.z, op = disp.w;
+    Field f = field(conta.w, p);
+    float d = f.d;
+    // one physical pixel of coverage: a wider edge would wash the first row of the glint away
+    float cov = saturate(0.5 - d);
+    float cb = cos(face.w), sb = sin(face.w);
+    float2 light = float2(G1.x * cb - G1.y * sb, G1.x * sb + G1.y * cb);
+    float2 n = f.n;
+    float perp = abs(n.x * light.y - n.y * light.x); // 0 on the walls that face the light, 1 on the others
+    float4 under = 0;
+    if (cov < 1.0) {
+        float a = 0;
+        if (sombra.x > 0.001) {
+            float ds = field_d(conta.w, p - float2(0.0, sombra.z));
+            a = sombra.x / (1.0 + exp(ds / (sombra.y * 0.38)));
+        }
+        float borda = cara.z * op * lerp(1.0, perp, cara.w) * saturate(1.0 - max(d, 0.0) / max(0.75 * ppp, 1.0));
+        under = float4(0, 0, 0, 1.0 - (1.0 - a) * (1.0 - borda));
+    }
+    float4 outc = under;
+    [branch] if (cov > 0.0) {
+        float depth = max(-d, 0.0);
+        // the bending follows a rounder outline than the shape: with a corner tighter than the bevel, the direction
+        // would jump along the diagonal
+        float2 nr = n;
+        if (conta.x < 1.5) {
+            float2 r = max(F[1].xy, min(lente.y * 1.25, min(F[0].z, F[0].w)));
+            nr = sd_squircle(p - F[0].xy, F[0].zw, r, F[1].z).yz;
+            nr = normalize(lerp(n, nr, saturate(depth / (2.0 * ppp))) + 1e-5);
+        }
+        float2 base = pinch.zw + (p - pinch.zw) / max(disp.z, 0.05);
+        float off = desvio(depth);
+        float foot = abs(1.0 + desvio(max(depth - 0.5, 0.0)) - desvio(depth + 0.5));
+        float blur = disp.y;
+        float3 c = 0;
+        [branch] if (foot > 1.3 && blur < 3.0 && G1.w < 1.5) {
+            // near the edge one pixel covers many of the background
+            [loop] for (int i = 0; i < 8; i++) {
+                float sub = (i + 0.5) / 8.0 - 0.5;
+                c += sample_bg(espelha(base - nr * (sub + desvio(max(depth + sub, 0.0)))), max(blur, min(foot * 0.09, 2.0)));
+            }
+            c /= 8.0;
+        } else {
+            c = sample_bg(espelha(base - nr * off), max(blur, min((foot - 1.0) * 0.4, 6.0)));
+        }
+        // the face: luminance and colour go through the glass separately
+        float Y = lum709(c);
+        float3 cf = cara.x + cara.y * (Y + maca.z * Y * (1.0 - Y)) + maca.w * (c - Y);
+        // the far wall of the bevel, a faint shade from above
+        float s = saturate(1.0 + field_d(conta.w, p - float2(0.0, 6.0 * ppp) * (1.0 - 0.5 * perp)) / (16.0 * ppp));
+        cf *= 1.0 - brio.y * s * s;
+        float ta = f.tint.a;
+        if (ta > 0.0) {
+            float3 t = max(f.tint.rgb, 0.0);
+            float yl = saturate(Y);
+            float3 claro = (0.7606 + 0.2394 * pow(yl, 0.9067)) * pow(t, 1.0 + 0.0704 * (1.0 - yl));
+            float3 esc = lerp(0.0861 * min(1.0, yl / 0.6202), 1.0 - 0.0156 * pow(min(1.0, yl / 0.4684), 1.8564), t);
+            float3 tom = maca.y > 0.5 ? t : lerp(claro, esc, tintp.z);
+            cf = lerp(cf, tom, ta);
+        }
+        cf = lerp(cf, 1.0.xxx, luz.z);
+        // the press light: under the pointer, spreading through the glass
+        if (brilho.z > 0.001) {
+            float2 q = (p - brilho.xy) / max(brilho.w, 1.0);
+            cf = lerp(cf, 1.0.xxx, saturate(brilho.z * exp(-dot(q, q) * 1.6) * lerp(0.34, 0.22, tintp.z)));
+        }
+        // the glint recolours the face instead of adding white: over colour, it shines in that colour
+        float W = max(1.2 * ppp, 1.0);
+        float m = saturate(brio.x * (1.0 - perp) * (saturate(1.0 - depth / W) + 0.21 * saturate(1.0 - depth / (4.0 * W))));
+        cf = max(cf, 0.0);
+        float yf = lum709(cf);
+        float3 alvo = lerp(1.6 + 2.85 * (cf - yf), 2.34 + 3.58 * yf + 0.78 * (cf - yf), brio.z);
+        cf = lerp(cf, alvo, m);
+        cf = lerp(c, cf, op);
+        float a = cov * smoothstep(0.0, 0.25, op);
+        outc = float4(saturate(cf) * a, a) + under * (1.0 - a);
+    }
+    return outc;
+}
 // o vidro: saída em G2.z (1 = pixel cheio, 2 = meia resolução do miolo)
 float4 ps_vidro(V i) : SV_Target {
     float2 p = G2.xy + i.pos.xy * G2.z;
@@ -349,6 +437,7 @@ float4 ps_vidro(V i) : SV_Target {
         // o miolo desenhado em meia resolução, ampliado (o filtro bilinear do rust-glass)
         return T1.SampleLevel(S0, (p - interior.xy + 2.0) / (2.0 * G3.xy), 0) * clip_coverage(clipr, p);
     }
+    if (maca.x > 0.5) return shade_maca(p) * clip_coverage(clipr, p);
     return shade(p) * clip_coverage(clipr, p);
 }
 // ---- passadas da cadeia de desfoque
@@ -879,6 +968,7 @@ unsafe fn desenhar_em(e: &mut Estado, dc: &ID2D1DeviceContext, inst: &mut Inst, 
     if i2.conta[0] as usize == 1 && i2.conta[1] < 0.5 && i2.disp[1] >= HALF_BLUR * s && i2.disp[3] > 0.0 {
         let f = i2.formas[0];
         let curve = i2.lente[1].max(i2.lente[3]).max(i2.pinch[1]).max(2.0 * s);
+        let curve = if i2.maca[0] > 0.5 { curve.max(24.0 * s) } else { curve }; // the inner shadow goes deeper than the bevel
         let inset = curve + 8.0 * i2.aro[1].max(0.9) + 4.0 * s + 0.3 * f[1][0].max(f[1][1]);
         let r = [(f[0][0] - f[0][2] + inset).ceil(), (f[0][1] - f[0][3] + inset).ceil(), (f[0][0] + f[0][2] - inset).floor(), (f[0][1] + f[0][3] - inset).floor()];
         if r[2] - r[0] >= HALF_MIN && r[3] - r[1] >= HALF_MIN {

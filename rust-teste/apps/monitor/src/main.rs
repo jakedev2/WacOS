@@ -1299,6 +1299,8 @@ unsafe fn draw_lights(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush) {
     let dark = a().dark;
     for k in 0..3 {
         let c = light_center(k);
+        // "Apple Liquid Glass" (experimental): the button stretches when pulled
+        let _puxa = comum::elastico::puxar(rt, a().hwnd, k, c, 7.0);
         br.SetColor(&if lit {
             fill[k as usize]
         } else if dark {

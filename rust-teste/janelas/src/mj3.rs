@@ -1,6 +1,15 @@
 // macjanela.cpp, parte 3: a janela da faixa (cliques, botões, menu verde), manter acima da janela, cores da barra
 // (lidas da tela ou do DC do app) e a medida da barra própria.
 
+/// the stretchy window buttons (comum::elastico) ask for another frame of the strip `h`
+pub fn repinta_faixa(h: HWND) {
+    crate::guarda((), || unsafe {
+        let i = comum::util::get_wlp(h, GWLP_USERDATA) as *mut Info;
+        if !i.is_null() {
+            paint(&mut *i);
+        }
+    })
+}
 static G_DUPLO: Global<(u32, POINT)> = Global::new((0, POINT { x: 0, y: 0 }));
 pub unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
     // pânico aqui não pode derrubar o programa onde a DLL está (vira o valor neutro)

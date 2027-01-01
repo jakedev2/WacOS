@@ -673,6 +673,8 @@ pub unsafe fn draw_lights(rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush) {
     let bb = br(b);
     for k in 0..3 {
         let c = light_center(k as i32);
+        // "Apple Liquid Glass" (experimental): the button stretches when pulled
+        let _puxa = comum::elastico::puxar(rt, s().hwnd, k as i32, c, 7.0);
         // issue #169: no Abrir/Salvar (modal) o minimizar fica apagado, como numa folha do Mac
         let lit = lit && !(k == 1 && s().pick.on);
         b.SetColor(&if lit {

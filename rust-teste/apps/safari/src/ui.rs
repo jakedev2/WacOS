@@ -579,6 +579,8 @@ fn semaforos(cy: f32, x0: f32) {
     for (i, c) in cores.into_iter().enumerate() {
         let x = x0 + x1 + i as f32 * passo;
         let p = pt(x, cy);
+        // "Apple Liquid Glass" (experimental): the button stretches when pulled
+        let _puxa = comum::elastico::puxar(rt(), a().hwnd, i as i32, p, raio);
         if aceso && golden {
             unsafe { semaforo::draw_mac27(rt(), i, p, raio, if e { 0.14 } else { 0.0 }) };
         } else {

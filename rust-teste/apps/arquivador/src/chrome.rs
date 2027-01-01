@@ -171,6 +171,8 @@ pub(super) fn lights() {
         let x = semaforo::luz_x(i as i32, cw, 20.0, 20.0);
         let c = comum::pt(x, 25.0);
         let radius = if golden { 7.0 } else { 6.5 };
+        // "Apple Liquid Glass" (experimental): the button stretches when pulled
+        let _puxa = comum::elastico::puxar(ui::rt(), h, i as i32, c, radius);
         if lit && (leopard || golden) {
             unsafe {
                 if leopard {

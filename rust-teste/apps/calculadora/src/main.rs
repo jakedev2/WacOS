@@ -2246,6 +2246,8 @@ unsafe fn draw_lights(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush) {
     for k in 0..3 {
         let c = light_center(k);
         let en = k < 2;
+        // "Apple Liquid Glass" (experimental): the button stretches when pulled
+        let _puxa = comum::elastico::puxar(rt, a().hwnd, k, c, 7.0);
         br.SetColor(&if lit && en { fill_c[k as usize] } else { off });
         rt.FillEllipse(&ell(c, 7.0, 7.0), br);
         semaforo::gloss(rt, c, 7.0, br);

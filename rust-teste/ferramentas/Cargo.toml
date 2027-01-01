@@ -29,6 +29,11 @@ path = "src/bin/controles_teste.rs"
 name = "WacOSLiquidoTeste"
 path = "src/bin/liquido_teste.rs"
 
+# the experimental Apple Liquid Glass next to today's, off screen, in a BMP; checks it against the published numbers
+[[bin]]
+name = "WacOSVidroApple"
+path = "src/bin/vidro_apple.rs"
+
 [[bin]]
 name = "perfil"
 path = "src/bin/perfil.rs"
