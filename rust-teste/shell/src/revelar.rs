@@ -365,6 +365,25 @@ fn comp_slide(k0: f32, k1: f32) {
         }
     }
 }
+fn eh_widget(c: &str) -> bool {
+    c == "ShellWidget" || c == "ShellWidgetFundo"
+}
+fn camada_da_mesa(c: &str, vivo: bool) -> bool {
+    eh_widget(c) || (mesa::is_desk_class(c) && (!vivo || c == "SequoiaMesa" || crate::papel_din::e_classe(c)))
+}
+#[cfg(test)]
+#[test]
+fn camada_da_mesa_inclui_widgets_e_respeita_papel_vivo() {
+    assert!(camada_da_mesa("ShellWidget", false));
+    assert!(camada_da_mesa("ShellWidgetFundo", false));
+    assert!(camada_da_mesa("ShellWidget", true));
+    assert!(camada_da_mesa("ShellWidgetFundo", true));
+    assert!(camada_da_mesa("SequoiaMesa", false));
+    assert!(camada_da_mesa("SequoiaMesa", true));
+    assert!(camada_da_mesa("Progman", false));
+    assert!(!camada_da_mesa("Progman", true));
+    assert!(!camada_da_mesa("Notepad", false));
+}
 fn show_overlay(k: f32) {
     let alheias = shell::alheias_no_topo(); // as "sempre por cima" de outros apps voltam por cima depois (issue #33)
     clear_thumbs();
@@ -378,12 +397,12 @@ fn show_overlay(k: f32) {
         // ao sumir) e saía sem o vídeo (a janela dele é uma swap chain), deixando à mostra o papel de parede antigo do
         // Explorador (Progman/WorkerW) que fica embaixo: o Win+D e o clique na mesa piscavam a imagem antiga
         let vivo = crate::papel_din::mostrando();
-        // a mesa: as janelas da área de trabalho, de baixo para cima
+        // a mesa: as janelas da área de trabalho e os widgets, de baixo para cima
         let mut desk = Vec::new();
         let mut h = GetTopWindow(None).unwrap_or_default();
         while !h.0.is_null() {
             let c = shell::class_name(h);
-            if mesa::is_desk_class(&c) && IsWindowVisible(h).as_bool() && (!vivo || c == "SequoiaMesa" || crate::papel_din::e_classe(&c)) {
+            if camada_da_mesa(&c, vivo) && IsWindowVisible(h).as_bool() {
                 desk.push(h);
             }
             h = GetWindow(h, GW_HWNDNEXT).unwrap_or_default();
@@ -397,6 +416,7 @@ fn show_overlay(k: f32) {
             if !mb.0.is_null() {
                 let _ = SetWindowPos(mb, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
+            ilha::raise();
             let _ = DwmFlush();
             shell::devolve_alheias(&alheias);
             return;
@@ -423,6 +443,7 @@ fn show_overlay(k: f32) {
         if !mb.0.is_null() {
             let _ = SetWindowPos(mb, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
+        ilha::raise();
         let _ = DwmFlush(); // a camada aparece antes das janelas de verdade se mexerem
     }
     shell::devolve_alheias(&alheias);

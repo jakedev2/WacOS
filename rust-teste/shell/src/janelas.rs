@@ -140,6 +140,8 @@ const EXCLUDED_EXE: &[&str] = &[
     // InDesign e Illustrator (GitLab #13, 05/12/2026): com a DLL, as ferramentas da barra da esquerda não respondiam ao
     // clique (o mesmo quadro do Premiere e do SolidWorks)
     "indesign.exe", "illustrator.exe",
+    // Adobe Acrobat e Photoshop (issues #1572 e #1574): botões da barra sumiam no Acrobat e barra/ferramentas em branco no Photoshop
+    "acrobat.exe", "acrord32.exe", "photoshop.exe",
     // PeaZip (issue #281, Lazarus/LCL): fechava com a barra do Mac
     "peazip.exe", "pea.exe",
     // SolidWorks (issue #369): com a DLL, o painel de propriedades da esquerda não aparecia ao usar uma ferramenta
@@ -151,6 +153,10 @@ const EXCLUDED_EXE: &[&str] = &[
     // Outlook novo (WebView2, Discord 06/12/2026): com a DLL a interface saía errada e aparecia "Access denied." no meio
     // da lista de e-mails; só nele
     "olk.exe",
+    // Navicat (issue #1379): não abria com a barra do Mac injetada
+    "navicat.exe",
+    // KakaoTalk (Qt, issue #1622): a janela de Configurações fechava imediatamente com a barra do Mac injetada
+    "kakaotalkui.exe",
     // Foxit PDF Reader/Editor (Discord 06/12/2026): a caixa da busca (Ctrl+F) não fechava mais; fechava com o WacOS parado.
     // A janela principal desenha a própria barra (sem os botões do Mac de qualquer jeito)
     "foxitpdfreader.exe", "foxitreader.exe", "foxitpdfeditor.exe", "foxitphantompdf.exe",
@@ -864,6 +870,44 @@ fn own_copy(file: &str, prefix: &str) -> String {
     }
     copy
 }
+/// o SID (texto) do usuário deste processo, para o descritor do mapa do gancho
+fn sid_do_usuario() -> Option<String> {
+    use comum::windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    unsafe {
+        let mut tok = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).ok()?;
+        // TOKEN_USER tem um ponteiro: buffer alinhado, com lugar para o SID que vem depois da estrutura
+        let mut buf = [0usize; 256 / std::mem::size_of::<usize>()];
+        let mut got = 0u32;
+        let ok = GetTokenInformation(tok, TokenUser, Some(buf.as_mut_ptr() as *mut _), std::mem::size_of_val(&buf) as u32, &mut got).is_ok();
+        let _ = CloseHandle(tok);
+        if !ok {
+            return None;
+        }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_w = PWSTR::null();
+        if ConvertSidToStringSidW(user.User.Sid, &mut sid_w).is_err() || sid_w.is_null() {
+            return None;
+        }
+        let s_ = sid_w.to_string().ok();
+        let _ = LocalFree(HLOCAL(sid_w.0 as *mut _));
+        s_
+    }
+}
+/// chama `f` com os atributos de segurança do SDDL (nulo se o SDDL não converter: o descritor padrão)
+unsafe fn com_sddl<R>(sddl: &str, f: impl FnOnce(*const SECURITY_ATTRIBUTES) -> R) -> R {
+    use comum::windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+    let wide = wz(sddl);
+    let mut psd = PSECURITY_DESCRIPTOR::default();
+    if ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(wide.as_ptr()), SDDL_REVISION_1, &mut psd, None).is_ok() && !psd.0.is_null() {
+        let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: psd.0, bInheritHandle: false.into() };
+        let out = f(&sa);
+        let _ = LocalFree(HLOCAL(psd.0));
+        out
+    } else {
+        f(std::ptr::null())
+    }
+}
 fn put(dst: &mut [u16; 520], s_: &str) {
     let v: Vec<u16> = s_.encode_utf16().take(519).collect();
     dst[..v.len()].copy_from_slice(&v);
@@ -990,7 +1034,22 @@ pub fn start() {
         let gancho = carregadora(DLL_GANCHO);
         let gancho32 = if tem32 { carregadora(DLL_GANCHO32) } else { String::new() };
         if st.mapa_h.is_invalid() {
-            if let Ok(m) = CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, std::mem::size_of::<GanchoMapa>() as u32, w!("Local\\WacOSGanchoMapa1")) {
+            // a secção é partilhada por todos os apps enganchados. Sem um descritor próprio, ela nasce com a DACL padrão
+            // do token do Shell (controlo total para o utilizador) e SEM rótulo de integridade: qualquer processo do mesmo
+            // utilizador — até de integridade Baixa / AppContainer — podia abri-la para escrita e reescrever o caminho da
+            // DLL, e a carregadora dava-lhe LoadLibrary dentro dos outros apps. Aqui restringimos a escrita a SYSTEM e ao
+            // próprio utilizador, com DACL protegida (sem herança) e rótulo obrigatório Médio com "no-write-up" (nada abaixo
+            // de Médio escreve). O mesmo utilizador em integridade Média ainda alcança a secção — esse caso fecha-se na
+            // conferência de caminho da WacOSGancho.dll (gancho/src/lib.rs::carrega_valido), que é a defesa principal.
+            let sddl = match sid_do_usuario() {
+                Some(sid) => format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})S:(ML;;NW;;;ME)"),
+                None => "D:P(A;;GA;;;SY)(A;;GA;;;OW)S:(ML;;NW;;;ME)".to_string(),
+            };
+            let criada = com_sddl(&sddl, |sa| {
+                let attrs = if sa.is_null() { None } else { Some(sa) };
+                unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, attrs, PAGE_READWRITE, 0, std::mem::size_of::<GanchoMapa>() as u32, w!("Local\\WacOSGanchoMapa1")) }
+            });
+            if let Ok(m) = criada {
                 st.mapa_h = m;
                 st.mapa = MapViewOfFile(m, FILE_MAP_WRITE, 0, 0, std::mem::size_of::<GanchoMapa>()).Value as usize;
             }
@@ -1314,6 +1373,23 @@ pub fn sincronizar_zen() {
 #[cfg(test)]
 mod zen_tests {
     use super::*;
+
+    #[test]
+    fn navicat_esta_excluido_da_barra_do_mac() {
+        assert!(EXCLUDED_EXE.contains(&"navicat.exe"));
+    }
+
+    #[test]
+    fn kakaotalk_esta_excluido_da_barra_do_mac() {
+        assert!(EXCLUDED_EXE.contains(&"kakaotalkui.exe"));
+    }
+
+    #[test]
+    fn adobe_acrobat_e_photoshop_estao_excluidos_da_barra_do_mac() {
+        for exe in ["acrobat.exe", "acrord32.exe", "photoshop.exe"] {
+            assert!(EXCLUDED_EXE.contains(&exe), "{exe}");
+        }
+    }
 
     #[test]
     fn insere_atualiza_e_remove_preservando_conteudo_do_usuario() {

@@ -1162,17 +1162,36 @@ pub enum RightPane {
     Child,
     Preview,
 }
-pub fn col_right_pane() -> RightPane {
-    let k = single_selected();
-    if k < 0 {
+fn col_right_pane_for(drag: Drag, band_mods: u32, single: Option<&Entry>, col_preview: bool) -> RightPane {
+    if drag == Drag::Band && band_mods == 0 {
         return RightPane::None;
     }
-    if s().items[k as usize].dir {
-        RightPane::Child
-    } else if s().col_preview {
-        RightPane::Preview
-    } else {
-        RightPane::None
+    match single {
+        Some(e) if e.dir => RightPane::Child,
+        Some(_) if col_preview => RightPane::Preview,
+        _ => RightPane::None,
+    }
+}
+pub fn col_right_pane() -> RightPane {
+    let k = single_selected();
+    let single = (k >= 0).then(|| &s().items[k as usize]);
+    col_right_pane_for(s().drag, s().band_mods, single, s().col_preview)
+}
+#[cfg(test)]
+mod column_right_pane_tests {
+    use super::*;
+
+    #[test]
+    fn suppresses_right_pane_during_unmodified_band_drag() {
+        let dir = Entry { dir: true, ..Default::default() };
+        let file = Entry::default();
+        assert!(col_right_pane_for(Drag::Band, 0, Some(&dir), true) == RightPane::None);
+        assert!(col_right_pane_for(Drag::Band, 0, Some(&file), true) == RightPane::None);
+        assert!(col_right_pane_for(Drag::Band, 1, Some(&dir), true) == RightPane::Child);
+        assert!(col_right_pane_for(Drag::None, 0, Some(&dir), true) == RightPane::Child);
+        assert!(col_right_pane_for(Drag::None, 0, Some(&file), true) == RightPane::Preview);
+        assert!(col_right_pane_for(Drag::None, 0, Some(&file), false) == RightPane::None);
+        assert!(col_right_pane_for(Drag::None, 0, None, true) == RightPane::None);
     }
 }
 /// Rolagem horizontal automática para a coluna mais à direita ficar visível.

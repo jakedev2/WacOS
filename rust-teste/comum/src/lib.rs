@@ -16,6 +16,7 @@ pub mod associacoes; // os apps do WacOS em "Abrir com" e em Aplicativos padrão
 pub mod ajustes;
 pub mod ampliacao;
 pub mod barravideo;
+pub mod bitlocker;
 pub mod btaudio;
 pub mod campo;
 pub mod cantos_dwm; // raio dos cantos do DWM pelo WacOSCantos.exe (apps/cantos)
@@ -42,6 +43,7 @@ pub mod kit; // botão, interruptor, caixa, progresso e segmentos que todos os a
 pub mod idioma;
 pub mod impressao; // a folha Imprimir do Mac: impressoras, escolhas e o DC (sem o PrintDlgEx do Windows)
 pub mod leopard;
+pub mod lixeira;
 pub mod nomes;
 pub mod palavras; // atalhos de palavra-chave do Spotlight
 pub mod atalhos_proprios; // atalhos próprios de Ajustes > Teclado (opcional)

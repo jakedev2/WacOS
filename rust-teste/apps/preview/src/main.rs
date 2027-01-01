@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 use comum::app2d::{self, d2d, dw, message_box, pick_file, salvar_png, screen_to_client, wheel_delta};
@@ -145,6 +145,8 @@ struct InfoResult {
 }
 static FILA: OnceLock<(Mutex<Fila>, Condvar)> = OnceLock::new();
 static JANELA: AtomicIsize = AtomicIsize::new(0);
+/// Set once Windows.Data.Pdf is loaded; prevents LdrShutdownProcess from spinning during teardown (#1705).
+static PDF_LOADED: AtomicBool = AtomicBool::new(false);
 fn fila() -> &'static (Mutex<Fila>, Condvar) {
     FILA.get_or_init(|| (Mutex::new(Fila { gen: -1, ..Default::default() }), Condvar::new()))
 }
@@ -421,6 +423,7 @@ fn post_box<T>(m: u32, v: T) {
 }
 fn open_pdf(path: &str) -> Result<PdfDocument> {
     let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path))?.get()?;
+    PDF_LOADED.store(true, Ordering::Release);
     PdfDocument::LoadFromFileAsync(&file)?.get()
 }
 fn render_page(wic: &IWICImagingFactory, doc: &PdfDocument, page: i32, width: i32) -> Result<Option<(u32, u32, Vec<u8>)>> {
@@ -1148,6 +1151,22 @@ fn glyph(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, g: u16, r: RectF) {
     }
     unsafe { rt.DrawText(&[g], &a().tf_icon, &r, br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL) }
 }
+fn glyph_btn(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, id: i32, g: u16, r: RectF) {
+    if id == B_ROT {
+        // B_ROT rotates counter-clockwise (matching Ctrl+L and macOS Preview), whereas 0xE7AD / rotate.right points clockwise.
+        // Mirror horizontally around the button center so Segoe, SF Symbols, and the vector fallback all match (#1711).
+        let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+        unsafe {
+            let mut old = mat::ident();
+            rt.GetTransform(&mut old);
+            rt.SetTransform(&mat::mul(&mat::scale(-1.0, 1.0, cx, cy), &old));
+            glyph(rt, br, g, r);
+            rt.SetTransform(&old);
+        }
+        return;
+    }
+    glyph(rt, br, g, r);
+}
 fn c2(dark: bool, d: Cor, l: Cor) -> Cor {
     if dark {
         d
@@ -1413,7 +1432,7 @@ fn paint() {
                     draw_polyline(&rt, &br, &[pt(r.right - 17.0, cy - 1.5), pt(r.right - 14.0, cy + 1.5), pt(r.right - 11.0, cy - 1.5)], 1.3, false, None);
                     continue;
                 }
-                glyph(&rt, &br, g, r);
+                glyph_btn(&rt, &br, id, g, r);
             }
         } else {
             for i in (0..a().btns.len()).rev() {
@@ -1438,7 +1457,7 @@ fn paint() {
                 }
                 let off = (id == B_ROT && pdf) || empty;
                 br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, if off { 0.3 } else { 0.82 }), col(0.0, 0.0, 0.0, if off { 0.25 } else { 0.72 })));
-                glyph(&rt, &br, a().btns[i].glyph, r);
+                glyph_btn(&rt, &br, id, a().btns[i].glyph, r);
             }
         }
         br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, 0.92), col(0.0, 0.0, 0.0, 0.88)));
@@ -2551,6 +2570,15 @@ fn main() {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        // Windows.Data.Pdf teardown inside LdrShutdownProcess can leave a hidden thread spinning at 100% CPU (#1705).
+        // Matching shell/src/principal.rs, terminate directly once the message loop and close prompts have completed.
+        if PDF_LOADED.load(Ordering::Acquire) {
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            use comum::windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            let _ = TerminateProcess(GetCurrentProcess(), 0);
         }
     }
 }

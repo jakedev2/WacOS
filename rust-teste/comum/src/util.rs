@@ -723,6 +723,20 @@ pub fn system_color_27(color: u32, dark: bool) -> u32 {
     }
 }
 
+/// Extensões de texto/código suportadas pelo Quick Look (compartilhada entre Finder e Shell/Golden Gate).
+pub const QUICKLOOK_TEXT_EXTS: [&str; 38] = [
+    "txt", "md", "log", "json", "xml", "csv", "ini", "cfg", "yaml", "yml",
+    "cpp", "c", "h", "hpp", "cs", "py", "js", "ts", "tsx", "jsx",
+    "html", "htm", "css", "cmd", "bat", "ps1", "sh", "toml", "rs", "go",
+    "java", "kt", "lua", "sql", "gitignore", "reg", "srt", "inc",
+];
+
+/// Verifica se a extensão (com ou sem ponto inicial, sem diferenciar maiúsculas) é texto suportado no Quick Look.
+pub fn is_quicklook_text_ext(ext: &str) -> bool {
+    let e = ext.trim().trim_start_matches('.');
+    QUICKLOOK_TEXT_EXTS.iter().any(|&k| k.eq_ignore_ascii_case(e))
+}
+
 #[cfg(test)]
 mod golden_tokens_tests {
     use super::*;
@@ -765,5 +779,14 @@ mod golden_tokens_tests {
         }
         assert_eq!(system_color_27(0x123456, false), 0x123456);
         assert_eq!(system_color_27(0x123456, true), 0x123456);
+    }
+
+    #[test]
+    fn quicklook_text_ext_matches_shared_extensions() {
+        for ext in ["txt", ".RS", "tsx", ".inc", "gitignore", ".srt", "sql"] {
+            assert!(is_quicklook_text_ext(ext), "expected {ext} to be supported");
+        }
+        assert!(!is_quicklook_text_ext("png"));
+        assert!(!is_quicklook_text_ext(".exe"));
     }
 }

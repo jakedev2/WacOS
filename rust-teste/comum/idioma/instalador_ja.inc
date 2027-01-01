@@ -108,3 +108,6 @@
 { L"Escolher quais apps instalar|Choose which apps to install", L"インストールするアプリを選択" },
 { L"obrigatório|required", L"必須" },
 { L"Apps removidos antes podem ser reinstalados rodando o WacOSSetup de um pacote.|Previously removed apps can be reinstalled by running WacOSSetup from a release package.", L"以前に削除したアプリは、リリースパッケージの WacOSSetup を実行して再インストールできます。" },
+{ L"Não instalados: |Not installed: ", L"未インストール: " },
+{ L"O WacOS não reiniciou e não pôde ser encerrado completamente. Os arquivos anteriores não foram restaurados para evitar misturar versões. Cópias de segurança em:|WacOS did not restart and could not be closed completely. The previous files were not restored to avoid mixing builds. Backups are in:", L"WacOS が再起動せず、完全に終了できませんでした。バージョンが混在しないよう、以前のファイルは復元されていません。バックアップの場所:" },
+{ L"As barras de título não reiniciaram e o WacOS não pôde ser encerrado completamente. Os arquivos anteriores não foram restaurados para evitar misturar versões. Cópias de segurança em:|Title Bars did not restart and WacOS could not be closed completely. The previous files were not restored to avoid mixing builds. Backups are in:", L"タイトルバーが再起動せず、WacOS を完全に終了できませんでした。バージョンが混在しないよう、以前のファイルは復元されていません。バックアップの場所:" },

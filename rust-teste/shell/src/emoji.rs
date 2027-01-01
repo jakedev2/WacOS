@@ -22,6 +22,7 @@ use crate::{alertas, anim, apps, backdrop, liquid, log, shell, ui};
 
 const WM_EM_FRAME: u32 = WM_APP + 130;
 const T_CARET: usize = 1;
+const SOMBRA_MARGEM: f32 = 28.0;
 const T_FORA: usize = 2;
 const W: f32 = 352.0;
 const H: f32 = 404.0;
@@ -73,6 +74,8 @@ struct S {
     /// índices em EMOJIS do que a grade mostra agora
     vis: Vec<usize>,
     recentes: Vec<String>,
+    /// digitando o escolhido no app de antes: a frente sai do painel de propósito e ele não deve fechar
+    inserindo: bool,
 }
 static SS: Global<Option<S>> = Global::new(None);
 fn g() -> &'static mut S {
@@ -397,7 +400,7 @@ pub fn abrir() {
         }
         let _ = SetWindowPos(st.wnd, HWND_TOPMOST, x, y, wpx, hpx, SWP_NOACTIVATE);
         let _ = SetWindowPos(st.back, st.wnd, x, y, wpx, hpx, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        alertas::sombra(&mut st.shadow, st.back, x, y, wpx, hpx, k, raio());
+        alertas::sombra_params(&mut st.shadow, st.back, x, y, wpx, hpx, k, raio(), 10.0, 5.0, SOMBRA_MARGEM, 0.55);
         st.visivel = true;
         st.fechando_em = 0.0;
         st.open_at = anim::now();
@@ -435,8 +438,9 @@ fn some_ja() {
     }
     ui::frame_clock(st.wnd, WM_EM_FRAME, false);
 }
-/// digita o escolhido no app de antes (a frente volta para ele; as teclas vão numa thread)
-fn escolhe(i: usize, fica: bool) {
+/// digita o escolhido no app de antes (a frente volta para ele; as teclas vão numa thread). O painel continua aberto,
+/// como o painel de emojis do Windows, para pôr vários seguidos; Esc ou clicar fora fecha
+fn escolhe(i: usize) {
     let st = g();
     let e = &EMOJIS[i];
     let t = com_tom(e.0, e.3, st.tom);
@@ -445,15 +449,13 @@ fn escolhe(i: usize, fica: bool) {
     st.recentes.truncate(MAX_RECENTES);
     grava_recentes(&st.recentes);
     let alvo = st.alvo;
-    if !fica {
-        fechar();
+    if alvo.0.is_null() || !unsafe { IsWindow(alvo) }.as_bool() {
+        return;
     }
-    unsafe {
-        if !alvo.0.is_null() && IsWindow(alvo).as_bool() {
-            shell::traz_pra_frente(alvo);
-        }
-    }
+    st.inserindo = true;
+    shell::traz_pra_frente(alvo);
     let a = alvo.0 as isize;
+    let w_ = st.wnd.0 as isize;
     std::thread::spawn(move || {
         // espera a frente voltar para o app (o texto iria para o painel)
         for _ in 0..20 {
@@ -464,21 +466,21 @@ fn escolhe(i: usize, fica: bool) {
         }
         std::thread::sleep(std::time::Duration::from_millis(30));
         crate::substituir::digita_texto(&t);
-    });
-    if fica {
-        // Shift: o painel continua aberto e pega a frente de novo depois de digitar
-        let w_ = st.wnd.0 as isize;
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(180));
-            shell::na_interface(Box::new(move || {
+        // só depois de digitar o painel pega a frente de novo (antes disso o texto cairia nele)
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        shell::na_interface(Box::new(move || {
+            let st = g();
+            st.inserindo = false;
+            if st.visivel {
                 let h = HWND(w_ as *mut _);
-                if g().visivel {
-                    shell::traz_pra_frente(h);
-                    paint();
+                shell::traz_pra_frente(h);
+                unsafe {
+                    let _ = SetFocus(h);
                 }
-            }));
-        });
-    }
+                paint();
+            }
+        }));
+    });
 }
 fn escolhe_tom() {
     let st = g();
@@ -561,8 +563,8 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             } else if w_.0 == T_FORA {
                 let _ = KillTimer(h, T_FORA);
                 let fg = GetForegroundWindow();
-                if st.visivel && fg != h && !shell::nossa(fg) && !ctxmenu::is_open() {
-                    fechar(); // clicou em outro lugar, como o popover do Mac
+                if st.visivel && !st.inserindo && fg != h && fg != st.back && fg != st.shadow && !ctxmenu::is_open() {
+                    fechar(); // clicou em outro lugar (incluindo a mesa), como o popover do Mac
                 }
             }
             LRESULT(0)
@@ -590,7 +592,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
                 VK_RETURN => {
                     let k = if st.hover >= 0 { st.hover as usize } else { 0 };
                     if let Some(&i) = st.vis.get(st.rol * COLS + k) {
-                        escolhe(i, shift);
+                        escolhe(i);
                     }
                 }
                 VK_DOWN => rola(1),
@@ -650,7 +652,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             let c = hit_cel(x, y);
             if c >= 0 {
                 if let Some(&i) = st.vis.get(st.rol * COLS + c as usize) {
-                    escolhe(i, GetKeyState(VK_SHIFT.0 as i32) < 0);
+                    escolhe(i);
                 }
                 return LRESULT(0);
             }
@@ -682,7 +684,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
                 let _ = GetWindowRect(h, &mut r);
                 let _ = SetWindowPos(st.back, h, r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
                 if !st.shadow.0.is_null() {
-                    let m_ = (70.0 * sc()) as i32;
+                    let m_ = (SOMBRA_MARGEM * sc()) as i32;
                     let _ = SetWindowPos(st.shadow, st.back, r.left - m_, r.top - m_, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
                 }
             }

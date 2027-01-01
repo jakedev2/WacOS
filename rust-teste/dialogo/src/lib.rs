@@ -430,7 +430,8 @@ impl IModalWindow_Impl for $t {
                     }
                 };
                 let mut code = 1u32;
-                if espera_o_finder(processo) {
+                let terminou = espera_o_finder(processo);
+                if terminou {
                     let _ = GetExitCodeProcess(processo, &mut code);
                 } else if let Some(h) = janela_do_finder(ATIVO.load(Ordering::SeqCst)) {
                     let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -444,7 +445,12 @@ impl IModalWindow_Impl for $t {
                 }
                 let mut st = self.st.borrow_mut();
                 let tipo_antes = st.type_index;
-                if code == 0 {
+                // the result file is what counts: a picker that ends badly AFTER writing it (exit code of a crash)
+                // still chose that file; a cancel never writes it (Discord build-74, #1540)
+                if code != 0 && code != 1 {
+                    log(&format!("  o Finder terminou com 0x{code:08X}"));
+                }
+                if terminou {
                     if let Ok(t) = std::fs::read_to_string(&res) {
                         // o Finder grava com BOM (app2d::write_lines): com ele a 1ª linha virava "\u{feff}C:\..." e o
                         // programa não recebia o arquivo escolhido (teste ao vivo de 27/11/2026)

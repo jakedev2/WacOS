@@ -31,12 +31,15 @@ if (Get-Process WacOSShell -ErrorAction SilentlyContinue) {
 }
 if (Get-Process WacOSShell -ErrorAction SilentlyContinue) { Write-Host 'O Shell não fechou: feche com Ctrl+Alt+Shift+F12 e rode de novo.'; Read-Host 'Enter para sair'; exit }
 
+# a área de trabalho do Windows volta antes de qualquer saída abaixo (sem o Shell e sem o Explorador não sobra nada)
+if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
+
 # Só as barras de título (WacOSTitleBars, instalação sem o Shell): sai devolvendo as janelas ao Windows
 if (Get-Process WacOSTitleBars -ErrorAction SilentlyContinue) {
     $tb = Join-Path $dest 'bin\WacOSTitleBars.exe'
     if (Test-Path $tb) { Start-Process $tb -ArgumentList '--sair' -Wait }
     for ($i = 0; $i -lt 20 -and (Get-Process WacOSTitleBars -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 250 }
-    Get-Process WacOSTitleBars -ErrorAction SilentlyContinue | Stop-Process -Force
+    if (Get-Process WacOSTitleBars -ErrorAction SilentlyContinue) { Write-Host 'O WacOS Title Bars não fechou. Feche-o e rode de novo.'; Read-Host 'Enter para sair'; exit 1 }
 }
 
 # Janelas dos apps com a barra do Mac: o Shell manda cada uma voltar ao normal ao sair, mas com pouco tempo
@@ -46,10 +49,28 @@ if ($ajudante) {
     $sobrou = (Start-Process $ajudante -ArgumentList '--desfazer-janelas' -Wait -PassThru).ExitCode
     if ($sobrou -gt 0) { Write-Host "$sobrou janela(s) não responderam (app travado): voltam ao normal quando o app for fechado e aberto de novo." }
 }
-Get-Process WacOSFinder, WacOSSettings, WacOSActivityMonitor, WacOSTerminal, WacOSCalculator, WacOSNotes, WacOSScreenshot, WacOSWindow32Host,
-            WacOSPreview, WacOSReminders, WacOSCalendar, WacOSTextEdit, WacOSClock, WacOSWeather, WacOSContacts, WacOSPhotos,
-            WacOSTimeMachine, WacOSMusic, WacOSQuickTime, WacOSForceQuit -ErrorAction SilentlyContinue | Stop-Process -Force
-if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
+# os residentes (Finder e Captura escondidos, o hospedeiro de 32 bits) não têm janela nem trabalho para salvar
+Get-Process WacOSFinder, WacOSScreenshot, WacOSWindow32Host -ErrorAction SilentlyContinue | Stop-Process -Force
+$apps = 'WacOSSettings','WacOSActivityMonitor','WacOSTerminal','WacOSCalculator','WacOSNotes',
+        'WacOSPreview','WacOSReminders','WacOSCalendar','WacOSTextEdit','WacOSClock','WacOSWeather','WacOSContacts','WacOSPhotos',
+        'WacOSTimeMachine','WacOSMusic','WacOSQuickTime','WacOSForceQuit','WacOSMaps','WacOSAppStore','WacOSArchiveUtility','WacOSSafari','WacOSPhotoBooth'
+$abertos = @(Get-Process $apps -ErrorAction SilentlyContinue)
+if ($abertos) {
+    foreach ($p in $abertos) {
+        if (-not $p.HasExited) { [void]$p.CloseMainWindow() }
+    }
+    for ($i = 0; $i -lt 40 -and (Get-Process $apps -ErrorAction SilentlyContinue); $i++) {
+        Start-Sleep -Milliseconds 500
+    }
+    $restantes = @(Get-Process $apps -ErrorAction SilentlyContinue)
+    if ($restantes) {
+        $nomes = ($restantes.ProcessName | Sort-Object -Unique) -join ', '
+        Write-Host "Salve seu trabalho e feche estes apps antes de desinstalar: $nomes"
+        Read-Host 'Enter para sair'
+        exit 1
+    }
+}
+
 
 # barra do Windows nos outros monitores (o Shell desliga enquanto roda e devolve ao sair; se não devolveu, devolve aqui)
 $cfgAj = Join-Path $env:APPDATA 'Shell\ajustes.txt'

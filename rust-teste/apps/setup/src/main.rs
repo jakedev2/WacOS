@@ -641,6 +641,18 @@ fn selected_excluded_exes(mode: Mode, choose_apps: bool, apps: &[AppInfo]) -> Ve
         .map(|ap| format!("{}.exe", ap.exe).to_lowercase())
         .collect()
 }
+/// WacOS completo a partir da própria instalação (sem um pacote ao lado) não tem de onde copiar: os apps pedidos que não
+/// estão no disco. O Safari fica fora da release enquanto não está pronto, então a falta dele é normal.
+fn missing_apps(src: &str, dest: &str, mode: Mode, choose_apps: bool, apps: &[AppInfo]) -> Vec<&'static str> {
+    if mode != Mode::Full || !src.eq_ignore_ascii_case(dest) {
+        return Vec::new();
+    }
+    apps.iter()
+        .filter(|ap| (!choose_apps || ap.on || app_required(mode, ap.exe)) && ap.exe != "WacOSSafari")
+        .filter(|ap| !exists(&format!("{dest}\\bin\\{}.exe", ap.exe)))
+        .map(|ap| ap.name)
+        .collect()
+}
 fn is_excluded_bin_path(path: &str, excluded: &[String]) -> bool {
     if excluded.is_empty() {
         return false;
@@ -2149,6 +2161,22 @@ mod tests {
         assert!(!is_excluded_bin_path(r"C:\Users\u\AppData\Local\Programs\WacOS\icones\WacOSNotes.png", &excluded));
         assert!(!is_excluded_bin_path(r"C:\Users\u\AppData\Local\Programs\WacOS\bin\WacOSShell.exe", &excluded));
 
+        // o setup instalado não tem de onde copiar: o que falta aparece no fim, menos o Safari e o que foi desmarcado
+        let dir = std::env::temp_dir().join(format!("wacos-missing-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        for (exe, _) in APP_LIST.iter().filter(|(exe, _)| !matches!(*exe, "WacOSNotes" | "WacOSMaps" | "WacOSSafari")) {
+            std::fs::write(dir.join("bin").join(format!("{exe}.exe")), "x").unwrap();
+        }
+        let d = dir.to_string_lossy().into_owned();
+        let full = super::missing_apps(&d, &d, Mode::Full, false, &apps);
+        let chosen = super::missing_apps(&d, &d, Mode::Full, true, &apps);
+        let from_package = super::missing_apps(r"C:\package", &d, Mode::Full, false, &apps);
+        let only_apps = super::missing_apps(&d, &d, Mode::Apps, false, &apps);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(full, vec!["Notes", "Maps"]);
+        assert_eq!(chosen, vec!["Maps"]);
+        assert!(from_package.is_empty() && only_apps.is_empty());
+
         assert!(app_required(Mode::Full, "WacOSSettings"));
         assert!(!app_required(Mode::Apps, "WacOSSettings"));
         let apps_only = format_modo_txt(Mode::Apps, false, &apps);
@@ -2231,11 +2259,85 @@ fn relaunch_checked(exe: &str) -> bool {
     launch(exe, "");
     wait_running(leaf(exe).as_str(), 20000)
 }
+fn stop_with_fallback(
+    has_pids: bool,
+    mut request_close: impl FnMut(),
+    mut wait_gone: impl FnMut(u32) -> bool,
+    mut force_kill: impl FnMut(),
+) -> bool {
+    if !has_pids {
+        return true;
+    }
+    request_close();
+    if wait_gone(5000) {
+        return true;
+    }
+    // Force-terminate hung instances and watchdogs so rollback never runs over a half-alive shell.
+    force_kill();
+    wait_gone(3000)
+}
 fn stop_after_failed_relaunch(exe: &str) -> bool {
     let name = leaf(exe);
     let ids = pids(&name);
-    request_close_pids(&ids);
-    wait_gone(&name, 5000)
+    stop_with_fallback(
+        !ids.is_empty(),
+        || request_close_pids(&ids),
+        |ms| wait_gone(&name, ms),
+        || kill(&name),
+    )
+}
+
+#[cfg(test)]
+mod relaunch_stop_tests {
+    use super::stop_with_fallback;
+
+    #[test]
+    fn already_gone_skips_close_and_kill() {
+        let mut closed = false;
+        let mut killed = false;
+        let ok = stop_with_fallback(false, || closed = true, |_| true, || killed = true);
+        assert!(ok);
+        assert!(!closed);
+        assert!(!killed);
+    }
+
+    #[test]
+    fn graceful_close_does_not_force_kill() {
+        let mut closed = false;
+        let mut killed = false;
+        let ok = stop_with_fallback(true, || closed = true, |ms| ms == 5000, || killed = true);
+        assert!(ok);
+        assert!(closed);
+        assert!(!killed);
+    }
+
+    #[test]
+    fn hung_process_falls_back_to_force_kill() {
+        let mut closed = false;
+        let mut killed = false;
+        let mut checks = Vec::new();
+        let ok = stop_with_fallback(
+            true,
+            || closed = true,
+            |ms| {
+                checks.push(ms);
+                checks.len() == 2
+            },
+            || killed = true,
+        );
+        assert!(ok);
+        assert!(closed);
+        assert!(killed);
+        assert_eq!(checks, vec![5000, 3000]);
+    }
+
+    #[test]
+    fn unkillable_process_reports_failure() {
+        let mut killed = false;
+        let ok = stop_with_fallback(true, || {}, |_| false, || killed = true);
+        assert!(!ok);
+        assert!(killed);
+    }
 }
 fn apply_update(root: &str) -> bool {
     if !valid_extraction(root) {
@@ -2270,6 +2372,7 @@ fn apply_update(root: &str) -> bool {
         if let Err(dir) = backups.rollback() {
             fail(&format!("{} {dir}", t("A atualização falhou e alguns arquivos não puderam ser restaurados automaticamente. Cópias de segurança em:", "The update failed and some files could not be restored automatically. Backups are in:")));
         }
+        ensure_explorer();
         return false;
     }
     if !verify_update_files(&pairs) || version_of(&dest) != version_of(root) {
@@ -2277,12 +2380,18 @@ fn apply_update(root: &str) -> bool {
             Ok(()) => fail(&t("A conferência dos arquivos instalados falhou; os arquivos anteriores foram restaurados.", "Installed file verification failed; the previous files were restored.")),
             Err(dir) => fail(&format!("{} {dir}", t("A conferência falhou e nem todos os arquivos anteriores puderam ser restaurados. Cópias de segurança em:", "Verification failed and not all previous files could be restored. Backups are in:"))),
         }
+        ensure_explorer();
         return false;
     }
 
     let shell = format!("{dest}\\bin\\WacOSShell.exe");
     if restart_shell && !relaunch_checked(&shell) {
-        let _ = stop_after_failed_relaunch(&shell);
+        let stopped = stop_after_failed_relaunch(&shell);
+        ensure_explorer();
+        if !stopped {
+            fail(&format!("{} {}", t("O WacOS não reiniciou e não pôde ser encerrado completamente. Os arquivos anteriores não foram restaurados para evitar misturar versões. Cópias de segurança em:", "WacOS did not restart and could not be closed completely. The previous files were not restored to avoid mixing builds. Backups are in:"), backups.dir));
+            return false;
+        }
         match backups.rollback() {
             Ok(()) => fail(&t("O WacOS não reiniciou após a atualização; os arquivos anteriores foram restaurados.", "WacOS did not restart after the update; the previous files were restored.")),
             Err(dir) => fail(&format!("{} {dir}", t("O WacOS não reiniciou e nem todos os arquivos anteriores puderam ser restaurados. Cópias de segurança em:", "WacOS did not restart and not all previous files could be restored. Backups are in:"))),
@@ -2291,9 +2400,12 @@ fn apply_update(root: &str) -> bool {
     }
     let bars = format!("{dest}\\bin\\WacOSTitleBars.exe");
     if restart_bars && !relaunch_checked(&bars) {
-        let _ = stop_after_failed_relaunch(&bars);
-        if restart_shell {
-            let _ = stop_after_failed_relaunch(&shell);
+        let bars_stopped = stop_after_failed_relaunch(&bars);
+        let shell_stopped = !restart_shell || stop_after_failed_relaunch(&shell);
+        ensure_explorer();
+        if !bars_stopped || !shell_stopped {
+            fail(&format!("{} {}", t("As barras de título não reiniciaram e o WacOS não pôde ser encerrado completamente. Os arquivos anteriores não foram restaurados para evitar misturar versões. Cópias de segurança em:", "Title Bars did not restart and WacOS could not be closed completely. The previous files were not restored to avoid mixing builds. Backups are in:"), backups.dir));
+            return false;
         }
         match backups.rollback() {
             Ok(()) => fail(&t("As barras de título não reiniciaram após a atualização; os arquivos anteriores foram restaurados.", "Title Bars did not restart after the update; the previous files were restored.")),
@@ -2997,6 +3109,15 @@ fn paint() {
             let sh = text_h(&sub, r_ - l, 13.0);
             text(&sub, rf(l, yy, r_, yy + sh + 4.0), 13.0, fg2(), REG, false, CENTER, false);
             yy += sh + 16.0;
+            if ok && matches!(flow, Flow::Install | Flow::Modify) {
+                let missing = missing_apps(&p().src, &p().dest, mode, a().ch.choose_apps, &a().apps);
+                if !missing.is_empty() {
+                    let note = format!("{}{}\n{}", t("Não instalados: ", "Not installed: "), missing.join(", "), t("Apps removidos antes podem ser reinstalados rodando o WacOSSetup de um pacote.", "Previously removed apps can be reinstalled by running WacOSSetup from a release package."));
+                    let nh = text_h(&note, r_ - l, 13.0);
+                    text(&note, rf(l, yy, r_, yy + nh + 4.0), 13.0, fg(), REG, false, CENTER, false);
+                    yy += nh + 16.0;
+                }
+            }
             if ok && flow != Flow::Uninstall && mode != Mode::Apps {
                 // centrada pelo tamanho de verdade (caixa 16 + 10 de vão + o texto)
                 let lbl = if mode == Mode::Full { t("Abrir o WacOS agora", "Open WacOS now") } else { t("Ligar as barras de título agora", "Turn on the title bars now") };

@@ -142,9 +142,92 @@ pub mod rg {
     static ST_FORA: AtomicI32 = AtomicI32::new(0);
     static ST_COMPOSES: AtomicI32 = AtomicI32::new(0);
     static ST_REDRAWS: AtomicI32 = AtomicI32::new(0);
+    const FRAME_REFRESH: usize = 0;
+    const FRAME_CONTENT: usize = 1;
+    const FRAME_COMPOSE: usize = 2;
     static CAP_DIRTY: AtomicBool = AtomicBool::new(false);
+    static REFRESH_DIRTY: AtomicBool = AtomicBool::new(false);
     static ALL_DIRTY: AtomicBool = AtomicBool::new(true);
     static FRAME_DIRTY: AtomicBool = AtomicBool::new(false);
+    fn frame_kind_flags(w: usize) -> (bool, bool, bool) {
+        match w {
+            FRAME_CONTENT => (true, false, false),
+            FRAME_COMPOSE => (false, false, true),
+            _ => (false, true, false),
+        }
+    }
+    fn is_ignored_overlay_exstyle(ex: u32) -> bool {
+        ex & WS_EX_TRANSPARENT.0 != 0 || (ex & WS_EX_LAYERED.0 != 0 && ex & WS_EX_NOACTIVATE.0 != 0)
+    }
+    fn location_change_needs_refresh(in_caps: bool, rect_changed: bool, visible: bool, iconic: bool, cloaked: bool, ex: u32, r: Option<RECT>, mon: &RECT) -> bool {
+        if in_caps {
+            return rect_changed;
+        }
+        if !visible || iconic || cloaked || is_ignored_overlay_exstyle(ex) {
+            return false;
+        }
+        match r {
+            Some(r) => r.right - r.left >= 2 && r.bottom - r.top >= 2 && inter(&r, mon).is_some(),
+            None => true,
+        }
+    }
+    fn should_compose_poll(cap_dirty: bool, menu_open: bool, so_papel: bool, frame_dirty: bool, passou_ms: f64, lim_ms: f64) -> (bool, bool) {
+        let mut go = cap_dirty || menu_open;
+        let quadro_de_janela = !go && !so_papel;
+        if !go && frame_dirty && passou_ms >= lim_ms {
+            go = true;
+        }
+        (go, quadro_de_janela)
+    }
+    #[cfg(test)]
+    mod poll_tests {
+        use super::*;
+
+        #[test]
+        fn overlay_exstyle_matches_refresh_filter() {
+            assert!(is_ignored_overlay_exstyle(WS_EX_TRANSPARENT.0));
+            assert!(is_ignored_overlay_exstyle(WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0));
+            assert!(!is_ignored_overlay_exstyle(WS_EX_LAYERED.0));
+            assert!(!is_ignored_overlay_exstyle(WS_EX_NOACTIVATE.0));
+            assert!(!is_ignored_overlay_exstyle(0));
+        }
+
+        #[test]
+        fn location_change_skips_unchanged_and_irrelevant_windows() {
+            let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1200 };
+            let on_mon = RECT { left: 100, top: 100, right: 900, bottom: 700 };
+            let off_mon = RECT { left: 2000, top: 0, right: 2800, bottom: 600 };
+            let tiny = RECT { left: 10, top: 10, right: 11, bottom: 50 };
+
+            assert!(!location_change_needs_refresh(true, false, true, false, false, 0, None, &mon));
+            assert!(location_change_needs_refresh(true, true, true, false, false, 0, None, &mon));
+
+            assert!(!location_change_needs_refresh(false, true, false, false, false, 0, Some(on_mon), &mon));
+            assert!(!location_change_needs_refresh(false, true, true, true, false, 0, Some(on_mon), &mon));
+            assert!(!location_change_needs_refresh(false, true, true, false, true, 0, Some(on_mon), &mon));
+            assert!(!location_change_needs_refresh(false, true, true, false, false, WS_EX_TRANSPARENT.0, Some(on_mon), &mon));
+            assert!(!location_change_needs_refresh(false, true, true, false, false, WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0, Some(on_mon), &mon));
+            assert!(!location_change_needs_refresh(false, true, true, false, false, 0, Some(off_mon), &mon));
+            assert!(!location_change_needs_refresh(false, true, true, false, false, 0, Some(tiny), &mon));
+            assert!(location_change_needs_refresh(false, true, true, false, false, 0, None, &mon));
+            assert!(location_change_needs_refresh(false, true, true, false, false, 0, Some(on_mon), &mon));
+        }
+
+        #[test]
+        fn frame_kind_keeps_refresh_separate_from_cap_dirty() {
+            assert_eq!(frame_kind_flags(FRAME_CONTENT), (true, false, false));
+            assert_eq!(frame_kind_flags(FRAME_REFRESH), (false, true, false));
+            assert_eq!(frame_kind_flags(FRAME_COMPOSE), (false, false, true));
+        }
+
+        #[test]
+        fn compose_poll_respects_throttle_when_only_refresh_ran() {
+            assert_eq!(should_compose_poll(false, false, false, false, 200.0, 99.0), (false, true));
+            assert_eq!(should_compose_poll(false, false, false, true, 20.0, 99.0), (false, true));
+            assert_eq!(should_compose_poll(false, false, false, true, 99.0, 99.0), (true, true));
+            assert_eq!(should_compose_poll(true, false, false, false, 0.0, 99.0), (true, false));
+        }
+    }
     /// a tela principal (px): esquerda, cima (para as regiões sujas, na thread da captura)
     static MON: Mutex<RECT> = Mutex::new(RECT { left: 0, top: 0, right: 0, bottom: 0 });
     /// áreas das peças de vidro (coordenadas da tela principal), copiadas para a thread da captura: um quadro novo cuja
@@ -379,7 +462,8 @@ pub mod rg {
     /// Somente o papel de parede mudou (troca de área virtual ou revelação circular): remonta os recortes sem reenumerar janelas
     pub fn papel_trocou() {
         ALL_DIRTY.store(true, Ordering::SeqCst);
-        post_frame(0);
+        CAP_DIRTY.store(true, Ordering::SeqCst);
+        post_frame(FRAME_COMPOSE);
     }
     /// backdrop::restart (issue #140): as recusas guardadas saem junto, senão o vidro desistia de novo em 3 s
     pub fn reiniciar() {
@@ -560,6 +644,16 @@ pub mod rg {
     static ATRASO_N: AtomicU64 = AtomicU64::new(0);
     static ATRASO_MAX_US: AtomicU64 = AtomicU64::new(0);
     fn post_frame(w: usize) {
+        let (frame, refresh, cap) = frame_kind_flags(w);
+        if frame {
+            FRAME_DIRTY.store(true, Ordering::SeqCst);
+        }
+        if refresh {
+            REFRESH_DIRTY.store(true, Ordering::SeqCst);
+        }
+        if cap {
+            CAP_DIRTY.store(true, Ordering::SeqCst);
+        }
         let _ = QUADRO_EM.compare_exchange(0, crate::anim::now().to_bits(), Ordering::SeqCst, Ordering::Relaxed);
         let mw = MSG_WND.load(Ordering::Relaxed);
         if mw != 0 && !POSTED.swap(true, Ordering::SeqCst) {
@@ -620,15 +714,10 @@ pub mod rg {
         if m == WM_RG_FRAME {
             // quadro novo, ou janela apareceu/sumiu/mudou de ordem: monta o fundo já (até 60 por segundo)
             POSTED.store(false, Ordering::SeqCst);
-            if w.0 == 1 {
-                FRAME_DIRTY.store(true, Ordering::SeqCst);
-            } else {
-                CAP_DIRTY.store(true, Ordering::SeqCst);
-            }
             static LAST: Global<f64> = Global::new(0.0);
             // só o papel de parede animado mudando: 30 por segundo
-            let so_papel = w.0 == 1 && !CAP_DIRTY.load(Ordering::SeqCst) && !ST_NON_DESK.load(Ordering::SeqCst);
-            if w.0 == 1 && !so_papel {
+            let so_papel = w.0 == FRAME_CONTENT && !CAP_DIRTY.load(Ordering::SeqCst) && !REFRESH_DIRTY.load(Ordering::SeqCst) && !ST_NON_DESK.load(Ordering::SeqCst);
+            if w.0 == FRAME_CONTENT && !so_papel {
                 PEDIDOS.fetch_add(1, Ordering::Relaxed);
             }
             // issue #490: na bateria, até 30 montagens por segundo
@@ -637,7 +726,8 @@ pub mod rg {
                 *LAST.get() = crate::anim::now();
                 POLL_SO_PAPEL.store(so_papel, Ordering::SeqCst);
                 ST_NON_DESK.store(false, Ordering::SeqCst);
-                poll(w.0 != 1);
+                let refresh = REFRESH_DIRTY.swap(false, Ordering::SeqCst);
+                poll(refresh);
             } else {
                 SetTimer(h, T_RG + 1, if so_papel { papel_gap() as u32 } else { passo_ms() }, None); // cedo demais: monta no próximo tique
             }
@@ -645,11 +735,12 @@ pub mod rg {
         }
         if m == WM_TIMER && w.0 == T_RG + 1 {
             let _ = KillTimer(h, T_RG + 1);
-            let so = !CAP_DIRTY.load(Ordering::SeqCst) && !ST_NON_DESK.load(Ordering::SeqCst);
+            let refresh = REFRESH_DIRTY.swap(false, Ordering::SeqCst);
+            let so = !CAP_DIRTY.load(Ordering::SeqCst) && !refresh && !ST_NON_DESK.load(Ordering::SeqCst);
             POLL_SO_PAPEL.store(so, Ordering::SeqCst);
             ST_NON_DESK.store(false, Ordering::SeqCst);
-            poll(false);
-            let cap = CAP_DIRTY.load(Ordering::SeqCst);
+            poll(refresh);
+            let cap = CAP_DIRTY.load(Ordering::SeqCst) || REFRESH_DIRTY.load(Ordering::SeqCst);
             if FRAME_DIRTY.load(Ordering::SeqCst) || cap {
                 let lento = so && !cap;
                 // ritmo sob carga: o poll já marcou este temporizador para quando a próxima montagem puder sair
@@ -1365,7 +1456,7 @@ pub mod rg {
                 }
                 // camadas transparentes por cima de tudo (sombras de janelas, o overlay da NVIDIA): não são conteúdo
                 let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
-                if ex & WS_EX_TRANSPARENT.0 != 0 || (ex & WS_EX_LAYERED.0 != 0 && ex & WS_EX_NOACTIVATE.0 != 0) {
+                if is_ignored_overlay_exstyle(ex) {
                     return TRUE;
                 }
                 let r = bounds(h);
@@ -1669,7 +1760,6 @@ pub mod rg {
     }
     fn compose(mut menu: Option<&mut MenuFrame>) {
         conferir_tela();
-        MONTAGEM.fetch_add(1, Ordering::SeqCst);
         let r = rg();
         let (Some(target), Some(util)) = (r.target.clone(), r.util.clone()) else { return };
         let areas = glass_areas(menu.as_deref());
@@ -1700,6 +1790,7 @@ pub mod rg {
                 return;
             }
         }
+        MONTAGEM.fetch_add(1, Ordering::SeqCst);
         let caps = r.caps.clone();
         let locks: Vec<_> = caps.iter().map(|c| c.m.lock().unwrap()).collect(); // os quadros não são trocados até o fim
         papel_atual();
@@ -1841,7 +1932,26 @@ pub mod rg {
             CAP_DIRTY.store(true, Ordering::SeqCst);
             ALL_DIRTY.store(true, Ordering::SeqCst);
         }
-        post_frame(0);
+        if ev == EVENT_OBJECT_LOCATIONCHANGE {
+            let mon = rg().mon;
+            if let Some(c) = rg().caps.iter().find(|c| c.h == h.0 as isize) {
+                let rect_changed = c.rect.try_lock().map(|prev| win_rect(h) != *prev).unwrap_or(true);
+                if !location_change_needs_refresh(true, rect_changed, true, false, false, 0, None, &mon) {
+                    return;
+                }
+            } else {
+                let visible = IsWindowVisible(h).as_bool();
+                let iconic = IsIconic(h).as_bool();
+                let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+                if !location_change_needs_refresh(false, true, visible, iconic, false, ex, None, &mon) {
+                    return;
+                }
+                if !location_change_needs_refresh(false, true, visible, iconic, cloaked(h), ex, Some(bounds(h)), &mon) {
+                    return;
+                }
+            }
+        }
+        post_frame(FRAME_REFRESH);
     }
 
     /// Diagnóstico (mensagem ShellVidroFoto): o fundo montado em bin\vidro-fundo.bmp, cada janela em bin\vidro-N.bmp
@@ -1957,6 +2067,11 @@ pub mod rg {
         let area = offset(area_usada(e), -r.mon.left, -r.mon.top);
         let rects: Vec<RECT> = r.w_caps.iter().map(|(_, w)| *w).collect();
         le_widgets(false, &area, &rects) && le_widgets(e_widget(&class_of(e.hwnd)), &area, &rects)
+    }
+    /// is the drawing of a piece up to date with the widgets? `desenhado`: the `sobre_gen` it was drawn with (0 = without
+    /// them). A widget can change with nothing else to compose, so the count of compositions alone does not tell
+    fn widgets_em_dia(quer: bool, desenhado: u64, agora: u64) -> bool {
+        desenhado == if quer { agora } else { 0 }
     }
     /// the widget windows on the screen, from top to bottom, and the windows of other apps above the lowest of them
     fn acha_widgets() -> (Vec<isize>, Vec<isize>) {
@@ -2200,6 +2315,15 @@ pub mod rg {
         const fn r(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
             RECT { left, top, right, bottom }
         }
+        /// a panel opened again over a widget that changed meanwhile is drawn again, and one away from them is not
+        #[test]
+        fn a_changed_widget_makes_the_drawing_old() {
+            assert!(widgets_em_dia(true, 7, 7));
+            assert!(!widgets_em_dia(true, 6, 7));
+            assert!(!widgets_em_dia(true, 0, 7)); // drawn before it came over the widget
+            assert!(widgets_em_dia(false, 0, 7));
+            assert!(!widgets_em_dia(false, 7, 7)); // it left the widget
+        }
         /// a widget never reads the copy it is in (it would see itself behind its own glass, more saturated each time)
         #[test]
         fn a_widget_never_sees_itself() {
@@ -2237,7 +2361,11 @@ pub mod rg {
             crate::jogo::gancho_posicao(on_win_change, WINEVENT_OUTOFCONTEXT | shell::sem_proprio()); // sai no modo jogo
         }
         if r.busy {
-            CAP_DIRTY.store(true, Ordering::SeqCst); // chamada de dentro dela mesma: o temporizador pega depois
+            if refresh {
+                REFRESH_DIRTY.store(true, Ordering::SeqCst);
+            } else {
+                CAP_DIRTY.store(true, Ordering::SeqCst);
+            }
             return;
         }
         r.busy = true;
@@ -2267,20 +2395,17 @@ pub mod rg {
             CAP_DIRTY.store(true, Ordering::SeqCst);
             ALL_DIRTY.store(true, Ordering::SeqCst);
         }
-        let mut go = CAP_DIRTY.swap(false, Ordering::SeqCst) || menu.is_some();
-        let so_papel = !go && POLL_SO_PAPEL.load(Ordering::SeqCst);
-        let quadro_de_janela = !go && !so_papel;
+        let cap_dirty = CAP_DIRTY.swap(false, Ordering::SeqCst);
+        let so_papel = !cap_dirty && menu.is_none() && POLL_SO_PAPEL.load(Ordering::SeqCst);
         let limitado = !so_papel && LIMITADO.load(Ordering::Relaxed);
         let lim = if so_papel { papel_gap() - 1.0 } else if limitado { LIM_GAP - 1.0 } else { 15.0 };
-        if !go && FRAME_DIRTY.load(Ordering::SeqCst) {
-            let passou = crate::anim::now() - r.last_frame_compose;
-            if passou >= lim {
-                go = true;
-            } else if limitado {
-                // ritmo sob carga: o último quadro não fica para trás quando a janela parar de mudar
-                unsafe {
-                    SetTimer(r.msg_wnd, T_RG + 1, (lim - passou).max(1.0) as u32, None);
-                }
+        let frame_dirty = FRAME_DIRTY.load(Ordering::SeqCst);
+        let passou = crate::anim::now() - r.last_frame_compose;
+        let (go, quadro_de_janela) = should_compose_poll(cap_dirty, menu.is_some(), so_papel, frame_dirty, passou, lim);
+        if !go && frame_dirty && limitado {
+            // ritmo sob carga: o último quadro não fica para trás quando a janela parar de mudar
+            unsafe {
+                SetTimer(r.msg_wnd, T_RG + 1, (lim - passou).max(1.0) as u32, None);
             }
         }
         if go {
@@ -2298,7 +2423,7 @@ pub mod rg {
                 let wr = offset(area_usada(e), -mon.left, -mon.top);
                 // over a widget: the widget changed, came or went (the widgets themselves only follow the usual screen,
                 // or each drawing of a widget would ask for the next one)
-                let widget_mudou = if quer_sobre(e) { e.sobre_gen != r.sobre_gen } else { e.sobre_gen != 0 };
+                let widget_mudou = !widgets_em_dia(quer_sobre(e), e.sobre_gen, r.sobre_gen);
                 if widget_mudou || dirty.iter().any(|a| inter(&wr, a).is_some()) {
                     r.busy = false; // redraw pode pedir uma montagem nova: aqui não
                     r.busy = true;
@@ -2519,6 +2644,7 @@ pub mod rg {
             } else {
                 let _ = KillTimer(r.msg_wnd, T_RG);
                 let _ = KillTimer(r.msg_wnd, T_RG + 1);
+                REFRESH_DIRTY.store(false, Ordering::SeqCst);
                 stop_caps();
             }
         }
@@ -2904,7 +3030,7 @@ pub mod rg {
     /// a mesma peça pedida de novo (painel animando opacidade ou escala pela Composição): o desenho só muda se a
     /// janela andou ou o fundo foi montado de novo; antes refazia a peça inteira (camadas, ruído) a cada quadro
     pub(super) fn redraw_se_mudou(e: &mut Entry) {
-        if e.rg_gen != 0 && e.rg_gen == MONTAGEM.load(Ordering::SeqCst) && e.surf.is_some() {
+        if e.rg_gen != 0 && e.rg_gen == MONTAGEM.load(Ordering::SeqCst) && e.surf.is_some() && widgets_em_dia(quer_sobre(e), e.sobre_gen, rg().sobre_gen) {
             let wr = win_rect(e.hwnd);
             let l = e.last_rect;
             if wr.left == l.left && wr.top == l.top && wr.right == l.right && wr.bottom == l.bottom {
@@ -2985,7 +3111,7 @@ pub mod rg {
     }
     /// uma peça comum (px da janela) como o vidro do rust-glass: THICK nos painéis (lado menor de 100 pt ou mais),
     /// REGULAR nos controles e barras; o claro/escuro do tema. None = as animações líquidas estão desligadas
-    fn vidro_automatico(r: RectF, radius: f32, px: f32) -> Option<Piece> {
+    fn vidro_automatico(r: RectF, radius: f32, px: f32, sem_aro: bool) -> Option<Piece> {
         if !comum::liquido::ligado() || !liquid() || STYLE.get().system1 || STYLE.get().leopard || comum::liquido_gpu::falhou() {
             return None;
         }
@@ -2994,7 +3120,11 @@ pub mod rg {
         if d.right - d.left < 4.0 || d.bottom - d.top < 4.0 {
             return None;
         }
-        let m = if (d.right - d.left).min(d.bottom - d.top) >= 100.0 { comum::liquido::Material::THICK } else { comum::liquido::Material::REGULAR };
+        let mut m = if (d.right - d.left).min(d.bottom - d.top) >= 100.0 { comum::liquido::Material::THICK } else { comum::liquido::Material::REGULAR };
+        if sem_aro {
+            // backdrop::sem_aro (a barra de menus): nada de aro, linha escura, luz na beirada nem brilho por dentro da borda
+            (m.rim, m.rim_base, m.dark_edge, m.light_spill, m.inner_glow) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        }
         let v = comum::liquido::Vidro::new(d, comum::liquido::Corner::Radius(radius / k), m).darkness(ui::dark() as u32 as f32);
         Some(Piece { r, radius, camadas: vec![Camada::Vidro(v, 0)], ..Default::default() })
     }
@@ -3064,7 +3194,9 @@ pub mod rg {
         }
     }
     unsafe fn draw_piece_and_lentes(dc: &ID2D1DeviceContext, e: &Entry, q: Pose, cromatico: i32) {
+        gpu::SEM_ARO.store(e.sem_aro, Ordering::Relaxed);
         draw_piece(dc, q.ox, q.oy, q.wx, q.wy, e.w * q.s, e.h * q.s, e.radius * q.s, q.px, e.tint_in, false, 0.0, 0.0);
+        gpu::SEM_ARO.store(false, Ordering::Relaxed);
         draw_lentes(dc, e, q, cromatico);
     }
     /// as lentes dos ícones de vidro (Dock, Transparente/Tingido) por cima do vidro da janela
@@ -3190,7 +3322,7 @@ pub mod rg {
             } else if e.pieces.is_empty() {
                 // "Animações líquidas": todo vidro do Shell (painéis da barra, alertas, Quick Look, Prateleira...) vira o
                 // vidro do rust-glass; se o shader não der, o de sempre
-                let auto = vidro_automatico(rf(0.0, 0.0, e.w, e.h), e.radius, px);
+                let auto = vidro_automatico(rf(0.0, 0.0, e.w, e.h), e.radius, px, e.sem_aro);
                 if !(auto.is_some() && draw_camadas(&dc, auto.as_ref().unwrap(), q.ox, q.oy, q.wx, q.wy, q.px, win)) {
                     draw_piece_and_lentes(&dc, e, q, cromatico);
                 } else if !e.lentes.is_empty() {
@@ -3214,7 +3346,7 @@ pub mod rg {
                         _ => p0,
                     };
                     if p.camadas.is_empty() && !p.goo {
-                        if let Some(a) = vidro_automatico(p.r, p.radius, px) {
+                        if let Some(a) = vidro_automatico(p.r, p.radius, px, false) {
                             if draw_camadas(&dc, &a, q.ox, q.oy, q.wx, q.wy, q.px, win) {
                                 continue;
                             }
@@ -3270,7 +3402,22 @@ pub mod rg {
         let w = win_rect(h);
         let m = rg().mon;
         let (cx, cy) = ((w.left + w.right) / 2, (w.top + w.bottom) / 2);
-        m.right <= m.left || (cx >= m.left && cx < m.right && cy >= m.top && cy < m.bottom)
+        let centro_na_tela = unsafe { !MonitorFromPoint(POINT { x: cx, y: cy }, MONITOR_DEFAULTTONULL).is_invalid() };
+        no_monitor_de(w, m, centro_na_tela)
+    }
+    /// Discord (build-74): "o fundo do Dock fica branco no primeiro e no último quadro". O Dock que desliza para fora
+    /// da borda de baixo tem o centro abaixo da tela no começo e no fim da animação: contava como "outro monitor" e a
+    /// peça trocava para o fosco com a tinta clara só nesses quadros. Com o centro fora de todos os monitores vale o
+    /// monitor da montagem se a janela ainda encosta nele (o caso dos dois monitores, #538, continua pelo centro)
+    pub(super) fn no_monitor_de(w: RECT, m: RECT, centro_na_tela: bool) -> bool {
+        if m.right <= m.left {
+            return true;
+        }
+        let (cx, cy) = ((w.left + w.right) / 2, (w.top + w.bottom) / 2);
+        if cx >= m.left && cx < m.right && cy >= m.top && cy < m.bottom {
+            return true;
+        }
+        !centro_na_tela && w.left < m.right && w.right > m.left && w.top < m.bottom && w.bottom > m.top
     }
     /// a peça mudou de monitor desde a última escolha do material (vidro real no da montagem, fosco nos outros)
     pub(super) fn trocou_monitor(e: &Entry) -> bool {
@@ -3321,7 +3468,10 @@ pub mod rg {
         // saindo do vidro real (Tahoe -> Sequoia com o Shell aberto): volta ao vidro normal
         e.ws_glass_cache.clear();
         if e.real {
-            let b = if liquid() && e.base_brush.is_some() { e.base_brush.clone() } else { e.host_brush.clone() };
+            // sem o Liquid Glass: o fundo do Sequoia (fundo_sequoia), não o HostBackdropBrush puro. Com a transparência
+            // do Windows desligada ou a Economia de energia, o puro é preto: o Dock do Sequoia ficava preto depois de
+            // trocar do Tahoe, e a opacidade do vidro só deixava ver mais do preto (Discord, build-74)
+            let b = if liquid() && e.base_brush.is_some() { e.base_brush.clone() } else { e.host_brush.as_ref().map(fundo_sequoia) };
             if let Some(b) = b {
                 let _ = e.blur.SetBrush(&b);
             }
@@ -3387,6 +3537,22 @@ pub mod rg {
             assert!((content_l.saturation - 1.50).abs() < 1e-6);
             assert!((content_d.saturation - 1.50).abs() < 1e-6);
             assert!(content_l.scale > content_d.scale);
+        }
+
+        #[test]
+        fn dock_saindo_pela_borda_continua_no_monitor_da_montagem() {
+            let m = RECT { left: 0, top: 0, right: 1600, bottom: 900 };
+            // o Dock quase escondido: o centro abaixo da tela, o alto ainda nela
+            let dock = RECT { left: 300, top: 860, right: 1300, bottom: 1030 };
+            assert!(no_monitor_de(dock, m, false));
+            // o mesmo lugar com outro monitor embaixo (centro nele): fosco, como no #538
+            assert!(!no_monitor_de(dock, m, true));
+            // centro dentro: sempre
+            assert!(no_monitor_de(RECT { left: 300, top: 700, right: 1300, bottom: 870 }, m, true));
+            // inteiro fora e sem monitor no centro: não
+            assert!(!no_monitor_de(RECT { left: 300, top: 950, right: 1300, bottom: 1100 }, m, false));
+            // sem a montagem: vale
+            assert!(no_monitor_de(dock, RECT::default(), true));
         }
 
         #[test]

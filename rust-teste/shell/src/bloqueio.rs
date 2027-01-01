@@ -1,7 +1,7 @@
 //! O Windows faz o bloqueio real. A interface do Shell permanece disponível para prévia.
 #![allow(dead_code)]
 
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 use comum::windows::core::*;
 use comum::windows::Foundation::IAsyncOperation;
@@ -101,25 +101,86 @@ fn phase() -> i32 {
 }
 /// Bloqueio real pelo Windows.
 static LOCK_FAILED: AtomicBool = AtomicBool::new(false);
+static SESSION_LOCKED: AtomicBool = AtomicBool::new(false);
+static LAST_LOCK_OK_MS: AtomicU64 = AtomicU64::new(0);
+static LOCK_ALERT_OPEN: AtomicBool = AtomicBool::new(false);
+const POWER_LOCK_COOLDOWN_MS: u64 = 5_000;
 /// o último pedido de bloqueio falhou?
 pub fn lock_failed() -> bool {
     LOCK_FAILED.load(Ordering::SeqCst)
 }
+fn session_is_locked() -> bool {
+    if SESSION_LOCKED.load(Ordering::SeqCst) {
+        return true;
+    }
+    unsafe {
+        let mut buf = PWSTR::null();
+        let mut bytes = 0u32;
+        let ok = WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionInfoEx, &mut buf, &mut bytes).is_ok();
+        let locked = if ok && !buf.0.is_null() {
+            let is_locked = if bytes as usize >= std::mem::size_of::<WTSINFOEXW>() {
+                let info = &*(buf.0 as *const WTSINFOEXW);
+                info.Level == 1 && info.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32
+            } else {
+                false
+            };
+            WTSFreeMemory(buf.0 as *mut _);
+            is_locked
+        } else {
+            false
+        };
+        locked
+    }
+}
+fn should_lock_on_power(ao_apagar: bool, session_locked: bool, last_lock_ok_ms: u64, now_ms: u64) -> bool {
+    ao_apagar && !session_locked && (last_lock_ok_ms == 0 || now_ms.wrapping_sub(last_lock_ok_ms) >= POWER_LOCK_COOLDOWN_MS)
+}
+fn should_show_lock_error_box(from_power_event: bool, session_locked: bool, alert_open: bool) -> bool {
+    !from_power_event && !session_locked && !alert_open
+}
 /// Bloqueio real pelo Windows; se ele recusar, desconecta a sessão (tela de login). Se nada travar, avisa.
 fn lock_windows() {
+    lock_windows_impl(false);
+}
+fn lock_windows_impl(from_power_event: bool) {
     LOCK_FAILED.store(false, Ordering::SeqCst);
+    if session_is_locked() {
+        return;
+    }
     unsafe {
-        let Err(e) = LockWorkStation() else { return };
+        let Err(e) = LockWorkStation() else {
+            LAST_LOCK_OK_MS.store(GetTickCount64().max(1), Ordering::SeqCst);
+            return;
+        };
         log!("bloqueio: LockWorkStation falhou ({e})");
-        let Err(e) = WTSDisconnectSession(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, false) else { return };
+        if session_is_locked() {
+            log!("bloqueio: sessão já estava bloqueada");
+            return;
+        }
+        let Err(e) = WTSDisconnectSession(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, false) else {
+            LAST_LOCK_OK_MS.store(GetTickCount64().max(1), Ordering::SeqCst);
+            return;
+        };
         log!("bloqueio: WTSDisconnectSession também falhou ({e}): a tela NÃO foi bloqueada");
     }
     LOCK_FAILED.store(true, Ordering::SeqCst);
-    std::thread::spawn(|| unsafe {
-        let text = wz(&tr("O Windows não deixou bloquear a tela. Este computador continua desbloqueado."));
-        let title = wz(&tr("A tela não foi bloqueada"));
-        MessageBoxW(None, pc(&text), pc(&title), MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
-    });
+    if should_show_lock_error_box(from_power_event, session_is_locked(), false)
+        && LOCK_ALERT_OPEN.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    {
+        std::thread::spawn(|| unsafe {
+            let text = wz(&tr("O Windows não deixou bloquear a tela. Este computador continua desbloqueado."));
+            let title = wz(&tr("A tela não foi bloqueada"));
+            MessageBoxW(None, pc(&text), pc(&title), MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
+            LOCK_ALERT_OPEN.store(false, Ordering::SeqCst);
+        });
+    }
+}
+fn lock_from_power() {
+    if !s().preview {
+        lock_windows_impl(true);
+    } else {
+        lock();
+    }
 }
 fn enabled() -> bool {
     shell::setting("bloqueio", "1") != "0"
@@ -1424,22 +1485,29 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
     }
     match m {
         WM_WTSSESSION_CHANGE => {
-            if w_.0 as u32 == WTS_SESSION_UNLOCK && (phase() == LOCKED || phase() == LOCKING) {
-                unlock("Windows desbloqueado (PIN/senha do Windows)");
+            if w_.0 as u32 == WTS_SESSION_LOCK {
+                SESSION_LOCKED.store(true, Ordering::SeqCst);
+            } else if w_.0 as u32 == WTS_SESSION_UNLOCK {
+                SESSION_LOCKED.store(false, Ordering::SeqCst);
+                LAST_LOCK_OK_MS.store(0, Ordering::SeqCst);
+                if phase() == LOCKED || phase() == LOCKING {
+                    unlock("Windows desbloqueado (PIN/senha do Windows)");
+                }
             }
             LRESULT(0)
         }
         WM_POWERBROADCAST => {
             let ao_apagar = shell::setting("bloqueio_ao_apagar", "1") == "1" && enabled() && phase() == HIDDEN;
+            let can_lock = should_lock_on_power(ao_apagar, session_is_locked(), LAST_LOCK_OK_MS.load(Ordering::SeqCst), GetTickCount64());
             if w_.0 as u32 == PBT_POWERSETTINGCHANGE {
                 let ps = l.0 as *const POWERBROADCAST_SETTING;
-                if !ps.is_null() && (*ps).PowerSetting == GUID_CONSOLE_DISPLAY_STATE && (*ps).DataLength >= 4 && *((*ps).Data.as_ptr() as *const u32) == 0 && ao_apagar {
+                if !ps.is_null() && (*ps).PowerSetting == GUID_CONSOLE_DISPLAY_STATE && (*ps).DataLength >= 4 && *((*ps).Data.as_ptr() as *const u32) == 0 && can_lock {
                     log!("bloqueio: tela apagou");
-                    lock();
+                    lock_from_power();
                 }
-            } else if w_.0 as u32 == PBT_APMSUSPEND && ao_apagar {
+            } else if w_.0 as u32 == PBT_APMSUSPEND && can_lock {
                 log!("bloqueio: suspendendo");
-                lock();
+                lock_from_power();
             }
             LRESULT(1)
         }
@@ -1740,5 +1808,22 @@ mod tests {
         assert!((clamp_clock_scale("40") - 0.7).abs() < 1e-4);
         assert!((clamp_clock_scale("180") - 1.4).abs() < 1e-4);
         assert!((clamp_clock_scale("115") - 1.15).abs() < 1e-4);
+    }
+
+    #[test]
+    fn power_lock_skips_when_already_locked_or_within_cooldown() {
+        assert!(!should_lock_on_power(false, false, 0, 10_000));
+        assert!(!should_lock_on_power(true, true, 0, 10_000));
+        assert!(should_lock_on_power(true, false, 0, 10_000));
+        assert!(!should_lock_on_power(true, false, 10_000, 14_999));
+        assert!(should_lock_on_power(true, false, 10_000, 15_000));
+    }
+
+    #[test]
+    fn lock_error_dialog_suppressed_for_power_events_and_locked_sessions() {
+        assert!(should_show_lock_error_box(false, false, false));
+        assert!(!should_show_lock_error_box(true, false, false));
+        assert!(!should_show_lock_error_box(false, true, false));
+        assert!(!should_show_lock_error_box(false, false, true));
     }
 }

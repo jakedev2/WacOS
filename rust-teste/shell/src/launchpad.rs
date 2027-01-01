@@ -208,6 +208,7 @@ static LISTA: Mutex<Lista> = Mutex::new(Lista { ready: false, pending: None });
 static SCANNING: AtomicBool = AtomicBool::new(false);
 static SCAN_AGAIN: AtomicBool = AtomicBool::new(false);
 static SEM_REAPROVEITAR: AtomicBool = AtomicBool::new(false);
+static ICONS_WANTED: AtomicBool = AtomicBool::new(false);
 static SCANNED_AT: AtomicU64 = AtomicU64::new(0);
 static WND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
@@ -340,11 +341,19 @@ fn split_bar(t: &str) -> Vec<String> {
 fn hidden(name: &str) -> bool {
     split_bar(&shell::setting("launchpad_ocultos", "")).iter().any(|n| n == name)
 }
+/// #1422: distinguir o Terminal do Windows antes de eliminar duplicatas pelo nome nos dois lançadores.
+pub(crate) fn nome_apps_folder(name: String, parsing: &str) -> String {
+    if parsing.eq_ignore_ascii_case("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App") {
+        "Windows Terminal".into()
+    } else {
+        name
+    }
+}
 /// Ferramentas do próprio Windows na lista de apps (System32, SysWOW64, Windows; Microsoft.Windows.*; pacotes do
 /// editor cw5n1h2txyewy e os atalhos gerados das Ferramentas do Windows). Os apps comuns da Microsoft ficam.
 pub fn app_do_sistema(name: &str, parsing: &str) -> bool {
     let p = parsing.to_lowercase();
-    if p.contains("wacos") {
+    if p.contains("wacos") || p.ends_with(r"\windowspowershell\v1.0\powershell.exe") {
         return false;
     }
     for pre in ["{1ac14e77-02e7-4e5d-b744-2eb1ae5198b7}", "{d65231b0-b2f1-4857-a4ce-a8e7c6ea7d27}", "{f38bf404-1d43-42f2-9305-67de0b28fc23}", "c:\\windows\\"] {
@@ -368,6 +377,29 @@ pub fn app_do_sistema(name: &str, parsing: &str) -> bool {
         "hyper-v manager", "gerenciador do hyper-v", "task manager", "gerenciador de tarefas", "windows memory diagnostic", "diagnóstico de memória do windows",
     ];
     W.contains(&n.as_str())
+}
+
+#[cfg(test)]
+mod terminais {
+    use super::*;
+
+    #[test]
+    fn powershell_visivel_sem_expor_outras_ferramentas() {
+        for dir in [r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}", r"{D65231B0-B2F1-4857-A4CE-A8E7C6EA7D27}", r"C:\Windows\System32"] {
+            assert!(!app_do_sistema("Windows PowerShell", &format!(r"{dir}\WindowsPowerShell\v1.0\powershell.exe")));
+            assert!(app_do_sistema("Windows PowerShell ISE", &format!(r"{dir}\WindowsPowerShell\v1.0\PowerShell_ISE.exe")));
+            assert!(app_do_sistema("Task Manager", &format!(r"{dir}\taskmgr.exe")));
+        }
+    }
+
+    #[test]
+    fn nomes_distintos_para_os_dois_terminais() {
+        let id = "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App";
+        let nome = nome_apps_folder("Terminal".into(), id);
+        assert_eq!(nome, "Windows Terminal");
+        assert!(!app_do_sistema(&nome, id));
+        assert_eq!(nome_apps_folder("Terminal".into(), "WacOSTerminal.exe"), "Terminal");
+    }
 }
 /// tirado do painel pelo usuário ou do sistema (launchpad_sem_sistema)
 pub fn escondido(name: &str, parsing: &str) -> bool {
@@ -428,7 +460,8 @@ fn loader() {
                 while en.Next(&mut it, None).is_ok() {
                     let Some(item) = it[0].take() else { break };
                     let (Ok(name), Ok(parse)) = (item.GetDisplayName(SIGDN_NORMALDISPLAY), item.GetDisplayName(SIGDN_PARENTRELATIVEPARSING)) else { continue };
-                    let a = LApp { name: from_w(name.as_wide()), parsing: from_w(parse.as_wide()), ..Default::default() };
+                    let parsing = from_w(parse.as_wide());
+                    let a = LApp { name: nome_apps_folder(from_w(name.as_wide()), &parsing), parsing, ..Default::default() };
                     CoTaskMemFree(Some(name.0 as *const _));
                     CoTaskMemFree(Some(parse.0 as *const _));
                     if !skip(&a.name, &a.parsing) {
@@ -525,8 +558,12 @@ fn loader() {
         l.ready
     };
     let foto = s().foto.is_some();
+    let load_icons = foto || !usa_spotlight() || ICONS_WANTED.load(Ordering::Relaxed);
+    if load_icons {
+        ICONS_WANTED.store(true, Ordering::Relaxed);
+    }
     for a in found.iter_mut() {
-        if !a.px.is_empty() || (foto && escondido(&a.name, &a.parsing)) {
+        if !load_icons || !a.px.is_empty() || (foto && escondido(&a.name, &a.parsing)) {
             continue;
         }
         a.icon_exe = if a.proprio { exe_de(&a.parsing) } else { apps::apps_folder_icon_exe(&a.parsing) };
@@ -3510,6 +3547,9 @@ pub fn toggle() {
     if st.open && !st.closing {
         close();
         return;
+    }
+    if !ICONS_WANTED.swap(true, Ordering::Relaxed) {
+        scan();
     }
     let r = ui::cursor_monitor_rect();
     unsafe {

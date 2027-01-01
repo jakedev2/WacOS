@@ -445,6 +445,48 @@ fn iniciar_motor() {
     }
 }
 
+thread_local! {
+    /// pedidos de janela nova esperando a aba que vai recebê-los: (aba de origem, pedido, adiamento)
+    static JANELAS_PEDIDAS: std::cell::RefCell<Vec<(u32, ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2Deferral)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// já com a aba nova escolhida: id da aba nova -> (pedido, adiamento)
+    static JANELAS_DA_ABA: std::cell::RefCell<Vec<(u32, ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2Deferral)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+fn pedido_de(origem: u32) -> Option<(ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2Deferral)> {
+    JANELAS_PEDIDAS.with(|m| {
+        let mut m = m.borrow_mut();
+        let i = m.iter().position(|(o, _, _)| *o == origem)?;
+        let (_, a_, d) = m.remove(i);
+        Some((a_, d))
+    })
+}
+/// o pedido de janela nova da aba `origem` vai para a aba nova `nova` (o motor dela é entregue ao criar)
+pub fn janela_para_aba(origem: u32, nova: u32) {
+    if let Some((a_, d)) = pedido_de(origem) {
+        JANELAS_DA_ABA.with(|m| m.borrow_mut().push((nova, a_, d)));
+    }
+}
+/// o pedido de janela nova da aba `origem` não vira aba ligada (container, web app, aba fechando): só libera
+pub fn soltar_janela(origem: u32) {
+    if let Some((_, d)) = pedido_de(origem) {
+        unsafe {
+            let _ = d.Complete();
+        }
+    }
+}
+/// a aba nova não chegou a ter motor (fechou antes): libera o pedido
+pub fn soltar_janela_da_aba(id: u32) {
+    let p = JANELAS_DA_ABA.with(|m| {
+        let mut m = m.borrow_mut();
+        let i = m.iter().position(|(n, _, _)| *n == id)?;
+        Some(m.remove(i))
+    });
+    if let Some((_, _, d)) = p {
+        unsafe {
+            let _ = d.Complete();
+        }
+    }
+}
+
 /// cria o controlador da aba (assíncrono). Janela privada: InPrivate; perfil: um ProfileName próprio.
 pub fn criar(id: u32) {
     let Some(env) = a().env.clone() else { return };
@@ -495,6 +537,7 @@ fn configurar(id: u32, ctl: ICoreWebView2Controller) {
     // a aba fechou (ou o Grupo de Abas trocou) enquanto o motor criava: fecha o controlador, senão a página ficava
     // viva e escondida (carregando, tocando som)
     if a().aba(id).is_none() {
+        soltar_janela_da_aba(id);
         fechar(&ctl);
         return;
     }
@@ -679,6 +722,12 @@ fn configurar(id: u32, ctl: ICoreWebView2Controller) {
                     if a().ajustes.bloquear_popups && !pediu.as_bool() {
                         postar(Ev::PopupBloqueado(u));
                     } else {
+                        // a janela nova fica ligada à página que a abriu (SetNewWindow, quando o motor da aba nova
+                        // estiver pronto): anúncios e logins abrem uma janela em branco e só depois mandam ela para o
+                        // endereço; abrindo só a URL inicial, a aba ficava em about:blank para sempre
+                        if let Ok(adiar) = args.GetDeferral() {
+                            JANELAS_PEDIDAS.with(|m| m.borrow_mut().push((id, args.clone(), adiar)));
+                        }
                         postar(Ev::NovaJanela(u, id));
                     }
                 }
@@ -926,7 +975,18 @@ fn configurar(id: u32, ctl: ICoreWebView2Controller) {
         return;
     };
     crate::medir("controlador criado");
-    if let Some(u) = pend {
+    // aberta por window.open: o motor desta aba é a janela nova da página de origem (ela navega sozinha)
+    let pedido = JANELAS_DA_ABA.with(|m| {
+        let mut m = m.borrow_mut();
+        let i = m.iter().position(|(n, _, _)| *n == id)?;
+        Some(m.remove(i))
+    });
+    let ligada = pedido.is_some_and(|(_, args, d)| unsafe {
+        let ok = args.SetNewWindow(&wv).is_ok();
+        let _ = d.Complete();
+        ok
+    });
+    if let (Some(u), false) = (pend, ligada) {
         navegar_wv(&wv, &u);
     }
     // o perfil do motor existe: as extensões (as da fila e a lista)

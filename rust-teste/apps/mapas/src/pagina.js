@@ -44,8 +44,10 @@
     backdrop-filter: blur(14px) saturate(190%) brightness(1.04) !important; -webkit-backdrop-filter: blur(14px) saturate(190%) brightness(1.04) !important;
     box-shadow: var(--w-liq-sombra) !important; }
   /* os botões do mapa viram cápsulas de vidro (tipo + localização, zoom) e a bússola, um círculo */
-  .mw-controls-container, .mw-zoom-controls { border-radius: 18px !important; overflow: hidden !important; }
-  .mw-controls-container > button, .mw-zoom-controls > button { background: transparent !important; backdrop-filter: none !important; -webkit-backdrop-filter: none !important; color: var(--w-fg) !important; }
+  /* sem overflow: hidden: o menu do tipo de mapa e o aviso da localização moram dentro da cápsula e abrem fora dela;
+     cortado, o menu sumia e do contorno azul do foco sobrava só uma barra entre os botões */
+  .mw-controls-container, .mw-zoom-controls { border-radius: 18px !important; }
+  .mw-controls-container > button, .mw-zoom-controls > button { border-radius: 18px !important; background: transparent !important; backdrop-filter: none !important; -webkit-backdrop-filter: none !important; color: var(--w-fg) !important; }
   .mw-controls-container > button .sc-symbol, .mw-zoom-controls > button .sc-symbol { background-color: var(--w-fg) !important; }
   .mw-compass { border-radius: 50% !important; }
   html.wacos-golden { --w-gap: 0px; --w-card-gap: 8px; }

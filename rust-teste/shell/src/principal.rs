@@ -82,6 +82,7 @@ static WM_SHELLHOOK: AtomicU32 = AtomicU32::new(0);
 static ALT_TAB: AtomicBool = AtomicBool::new(false);
 /// o Alt+Tab deste aperto do Alt ficou com o seletor do Windows
 static ALT_TAB_WIN: AtomicBool = AtomicBool::new(false);
+static ALT_TAB_RAW_AT: AtomicU32 = AtomicU32::new(0);
 static KB_HOOK: AtomicIsize = AtomicIsize::new(0);
 static MAC_KEYS: AtomicBool = AtomicBool::new(true);
 static WIN_H_VOZ: AtomicBool = AtomicBool::new(false);
@@ -406,7 +407,63 @@ struct Kb {
     /// pedido de 02/12/2026: o Win desceu e o Windows ainda não o viu (o Shell segura a tecla; só a repassa se vier uma
     /// combinação do Windows). Sem o Win descendo no Windows, não há Iniciar para abrir no soltar
     win_segurado: bool,
+    /// o I deste Win: 1 = o 1º Win+I (o nosso Ajustes), 2 = solto depois dele, 3 = o 2º Win+I foi para o Windows
+    ajustes_i: u8,
 }
+/// issue #1395: no modo "Só Dock e barra de menus" o gancho deixa as combinações do Windows passarem, mas o
+/// Win+Espaço continua sendo o Spotlight (é o atalho padrão mostrado nos Ajustes). O Win desce para o Windows
+/// (o Iniciar sozinho continua dele), o Espaço é engolido e, no soltar do Win, a tecla muda vai antes do Win
+/// injetado para o Windows não ver um toque sozinho no Iniciar.
+#[derive(Default)]
+struct DockSpot {
+    win_down: bool,
+    win_vk: u32,
+    used: bool,
+    space_held: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DockSpotPasso {
+    Passa,
+    Dispara,
+    Engole,
+    SoltaWin(u32),
+}
+impl DockSpot {
+    fn tecla(&mut self, vk: u32, down: bool, alt: bool, ctrl: bool, shift: bool) -> DockSpotPasso {
+        if vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32 {
+            if down {
+                if !self.win_down {
+                    *self = DockSpot { win_down: true, win_vk: vk, ..Default::default() };
+                }
+                return DockSpotPasso::Passa;
+            }
+            if self.win_down {
+                self.win_down = false;
+                if self.used {
+                    self.used = false;
+                    return DockSpotPasso::SoltaWin(self.win_vk);
+                }
+            }
+            return DockSpotPasso::Passa;
+        }
+        if vk == VK_SPACE.0 as u32 {
+            if down && self.win_down && !alt && !ctrl && !shift {
+                if !self.space_held {
+                    self.space_held = true;
+                    self.used = true;
+                    return DockSpotPasso::Dispara;
+                }
+                return DockSpotPasso::Engole;
+            }
+            if !down && self.space_held {
+                self.space_held = false;
+                return DockSpotPasso::Engole;
+            }
+        }
+        DockSpotPasso::Passa
+    }
+}
+static DOCK_SPOT: Global<DockSpot> = Global::new(DockSpot { win_down: false, win_vk: 0, used: false, space_held: false });
 static KB: Global<Option<Kb>> = Global::new(None);
 static REINICIO_PENDENTE: AtomicBool = AtomicBool::new(false);
 fn kb() -> &'static mut Kb {
@@ -438,6 +495,20 @@ fn le_atalho_spot() -> i32 {
         "alt" => 1,
         "ctrl" => 2,
         _ => 0,
+    }
+}
+#[derive(Debug, PartialEq, Eq)]
+enum PassoWinI {
+    Fica(u8),
+    /// o 2º Win+I do mesmo Win, que vai ao Windows: o Configurações dele é pedido do usuário
+    ConfiguracoesDoWindows,
+}
+fn passo_win_i(estado: u8, down: bool, win_combo: bool, modificador: bool) -> PassoWinI {
+    match (estado, down) {
+        (0, true) if !win_combo => PassoWinI::Fica(1),
+        (1, false) => PassoWinI::Fica(2),
+        (2, true) if !modificador => PassoWinI::ConfiguracoesDoWindows,
+        _ => PassoWinI::Fica(estado),
     }
 }
 /// issue #350: o Win+U só é nosso com "Abrir o Ajustes do WacOS no lugar das Configurações do Windows" ligado
@@ -551,13 +622,44 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         ALT_TAB.store(false, Ordering::Relaxed);
         return next();
     }
+    let full = FULL_HOOK.load(Ordering::Relaxed);
+    // issue #1395: no modo "Só Dock e barra de menus" o gancho deixa o Windows tratar as combinações dele, mas o
+    // Win+Espaço do Spotlight continua nosso (o Ajustes mostra Win+Espaço como o atalho padrão também nesse modo).
+    if !ours
+        && !full
+        && !TECLA_F13.load(Ordering::Relaxed)
+        && shell::so_dock()
+        && SPOT_ATALHO.load(Ordering::Relaxed) == 0
+        && !crate::teclas::trocada("spotlight")
+    {
+        let st = DOCK_SPOT.get();
+        let tecla_win = |v: u32| v == VK_LWIN.0 as u32 || v == VK_RWIN.0 as u32;
+        if st.win_down && !tecla_win(vk) && !down_now(VK_LWIN) && !down_now(VK_RWIN) {
+            st.win_down = false; // o soltar do Win não chegou (UAC, Ctrl+Alt+Del)
+            st.used = false;
+        }
+        let alt = k.flags.0 & LLKHF_ALTDOWN.0 != 0 || down_now(VK_MENU);
+        match st.tecla(vk, down, alt, down_now(VK_CONTROL), down_now(VK_SHIFT)) {
+            DockSpotPasso::Dispara => {
+                post(WM_APP_SPOTLIGHT, 0, 0);
+                return LRESULT(1);
+            }
+            DockSpotPasso::Engole => return LRESULT(1),
+            DockSpotPasso::SoltaWin(w) => {
+                inject(0xE8, false);
+                inject(0xE8, true);
+                inject(w, true);
+                return LRESULT(1);
+            }
+            DockSpotPasso::Passa => {}
+        }
+    }
     // Substituições de Texto (text_replacement=1): o separador que fecha um atalho é engolido e volta depois do texto
     if crate::substituir::ligado() && crate::substituir::tecla(k, vk, down, st.win_down) {
         return LRESULT(1);
     }
     // a tecla Windows deixada para o Windows (tecla_windows_launchpad=0) não leva junto o Alt+Tab do Mac (o seletor do
     // Windows aparecia e parecia o WacOS falhando)
-    let full = FULL_HOOK.load(Ordering::Relaxed);
     if ours || (!full && !ALT_TAB_SEMPRE.load(Ordering::Relaxed)) {
         return next();
     }
@@ -830,6 +932,17 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         }
         eat(st);
         return LRESULT(1);
+    }
+    if st.win_down && vk == 'I' as u32 && !crate::teclas::trocada("ajustes") {
+        // Discord, build 74: o I apertado de novo com o mesmo Win segue para o Windows e abre o Configurações de verdade,
+        // mas o "Ajustes no lugar do Configurações" o fechava logo (abria e sumia). Esse 2º Win+I é de propósito: fica
+        match passo_win_i(st.ajustes_i, down, st.win_combo, shift || ctrl || alt) {
+            PassoWinI::Fica(n) => st.ajustes_i = n,
+            PassoWinI::ConfiguracoesDoWindows => {
+                st.ajustes_i = 3;
+                crate::configuracoes::permitir();
+            }
+        }
     }
     if st.win_down && down && !st.win_combo && vk == 'I' as u32 && !crate::teclas::trocada("ajustes") {
         eat(st);
@@ -1195,6 +1308,21 @@ unsafe fn conserta_nvidia(top: HWND) {
     }
     let _ = EnumChildWindows(top, Some(filho), LPARAM(0));
 }
+fn e_alt_tab_windows(alt_tab_win: bool, alt_down: bool, alt_tab_raw_at: u32, now: u32) -> bool {
+    alt_tab_win || alt_down || (alt_tab_raw_at != 0 && now.wrapping_sub(alt_tab_raw_at) < 1500)
+}
+#[cfg(test)]
+#[test]
+fn e_alt_tab_windows_reconhece_flag_alt_e_raw_input() {
+    assert!(e_alt_tab_windows(true, false, 0, 100));
+    assert!(e_alt_tab_windows(false, true, 0, 100));
+    assert!(e_alt_tab_windows(false, false, 100, 1599));
+    assert!(!e_alt_tab_windows(false, false, 100, 1600));
+    assert!(!e_alt_tab_windows(false, false, 0, 100));
+    // tick wraparound
+    assert!(e_alt_tab_windows(false, false, u32::MAX - 500, 200));
+    assert!(!e_alt_tab_windows(false, false, u32::MAX - 500, 1500));
+}
 unsafe extern "system" fn iniciar_evento(_: HWINEVENTHOOK, _ev: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
     if obj != 0 || h.0.is_null() {
         return;
@@ -1220,7 +1348,7 @@ unsafe extern "system" fn iniciar_evento(_: HWINEVENTHOOK, _ev: u32, h: HWND, ob
     // Visão de Tarefas do Windows (Win+Tab / gesto de 3 dedos para cima): XamlExplorerHostIslandWindow em tela inteira.
     // Fecha ela imediatamente e abre o Mission Control do WacOS (evita sobreposição e engasgo do fundo)
     // O Alt+Tab do Windows usa a mesma janela: com ele em uso (voltando para um jogo) não é a Visão de Tarefas
-    if shell::class_name(h) == "XamlExplorerHostIslandWindow" && !crate::jogo::na_frente() && !ALT_TAB_WIN.load(Ordering::Relaxed) && !visao_pedida(VISAO_DO_WINDOWS_AT.load(Ordering::Relaxed), GetTickCount()) {
+    if shell::class_name(h) == "XamlExplorerHostIslandWindow" && !crate::jogo::na_frente() && !e_alt_tab_windows(ALT_TAB_WIN.load(Ordering::Relaxed), down_now(VK_MENU), ALT_TAB_RAW_AT.load(Ordering::Relaxed), GetTickCount()) && !visao_pedida(VISAO_DO_WINDOWS_AT.load(Ordering::Relaxed), GetTickCount()) {
         let mut wr = RECT::default();
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         if GetWindowRect(h, &mut wr).is_ok()
@@ -1293,9 +1421,22 @@ unsafe fn trata_tecla_crua(vkey: u16, solta: bool, dispositivo_real: bool, t: u3
             WIN_SOZINHO.store(false, Ordering::Relaxed);
         }
     }
+    if solta && (vkey == VK_LMENU.0 || vkey == VK_RMENU.0 || vkey == VK_MENU.0) {
+        ALT_TAB_WIN.store(false, Ordering::Relaxed);
+    }
     // teclas falsas (0xFF) e as nossas injetadas (a tecla muda 0xE8) não contam
     if solta || vkey == 0xFF || vkey == 0xE8 || !dispositivo_real {
         return;
+    }
+    let alt_tab = vkey == VK_TAB.0 && GetAsyncKeyState(VK_MENU.0 as i32) < 0;
+    let agora = GetTickCount();
+    if alt_tab {
+        ALT_TAB_RAW_AT.store(agora.max(1), Ordering::Relaxed);
+        // só com o seletor do Mac desligado o Alt+Tab é do Windows: marcar sempre mandava o 2º Tab (Alt ainda segurado)
+        // para o seletor do Windows em vez do nosso
+        if !SELETOR_MAC.load(Ordering::Relaxed) && !ALT_TAB.load(Ordering::Relaxed) {
+            ALT_TAB_WIN.store(true, Ordering::Relaxed);
+        }
     }
     let visto = GANCHO_VISTO.load(Ordering::Relaxed);
     // o gancho roda antes do Raw Input desta mesma tecla (o Windows só segue com a tecla depois dos ganchos): visto há
@@ -1312,8 +1453,6 @@ unsafe fn trata_tecla_crua(vkey: u16, solta: bool, dispositivo_real: bool, t: u3
     static VISTO_NA_1A: AtomicU32 = AtomicU32::new(0);
     static ULT_LOG: AtomicU32 = AtomicU32::new(0);
     static ULT_POS: AtomicU32 = AtomicU32::new(0);
-    let alt_tab = vkey == VK_TAB.0 && GetAsyncKeyState(VK_MENU.0 as i32) < 0;
-    let agora = GetTickCount();
     let elevada = frente_elevada();
     if let Err(codigo) = elevada {
         if alt_tab && agora.wrapping_sub(ULT_LOG.load(Ordering::Relaxed)) > 10000 {
@@ -1340,7 +1479,8 @@ unsafe fn trata_tecla_crua(vkey: u16, solta: bool, dispositivo_real: bool, t: u3
     // Launchpad/Spotlight; quem só aperta o Win nunca chegava às 8 teclas: um Win perdido já repõe (a cada 10 s no máximo)
     let win = vkey == VK_LWIN.0 || vkey == VK_RWIN.0;
     let morto = (f >= 8 && t.wrapping_sub(FALTA_DESDE.load(Ordering::Relaxed)) >= 2000 && agora.wrapping_sub(ULT_POS.load(Ordering::Relaxed)) > 30000)
-        || (win && agora.wrapping_sub(ULT_POS.load(Ordering::Relaxed)) > 10000);
+        || (win && agora.wrapping_sub(ULT_POS.load(Ordering::Relaxed)) > 10000)
+        || (alt_tab && SELETOR_MAC.load(Ordering::Relaxed) && agora.wrapping_sub(ULT_POS.load(Ordering::Relaxed)) > 10000);
     if morto {
         ULT_POS.store(agora, Ordering::Relaxed);
         FALTAS.store(0, Ordering::Relaxed);
@@ -1677,20 +1817,47 @@ unsafe extern "system" fn on_barra_windows(_: HWINEVENTHOOK, _: u32, h: HWND, ob
         v.push(h.0 as isize);
     }
 }
+// #1380: o Explorer decide a ordem da barra em relação à janela em tela cheia.
+// Só devolva a visibilidade, sem ativar, levantar ou redimensionar a barra.
+fn mostrar_barra_flags(pid: u32, nosso: u32, classe: &str) -> Option<SET_WINDOW_POS_FLAGS> {
+    if pid == 0 || pid == nosso || !matches!(classe, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        return None;
+    }
+    Some(SWP_SHOWWINDOW | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS)
+}
+
+unsafe fn mostrar_barra_windows(h: HWND) {
+    // O Explorer pode ter reiniciado e o antigo HWND agora ser de outro app.
+    let mut pid = 0;
+    GetWindowThreadProcessId(h, Some(&mut pid));
+    if let Some(flags) = mostrar_barra_flags(pid, GetCurrentProcessId(), &shell::class_name(h)) {
+        if SetWindowPos(h, None, 0, 0, 0, 0, flags).is_err() {
+            let _ = ShowWindowAsync(h, SW_SHOWNA);
+        }
+    }
+}
+
+#[test]
+fn devolver_barra_sem_mudar_ordem_ou_foco() {
+    for classe in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+        let flags = mostrar_barra_flags(1, 2, classe).unwrap();
+        assert!(flags.contains(SWP_SHOWWINDOW | SWP_NOZORDER | SWP_NOACTIVATE));
+        assert!(flags.contains(SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS));
+        assert!(mostrar_barra_flags(2, 2, classe).is_none());
+        assert!(mostrar_barra_flags(0, 2, classe).is_none());
+    }
+    assert!(mostrar_barra_flags(1, 2, "Notepad").is_none());
+}
+
 fn show_taskbars() {
     unsafe {
         for h in HIDDEN_BARS.lock().unwrap().drain(..) {
-            let h = HWND(h as *mut _);
-            if IsWindow(h).as_bool() {
-                let _ = ShowWindowAsync(h, SW_SHOWNOACTIVATE);
-            }
+            mostrar_barra_windows(HWND(h as *mut _));
         }
         // issue #37: o Explorador que reiniciou com o Shell aberto cria uma barra nova: toda barra escondida volta
         unsafe extern "system" fn cb(h: HWND, _: LPARAM) -> BOOL {
-            let mut pid = 0;
-            GetWindowThreadProcessId(h, Some(&mut pid));
-            if is_win_bar(h) && !IsWindowVisible(h).as_bool() && pid != GetCurrentProcessId() {
-                let _ = ShowWindowAsync(h, SW_SHOWNOACTIVATE);
+            if !IsWindowVisible(h).as_bool() {
+                mostrar_barra_windows(h);
             }
             TRUE
         }
@@ -1967,9 +2134,35 @@ pub fn work_area_for(hm: HMONITOR) -> RECT {
         want
     }
 }
+/// GetTickCount da última vez que apply_work_area mudou a área de algum monitor (0 = nunca)
+static AREA_MUDOU: AtomicU32 = AtomicU32::new(0);
+/// a área de trabalho mudou há pouco? (o arranque confere as janelas até 20 s depois)
+pub fn area_mudou_ha_pouco() -> bool {
+    let t = AREA_MUDOU.load(Ordering::Relaxed);
+    t != 0 && unsafe { GetTickCount() }.wrapping_sub(t) < 25_000
+}
+
+/// MyDockFinder não registra AppBar de topo para a barra de menus: depois de cada SPI_SETWORKAREA
+/// do WacOS, o Explorador renegocia o Dock e devolve top=0, disparando outro WM_SETTINGCHANGE.
+/// Só com o MyDockFinder rodando: uma vez escrita esta área, se o Explorador apenas devolver a borda
+/// de cima, não reescrevemos — o limites continua mantendo as janelas maximizadas abaixo da barra.
+/// Sem MyDockFinder nada muda (issues #1, #62, #654, #662, #663).
+static MDF_AREA_ESCRITA: Global<Vec<(isize, RECT)>> = Global::new(Vec::new());
+fn mdf_top_reversion(last: Option<&RECT>, cur: RECT, want: RECT) -> bool {
+    last == Some(&want)
+        && cur.top < want.top
+        && cur.left == want.left
+        && cur.right == want.right
+        && cur.bottom == want.bottom
+}
+
 pub fn apply_work_area() {
     if QUITTING.load(Ordering::Relaxed) || shell::foto() {
         return;
+    }
+    let mydock = crate::mydockfinder::running();
+    if !mydock && !MDF_AREA_ESCRITA.get().is_empty() {
+        MDF_AREA_ESCRITA.get().clear();
     }
     let mut changed = false;
     unsafe extern "system" fn cb(hm: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
@@ -1986,10 +2179,25 @@ pub fn apply_work_area() {
             }
             return TRUE;
         }
+        if crate::mydockfinder::running() {
+            let last = MDF_AREA_ESCRITA.get().iter().find(|a| a.0 == hm.0 as isize).map(|a| a.1);
+            if mdf_top_reversion(last.as_ref(), cur, want) {
+                log!("área de trabalho: oscilação do topo com MyDockFinder (estava {},{}-{},{}; quer {},{}-{},{}; sem reescrever)", cur.left, cur.top, cur.right, cur.bottom, want.left, want.top, want.right, want.bottom);
+                return TRUE;
+            }
+        }
         log!("área de trabalho estava {},{}-{},{}; agora {},{}-{},{}", cur.left, cur.top, cur.right, cur.bottom, want.left, want.top, want.right, want.bottom);
         // sem SPIF_SENDCHANGE: o aviso geral fazia o Explorador recalcular e desfazer
         let ok = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut want as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
         if ok.is_ok() {
+            if crate::mydockfinder::running() {
+                let v = MDF_AREA_ESCRITA.get();
+                if let Some(e) = v.iter_mut().find(|a| a.0 == hm.0 as isize) {
+                    e.1 = want;
+                } else {
+                    v.push((hm.0 as isize, want));
+                }
+            }
             if stable {
                 remember_work(hm, want);
             }
@@ -2003,6 +2211,7 @@ pub fn apply_work_area() {
     if !changed {
         return;
     }
+    AREA_MUDOU.store(unsafe { GetTickCount() }.max(1), Ordering::Relaxed);
     // avisa só as janelas dos apps: o DefWindowProc reencaixa as maximizadas na área nova
     unsafe extern "system" fn cb2(h: HWND, _: LPARAM) -> BOOL {
         if !IsWindowVisible(h).as_bool() || apps::is_shell_window(h) {
@@ -2020,6 +2229,7 @@ pub fn apply_work_area() {
     unsafe {
         let _ = EnumWindows(Some(cb2), LPARAM(0));
     }
+    mesa::atualizar_area_explorador();
 }
 fn restore() {
     if QUITTING.swap(true, Ordering::Relaxed) {
@@ -2099,23 +2309,25 @@ pub fn quit(why: &str) {
     if shell::foto() {
         return;
     }
-    if why != "reiniciar" {
-        // sair é na hora: o vigia da mesa fica sabendo agora (não reabre o Shell se a saída travar) e, se a saída
-        // normal passar de 3 s, a barra do Windows volta e o processo acaba
-        mesa::sinalizar_saida();
-        std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(3000));
+    // Avise o vigia antes da limpeza, mesmo quando outra instância vai assumir a mesa.
+    mesa::sinalizar_saida();
+    let reiniciando = why == "reiniciar";
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        if !reiniciando {
             log!("saída demorou mais de 3 s: encerrando agora");
-            // numa thread à parte: se ela também prender (a trava da lista das barras), o processo acaba mesmo assim
+            // Só restaure o Explorer na saída normal.
             std::thread::spawn(|| {
                 show_taskbars();
                 mesa::explorer_na_saida_forcada();
             });
             std::thread::sleep(std::time::Duration::from_millis(800));
-            unsafe {
-                let _ = TerminateProcess(GetCurrentProcess(), 0);
-            }
-        });
+        }
+        unsafe {
+            let _ = TerminateProcess(GetCurrentProcess(), 0);
+        }
+    });
+    if !reiniciando {
         comum::cantos_dwm::pedir_parada(0); // o WacOSCantos devolve o raio do Windows e sai (sem esperar)
         sai_por_inteiro();
         crate::sem_windows::devolver_tudo(); // os valores do registro de antes (telas do Windows, DontShowUI)
@@ -2226,6 +2438,25 @@ fn preload_apps() {
         log!("pré-carga: {} KB dos apps no cache", total / 1024);
     });
 }
+// #1413: jogos em janela sem borda podem conservar WS_CAPTION. Aceite a pequena
+// diferença de escala só para o jogo detectado, com a janela e o cliente do tamanho da tela.
+fn jogo_cobre_monitor(janela: RECT, cliente: RECT, monitor: RECT) -> bool {
+    let perto = |r: RECT| {
+        r.left.abs_diff(monitor.left) <= 2 && r.top.abs_diff(monitor.top) <= 2
+            && r.right.abs_diff(monitor.right) <= 2 && r.bottom.abs_diff(monitor.bottom) <= 2
+    };
+    perto(janela) && perto(cliente)
+}
+
+#[test]
+fn jogo_com_titulo_sem_perder_a_area_da_barra() {
+    let m = RECT { left: -3840, top: 80, right: 0, bottom: 2240 };
+    let cliente = RECT { top: 81, right: -2, ..m };
+    assert!(jogo_cobre_monitor(m, cliente, m));
+    assert!(!jogo_cobre_monitor(m, RECT { top: 125, ..cliente }, m));
+    assert!(!jogo_cobre_monitor(RECT { left: -3852, ..m }, cliente, m));
+}
+
 /// app da frente cobrindo o monitor inteiro (vídeo, jogo, F11): Dock e barra de menus somem, como no Mac
 pub(crate) fn is_fullscreen(mut fg: HWND) -> bool {
     unsafe {
@@ -2281,10 +2512,18 @@ pub(crate) fn is_fullscreen(mut fg: HWND) -> bool {
             // Jogo sem borda que guarda o WS_THICKFRAME (SDL, Unreal; Discord, build 69): a janela cobre o monitor e a
             // moldura de redimensionar come a borda da área de conteúdo; também é tela cheia
             let mut w = RECT::default();
+            let tem_w = GetWindowRect(fg, &mut w).is_ok();
+            // Jogo em tela cheia sem borda que o Windows/Unreal pôs no topo da área de trabalho (debaixo da barra de
+            // menus) em vez do topo do monitor (Rocket League em Borderless, build 74): tem o tamanho do monitor, mas
+            // o topo ficou em rcWork.top e o pé fora da tela. Já conta como tela cheia para a barra sumir na hora;
+            // `encaixar_jogo_sem_borda`, chamado por `check_fullscreen`, leva a janela para o monitor inteiro.
+            if tem_w && jogo_deslocado_pela_barra(w, mi.rcWork, m) && jogo_conhecido(fg, &c) {
+                return true;
+            }
             let folga = |a: i32, b: i32| (a - b).abs() <= 2;
             let moldura = GetWindowLongW(fg, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0;
             let quase = !com_titulo
-                && GetWindowRect(fg, &mut w).is_ok()
+                && tem_w
                 // 2 px de folga: com a escala em 150% o jogo sem borda sem noção de DPI (Terraria) fica com 2559x1599 numa tela
                 // 2560x1600, e a barra de menus, o Dock e a Ilha ficavam por cima dele
                 && w.left <= m.left + 2
@@ -2292,7 +2531,8 @@ pub(crate) fn is_fullscreen(mut fg: HWND) -> bool {
                 && w.right >= m.right - 2
                 && w.bottom >= m.bottom - 2
                 && (moldura || (folga(r.left, m.left) && folga(r.top, m.top) && folga(r.right, m.right) && folga(r.bottom, m.bottom)));
-            if !quase && (com_titulo || !comum::ampliacao::tela_cheia_com_menu(fg, m, r)) {
+            let jogo_sem_borda = com_titulo && jogo::e_do_jogo(fg) && GetWindowRect(fg, &mut w).is_ok() && jogo_cobre_monitor(w, r, m);
+            if !quase && !jogo_sem_borda && (com_titulo || !comum::ampliacao::tela_cheia_com_menu(fg, m, r)) {
                 return false;
             }
         }
@@ -2301,6 +2541,72 @@ pub(crate) fn is_fullscreen(mut fg: HWND) -> bool {
         }
         let u = work_area_for(hm);
         u.right > u.left && u.bottom > u.top && u != m
+    }
+}
+/// Jogo em tela cheia sem borda que o Windows/Unreal posicionou abaixo do topo do monitor (debaixo da barra de menus)
+/// em vez do topo do monitor: mesmo tamanho do monitor, mas o topo ficou abaixo de `rcMonitor.top` e o pé passou do
+/// monitor. Acontece com o Rocket League em Borderless na build 74: a janela nasce em (0,90)-(2560,1690) (ou
+/// (0,45)-(2560,1645) ao ser reativada), numa tela (0,0)-(2560,1600). Qualquer deslocamento vertical para baixo
+/// com o tamanho do monitor é o mesmo caso.
+fn jogo_deslocado_pela_barra(janela: RECT, wa: RECT, m: RECT) -> bool {
+    let largura = m.right - m.left;
+    let altura = m.bottom - m.top;
+    largura > 0
+        && altura > 0
+        && wa.top > m.top + 2
+        && janela.top > m.top + 2
+        && janela.left <= m.left + 2
+        && janela.right >= m.right - 2
+        && janela.right - janela.left >= largura - 2
+        && janela.bottom > m.bottom + 2
+        && janela.bottom - janela.top >= altura - 2
+}
+/// O jogo de verdade: classe de motor, jogo do Modo Jogo ou .exe em pasta de jogo (com caminho legível). Diferente de
+/// `menubar::janela_de_jogo`, não trata qualquer janela sem caminho como jogo: aqui vamos mexer na posição dela.
+fn jogo_conhecido(h: HWND, classe: &str) -> bool {
+    if jogo::e_do_jogo(h) || crate::jogos::classe_de_jogo(classe) {
+        return true;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    let path = apps::exe_of_pid(pid);
+    !path.is_empty() && crate::jogos::programa_de_jogo(&path)
+}
+/// Tira o jogo em tela cheia sem borda do topo da área de trabalho (debaixo da barra de menus) e o põe no monitor
+/// inteiro. O `SetWindowPos` é assíncrono para não travar a interface se o jogo estiver ocupado; o aviso de posição
+/// que ele gera chama `check_fullscreen` de novo, que aí vê a janela cobrindo o monitor e esconde a barra.
+fn encaixar_jogo_sem_borda(fg: HWND) {
+    unsafe {
+        if fg.0.is_null() || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() || apps::is_shell_window(fg) {
+            return;
+        }
+        let c = shell::class_name(fg);
+        if mesa::is_desk_class(&c) || c == "Shell_TrayWnd" {
+            return;
+        }
+        let hm = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(hm, &mut mi).as_bool() {
+            return;
+        }
+        let mut wr = RECT::default();
+        let m = mi.rcMonitor;
+        if GetWindowRect(fg, &mut wr).is_err() || !jogo_deslocado_pela_barra(wr, mi.rcWork, m) || !jogo_conhecido(fg, &c) {
+            return;
+        }
+        let _ = SetWindowPos(
+            fg,
+            None,
+            m.left,
+            m.top,
+            m.right - m.left,
+            m.bottom - m.top,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS,
+        );
+        log!(
+            "jogo: '{}' estava em {},{}-{},{} (topo da área de trabalho); volta para a tela inteira {},{}-{},{}",
+            c, wr.left, wr.top, wr.right, wr.bottom, m.left, m.top, m.right, m.bottom
+        );
     }
 }
 /// jogo/vídeo em tela cheia no monitor `mon` (ou o Windows em "não incomodar"): os banners não aparecem
@@ -2372,6 +2678,9 @@ pub(crate) fn check_fullscreen() {
     unsafe {
         let fg = GetForegroundWindow();
         let locked = bloqueio::active();
+        if !locked {
+            encaixar_jogo_sem_borda(fg);
+        }
         let mut lista = telas_cheias_lembradas();
         if locked {
             lista.clear(); // a lista guardada fica: a do outro monitor continua lembrada depois de destravar
@@ -2534,6 +2843,19 @@ fn ime_usa_alt_crase() -> bool {
         matches!(lang, 0x11 | 0x12 | 0x04)
     }
 }
+fn alvo_do_ciclo(pilha: &[HWND], para_tras: bool) -> Option<HWND> {
+    let [frente, proxima, ..] = pilha else { return None };
+    let ultima = *pilha.last()?;
+    if para_tras {
+        return Some(ultima);
+    }
+    // A janela da frente pode estar travada. A mudança de ordem vai para a
+    // fila do app sem prender o laço de mensagens da mesa, da barra e do Dock.
+    unsafe {
+        let _ = SetWindowPos(*frente, ultima, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    }
+    Some(*proxima)
+}
 /// GitLab #12: a próxima janela do app da frente (Alt+`), como o Cmd+` do Mac. Para a frente, a de cima vai para baixo
 /// das outras do app e a seguinte sobe; para trás, a de baixo sobe. Uma janela só: nada.
 fn cicla_janelas_do_app(para_tras: bool) {
@@ -2553,15 +2875,7 @@ fn cicla_janelas_do_app(para_tras: bool) {
             }
             w = GetWindow(w, GW_HWNDNEXT).unwrap_or_default();
         }
-        if pilha.len() < 2 {
-            return;
-        }
-        let alvo = if para_tras {
-            *pilha.last().unwrap()
-        } else {
-            let _ = SetWindowPos(pilha[0], *pilha.last().unwrap(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            pilha[1]
-        };
+        let Some(alvo) = alvo_do_ciclo(&pilha, para_tras) else { return };
         shell::traz_pra_frente(alvo);
         log!("Alt+`: {} janelas do app, {}", pilha.len(), if para_tras { "para trás" } else { "para a frente" });
     }
@@ -2631,7 +2945,8 @@ static ULT: Global<Option<Ultimos>> = Global::new(None);
 /// o Ajustes do Sistema gravou ajustes.txt
 #[allow(clippy::too_many_arguments)]
 fn key_thread_needed(so_dock: bool, seletor_mac: bool, full_hook: bool, volume_keys: bool, swap_left_mods: bool, mac_space_keys: bool, spot_atalho: i32, custom_shortcuts: bool, bloqueio_on: bool, substituicoes: bool) -> bool {
-    (!so_dock && seletor_mac) || full_hook || volume_keys || swap_left_mods || mac_space_keys || spot_atalho != 0 || custom_shortcuts || (!so_dock && bloqueio_on) || substituicoes
+    // issue #1395: no modo só Dock o gancho precisa ficar de pé para o Win+Espaço do Spotlight (o resto passa ao Windows)
+    (!so_dock && seletor_mac) || full_hook || so_dock || volume_keys || swap_left_mods || mac_space_keys || spot_atalho != 0 || custom_shortcuts || (!so_dock && bloqueio_on) || substituicoes
 }
 fn refresh_keyboard_flags(so_dock: bool) {
     FULL_HOOK.store(!so_dock && shell::setting("tecla_windows_launchpad", "1") == "1", Ordering::Relaxed);
@@ -2908,22 +3223,36 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         crate::limites::reconferir_todas();
     }
     if m == WM_SETTINGCHANGE && w_.0 == SPI_SETWORKAREA.0 as usize && !QUITTING.load(Ordering::Relaxed) {
-        // outro programa devolveu a área de trabalho para a tela inteira: reaplica a nossa NA HORA (issue #1), no
-        // máximo 8 por segundo; a briga (3 ou mais em 1 s) desliga o ocultar automático da barra do Windows (issue #62)
-        static WIN: AtomicU32 = AtomicU32::new(0);
-        static N: AtomicI32 = AtomicI32::new(0);
-        let now = GetTickCount();
-        if now.wrapping_sub(WIN.load(Ordering::Relaxed)) > 1000 {
-            WIN.store(now, Ordering::Relaxed);
-            N.store(0, Ordering::Relaxed);
-        }
-        let n = N.fetch_add(1, Ordering::Relaxed) + 1;
-        if n <= 8 {
-            apply_work_area();
-            crate::limites::reconferir_todas(); // as janelas que o Windows pôs debaixo da barra nessa hora voltam
-        }
-        if n == 3 {
-            ocultar_automatico_off();
+        if crate::mydockfinder::running() {
+            // MyDockFinder negocia o AppBar em rajada: reaplicar na hora (8/s + ocultar automático)
+            // realimentava a oscilação do topo. Só uma conferência depois da negociação assentar.
+            // O MyDockFinder cuida do estado da barra do Windows; não a alteramos aqui.
+            unsafe extern "system" fn settled(h: HWND, _: u32, id: usize, _: u32) {
+                let _ = KillTimer(h, id);
+                if !QUITTING.load(Ordering::Relaxed) {
+                    apply_work_area();
+                    crate::limites::reconferir_todas();
+                }
+            }
+            unsafe { SetTimer(h, 0x182, 150, Some(settled)); }
+        } else {
+            // outro programa devolveu a área de trabalho para a tela inteira: reaplica a nossa NA HORA (issue #1), no
+            // máximo 8 por segundo; a briga (3 ou mais em 1 s) desliga o ocultar automático da barra do Windows (issue #62)
+            static WIN: AtomicU32 = AtomicU32::new(0);
+            static N: AtomicI32 = AtomicI32::new(0);
+            let now = GetTickCount();
+            if now.wrapping_sub(WIN.load(Ordering::Relaxed)) > 1000 {
+                WIN.store(now, Ordering::Relaxed);
+                N.store(0, Ordering::Relaxed);
+            }
+            let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 {
+                apply_work_area();
+                crate::limites::reconferir_todas(); // as janelas que o Windows pôs debaixo da barra nessa hora voltam
+            }
+            if n == 3 {
+                ocultar_automatico_off();
+            }
         }
     }
     let reload = reg_msg("ShellAjustesMudaram");
@@ -2939,14 +3268,14 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                 return LRESULT(0);
             }
         };
-        // A instância nova espera este PID e o mutex; só confirmamos a saída após ela sobreviver à janela de falha inicial.
+        // A nova instância avisa quando abre o processo antigo. Mantenha os 2 s para versões sem aviso.
         match std::process::Command::new(&exe).arg("--depois-de").arg(GetCurrentProcessId().to_string()).current_dir(shell::dir()).spawn() {
             Ok(mut child) => {
                 let janela = h.0 as isize;
                 let pronto = reg_msg("ShellReiniciarConfirmado");
                 std::thread::spawn(move || {
                     let inicio = std::time::Instant::now();
-                    loop {
+                    while REINICIO_PENDENTE.load(Ordering::Acquire) {
                         match child.try_wait() {
                             // Ex.: SequoiaShell.exe migrando para WacOSShell.exe e saindo com código 0 logo em seguida.
                             Ok(Some(status)) if status.success() => break,
@@ -2964,7 +3293,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
                         }
                     }
-                    if unsafe { PostMessageW(HWND(janela as *mut _), pronto, WPARAM(0), LPARAM(0)) }.is_err() {
+                    if REINICIO_PENDENTE.load(Ordering::Acquire) && unsafe { PostMessageW(HWND(janela as *mut _), pronto, WPARAM(0), LPARAM(0)) }.is_err() {
                         REINICIO_PENDENTE.store(false, Ordering::Release);
                         log!("reiniciar: não foi possível confirmar a troca; o Shell atual continua aberto");
                     }
@@ -2978,7 +3307,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         return LRESULT(0);
     }
     if m == reg_msg("ShellReiniciarConfirmado") {
-        if !REINICIO_PENDENTE.load(Ordering::Acquire) {
+        if !REINICIO_PENDENTE.swap(false, Ordering::AcqRel) {
             return LRESULT(0);
         }
         mesa::no_explorer_on_exit();
@@ -3613,7 +3942,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
     DefWindowProcW(h, m, w_, l)
 }
 /// o processo roda com direitos de administrador (ficha elevada)?
-fn esta_elevado() -> bool {
+pub(crate) fn esta_elevado() -> bool {
     use comum::windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
     unsafe {
         let mut tok = HANDLE::default();
@@ -3649,6 +3978,30 @@ fn relancar_como_admin(args: &[String]) -> bool {
     }
     false
 }
+unsafe fn confirmar_reinicio(janela: HWND, pid: u32) {
+    let mut dono = 0;
+    if GetWindowThreadProcessId(janela, Some(&mut dono)) != 0 && dono == pid {
+        let _ = PostMessageW(janela, reg_msg("ShellReiniciarConfirmado"), WPARAM(0), LPARAM(0));
+    }
+}
+
+#[test]
+fn confirma_reinicio_so_para_a_janela_do_processo_esperado() {
+    unsafe {
+        let hi = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+        let janela = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, HWND_MESSAGE, None, hi, None).unwrap();
+        let pronto = reg_msg("ShellReiniciarConfirmado");
+        let mut msg = MSG::default();
+        let pid = GetCurrentProcessId();
+        confirmar_reinicio(janela, pid.wrapping_add(1));
+        let errado = PeekMessageW(&mut msg, janela, pronto, pronto, PM_REMOVE).as_bool();
+        confirmar_reinicio(janela, pid);
+        let certo = PeekMessageW(&mut msg, janela, pronto, pronto, PM_REMOVE).as_bool();
+        DestroyWindow(janela).unwrap();
+        assert!(!errado && certo);
+    }
+}
+
 /// o Shell de verdade: janelas, ganchos, barra do Windows escondida e o laço de mensagens. Nunca roda no modo foto.
 pub fn rodar(args: &[String]) -> i32 {
     if migrar::trocar_pelo_novo() {
@@ -3659,6 +4012,10 @@ pub fn rodar(args: &[String]) -> i32 {
             // reinício: espera o Shell antigo sair (até 20 s)
             if let Some(pid) = args.get(i + 1).and_then(|p| p.parse().ok()) {
                 if let Ok(old) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                    // Confirme apenas ao Shell cujo processo vamos aguardar.
+                    if let Ok(janela) = FindWindowW(w!("ShellMensagens"), None) {
+                        confirmar_reinicio(janela, pid);
+                    }
                     WaitForSingleObject(old, 20000);
                     let _ = CloseHandle(old);
                 }
@@ -3743,6 +4100,8 @@ pub fn rodar(args: &[String]) -> i32 {
             // o vigia sai junto com o Shell: abre de novo pela tarefa (sem UAC); já rodando, não faz nada
             let _ = std::thread::Builder::new().name("cantos_dwm".into()).spawn(comum::cantos_dwm::iniciar);
         }
+        hide_taskbars();
+        SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_barra_windows), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         boot::progress(0.2);
         let ok = menubar::create(hi) && dock::create(hi) && launchpad::create(hi) && missioncontrol::create(hi) && central::create(hi) && spotlight::create(hi) && alertas::create(hi) && sobre::create(hi) && seletor::create(hi) && som::create(hi);
         // o deslize entre Mesas (opcional, desligado por padrão, GitHub #76) não impede o Shell de subir
@@ -3835,7 +4194,6 @@ pub fn rodar(args: &[String]) -> i32 {
         }
         crate::fixas::start();
         hide_taskbars();
-        SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_barra_windows), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         if barra_secundaria() {
             secondary_taskbars_on(); // GitHub #14
         } else {
@@ -3921,6 +4279,40 @@ mod tests {
     use super::{key_thread_needed, visao_pedida};
 
     #[test]
+    fn dock_mode_win_space_opens_spotlight_and_keeps_windows_shortcuts() {
+        use super::{DockSpot, DockSpotPasso};
+        let (win, space, e) = (0x5Bu32, 0x20u32, 'E' as u32);
+        let mut d = DockSpot::default();
+        // Win+Espaço: dispara no aperto, engole a repetição e o soltar do Espaço; no soltar do Win, a tecla muda
+        // antes do Win injetado (para o Iniciar não abrir)
+        assert_eq!(d.tecla(win, true, false, false, false), DockSpotPasso::Passa);
+        assert_eq!(d.tecla(space, true, false, false, false), DockSpotPasso::Dispara);
+        assert_eq!(d.tecla(space, true, false, false, false), DockSpotPasso::Engole);
+        assert_eq!(d.tecla(space, false, false, false, false), DockSpotPasso::Engole);
+        assert_eq!(d.tecla(win, false, false, false, false), DockSpotPasso::SoltaWin(win));
+        // depois do combo, um Espaço normal e o Win sozinho continuam do Windows
+        assert_eq!(d.tecla(space, true, false, false, false), DockSpotPasso::Passa);
+        assert_eq!(d.tecla(space, false, false, false, false), DockSpotPasso::Passa);
+        assert_eq!(d.tecla(win, true, false, false, false), DockSpotPasso::Passa);
+        assert_eq!(d.tecla(win, false, false, false, false), DockSpotPasso::Passa);
+        // combinações do Windows (Win+E) passam inteiras, sem tecla muda no soltar
+        assert_eq!(d.tecla(win, true, false, false, false), DockSpotPasso::Passa);
+        assert_eq!(d.tecla(e, true, false, false, false), DockSpotPasso::Passa);
+        assert_eq!(d.tecla(e, false, false, false, false), DockSpotPasso::Passa);
+        assert_eq!(d.tecla(win, false, false, false, false), DockSpotPasso::Passa);
+        // Win+Ctrl+Espaço não é o atalho do Spotlight e passa inteiro para o Windows
+        assert_eq!(d.tecla(win, true, false, false, false), DockSpotPasso::Passa);
+        assert_eq!(d.tecla(space, true, false, true, false), DockSpotPasso::Passa);
+        assert_eq!(d.tecla(space, false, false, true, false), DockSpotPasso::Passa);
+        assert_eq!(d.tecla(win, false, false, false, false), DockSpotPasso::Passa);
+        // soltar o Win antes do Espaço continua engolindo o soltar do Espaço (o combo usou o Win)
+        assert_eq!(d.tecla(win, true, false, false, false), DockSpotPasso::Passa);
+        assert_eq!(d.tecla(space, true, false, false, false), DockSpotPasso::Dispara);
+        assert_eq!(d.tecla(win, false, false, false, false), DockSpotPasso::SoltaWin(win));
+        assert_eq!(d.tecla(space, false, false, false, false), DockSpotPasso::Engole);
+    }
+
+    #[test]
     fn win_tab_devolvido_ao_windows_deixa_a_visao_de_tarefas_aberta() {
         assert!(!visao_pedida(0, 500)); // nunca pedida: o gesto continua abrindo o Mission Control
         assert!(visao_pedida(10_000, 10_300));
@@ -3962,7 +4354,8 @@ mod tests {
 
     #[test]
     fn key_thread_stays_needed_for_custom_shortcuts_and_spotlight_hotkey() {
-        assert!(!key_thread_needed(true, false, false, false, false, false, 0, false, false, false));
+        assert!(!key_thread_needed(false, false, false, false, false, false, 0, false, false, false));
+        assert!(key_thread_needed(true, false, false, false, false, false, 0, false, false, false)); // Win+Espaço no modo só Dock
         assert!(key_thread_needed(true, false, false, false, false, false, 1, false, false, false));
         assert!(key_thread_needed(true, false, false, false, false, false, 0, true, false, false));
         assert!(key_thread_needed(false, false, true, false, false, false, 0, false, false, false));
@@ -3978,6 +4371,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn second_win_i_in_the_same_win_press_keeps_windows_settings() {
+        use super::{passo_win_i, PassoWinI};
+        assert_eq!(passo_win_i(0, true, false, false), PassoWinI::Fica(1)); // 1º Win+I: o nosso Ajustes
+        assert_eq!(passo_win_i(1, true, true, false), PassoWinI::Fica(1)); // repetição da tecla segurada
+        assert_eq!(passo_win_i(1, false, true, false), PassoWinI::Fica(2));
+        assert_eq!(passo_win_i(2, true, true, false), PassoWinI::ConfiguracoesDoWindows);
+        assert_eq!(passo_win_i(2, true, true, true), PassoWinI::Fica(2));
+        assert_eq!(passo_win_i(0, true, true, false), PassoWinI::Fica(0)); // Win+I depois de outro atalho
     }
 
     #[test]
@@ -4031,6 +4435,28 @@ mod testes_tela_cheia {
             assert!(!cheia(cx - 3, cy));
             assert!(!cheia(cx, cy - 3));
         }
+    }
+
+    #[test]
+    fn jogo_no_topo_da_area_de_trabalho_e_reconhecido_para_voltar_ao_monitor() {
+        let m = RECT { left: 0, top: 0, right: 2560, bottom: 1600 };
+        let wa = RECT { left: 0, top: 45, right: 2560, bottom: 1600 };
+        // Rocket League em Borderless: 2560x1600 em (0,45), o pé em 1645
+        assert!(jogo_deslocado_pela_barra(RECT { left: 0, top: 45, right: 2560, bottom: 1645 }, wa, m));
+        // No lançamento o Unreal põe a mesma janela em (0,90), dois traços da barra abaixo do topo
+        assert!(jogo_deslocado_pela_barra(RECT { left: 0, top: 90, right: 2560, bottom: 1690 }, wa, m));
+        // 150% de escala: 2559x1599 ainda é o mesmo caso
+        assert!(jogo_deslocado_pela_barra(RECT { left: 0, top: 45, right: 2559, bottom: 1644 }, wa, m));
+        assert!(jogo_deslocado_pela_barra(RECT { left: 0, top: 90, right: 2559, bottom: 1689 }, wa, m));
+        // janela do tamanho da área de trabalho (não passaria do monitor) não é tela cheia sem borda
+        assert!(!jogo_deslocado_pela_barra(RECT { left: 0, top: 45, right: 2560, bottom: 1600 }, wa, m));
+        // já na tela inteira, ou sem barra reservando o topo
+        assert!(!jogo_deslocado_pela_barra(m, wa, m));
+        assert!(!jogo_deslocado_pela_barra(RECT { left: 0, top: 45, right: 2560, bottom: 1645 }, m, m));
+        // segundo monitor acima do principal: coordenadas negativas
+        let m2 = RECT { left: 0, top: -1600, right: 2560, bottom: 0 };
+        let wa2 = RECT { left: 0, top: -1555, right: 2560, bottom: 0 };
+        assert!(jogo_deslocado_pela_barra(RECT { left: 0, top: -1555, right: 2560, bottom: 45 }, wa2, m2));
     }
 
     #[test]
@@ -4095,4 +4521,59 @@ mod testes_tela_cheia {
         assert!(ajuste_sensivel("Atualiza_Url"));
         assert!(!ajuste_sensivel("tema"));
     }
+
+    #[test]
+    fn mydockfinder_top_reversion_stops_the_work_area_loop() {
+        let want = RECT { left: 0, top: 45, right: 2560, bottom: 1493 };
+        let reverted = RECT { top: 0, ..want };
+        assert!(mdf_top_reversion(Some(&want), reverted, want));
+        assert!(!mdf_top_reversion(None, reverted, want));
+        // mudança real na borda inferior do Dock ainda deve ser aplicada
+        let dock_changed = RECT { bottom: 1528, ..reverted };
+        assert!(!mdf_top_reversion(Some(&want), dock_changed, want));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cycle_does_not_wait_for_the_front_window() {
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    // Três janelas irmãs: testa a ordem sem mexer na pilha dos outros apps.
+    let (ready, windows) = channel();
+    let (resume, wait) = channel();
+    let owner = std::thread::spawn(move || unsafe {
+        let p = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), None, WS_POPUP, 0, 0, 8, 8, None, None, None, None).unwrap();
+        let child = || CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_CHILD, 0, 0, 8, 8, p, None, None, None).unwrap();
+        let children = [child(), child(), child()];
+        let order = || {
+            let a = GetWindow(p, GW_CHILD).unwrap();
+            let b = GetWindow(a, GW_HWNDNEXT).unwrap();
+            [a, b, GetWindow(b, GW_HWNDNEXT).unwrap()]
+        };
+        let [a, b, c] = order();
+        assert!(children.contains(&a));
+        ready.send([a, b, c].map(|h| h.0 as usize)).unwrap();
+        let mut returned = wait.recv_timeout(Duration::from_secs(2)).is_ok();
+        let blocked = !returned;
+        let start = Instant::now();
+        while !returned || order() != [b, c, a] {
+            assert!(start.elapsed() < Duration::from_secs(3), "wrong stacking order");
+            returned |= wait.try_recv().is_ok();
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+            std::thread::yield_now();
+        }
+        DestroyWindow(p).unwrap();
+        blocked
+    });
+    let stack = windows.recv().unwrap().map(|h| HWND(h as _));
+    assert_eq!(alvo_do_ciclo(&stack[..1], false), None);
+    assert_eq!(alvo_do_ciclo(&stack, true), Some(stack[2]));
+    assert_eq!(alvo_do_ciclo(&stack, false), Some(stack[1]));
+    resume.send(()).unwrap();
+    assert!(!owner.join().unwrap(), "Shell waited for window reorder");
 }

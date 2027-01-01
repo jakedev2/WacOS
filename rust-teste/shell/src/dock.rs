@@ -377,6 +377,7 @@ struct D {
     liq_idx: i32,
     liq_desceu: bool,
     liq_mov: bool,
+    fosco_todos: bool,
     /// "Animações líquidas": o x do ponteiro que a ampliação segue (mola, sem tremer), o centro de cada ícone abrindo
     /// espaço no arrasto (molas) e o relógio delas
     liq_mx: comum::liquido::Spring,
@@ -556,6 +557,7 @@ fn new_d() -> D {
         liq_idx: -1,
         liq_desceu: false,
         liq_mov: false,
+        fosco_todos: false,
         liq_mx: Default::default(),
         liq_cx: Vec::new(),
         liq_rel_layout: Default::default(),
@@ -665,6 +667,11 @@ fn app_factor(it: &It) -> f32 {
 fn slot_settled(it: &It) -> bool {
     !it.leaving && slot_factor(it) >= 0.999 && !genio::busy(it.win)
 }
+/// A Lixeira mudou fora do Dock (menu do item na mesa, Delete, o Finder): relê cheia/vazia para o ícone
+pub(crate) fn atualizar_lixeira() {
+    pedir_lixeira();
+}
+
 // ---- Lixeira cheia ou vazia, numa thread (o SHQueryRecycleBin chegou a segurar a interface 10 s; issue #32)
 static LIX_RODANDO: AtomicBool = AtomicBool::new(false);
 static LIX_DE_NOVO: AtomicBool = AtomicBool::new(false);
@@ -1388,7 +1395,8 @@ fn pack_bitmap(rt: &ID2D1RenderTarget, name: &str) -> Option<ID2D1Bitmap> {
     b
 }
 // ---- Downloads "como Pilha": os arquivos mais novos empilhados em vez da pasta (imagens lidas numa thread)
-static STACK_NEW: Mutex<Option<Vec<(String, ui::Img)>>> = Mutex::new(None);
+type StackPreview = (Vec<String>, Vec<(String, ui::Img)>);
+static STACK_NEW: Mutex<Option<StackPreview>> = Mutex::new(None);
 static STACK_BUSY: AtomicBool = AtomicBool::new(false);
 fn stack_mode() -> bool {
     // foto --exemplo: a pasta Downloads, não a pilha com os arquivos baixados da pessoa
@@ -1400,27 +1408,31 @@ fn refresh_stack(px: i32) {
         return;
     }
     d().stack_at = now.max(1);
-    let paths = pilhas::recentes(3);
-    if paths == d().stack_paths {
-        return;
-    }
-    d().stack_paths = paths.clone();
-    let carrega = move || -> Vec<(String, ui::Img)> { paths.iter().filter_map(|p| ui::mac_folder_image(p, px).or_else(|| ui::file_image(p, px)).map(|i| (p.clone(), i))).collect() };
+    let anteriores = d().stack_paths.clone();
+    let ordem = shell::setting("pilha_ordem", "adicao");
+    let carrega = move |pasta: &str| {
+        let paths = pilhas::listar_downloads(3, &ordem, pasta);
+        if paths == anteriores {
+            return false;
+        }
+        let imgs = paths.iter().filter_map(|p| ui::mac_folder_image(p, px).or_else(|| ui::file_image(p, px)).map(|i| (p.clone(), i))).collect();
+        *STACK_NEW.lock().unwrap() = Some((paths, imgs));
+        true
+    };
     if shell::foto() {
-        *STACK_NEW.lock().unwrap() = Some(carrega());
+        carrega(&shell::setting("pilha_pasta_teste", ""));
         return;
     }
     STACK_BUSY.store(true, Ordering::Relaxed);
     let w = d().icons.0 as isize;
     std::thread::spawn(move || unsafe {
         let co = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let v = carrega();
+        let mudou = carrega("");
         if co.is_ok() {
             CoUninitialize();
         }
-        *STACK_NEW.lock().unwrap() = Some(v);
         STACK_BUSY.store(false, Ordering::Relaxed);
-        if w != 0 {
+        if mudou && w != 0 {
             let _ = PostMessageW(HWND(w as *mut c_void), WM_DOCKSTACK, WPARAM(0), LPARAM(0));
         }
     });
@@ -1436,7 +1448,8 @@ unsafe fn draw_stack(rt: &ID2D1RenderTarget, ir: RectF) -> bool {
         d().stack_rt = k;
         d().stack_style = st;
     }
-    if let Some(v) = STACK_NEW.lock().unwrap().take() {
+    if let Some((paths, v)) = STACK_NEW.lock().unwrap().take() {
+        d().stack_paths = paths;
         d().stack = v.into_iter().map(|(p, i)| (p, i, None)).collect();
     }
     if d().stack.is_empty() {
@@ -2019,6 +2032,15 @@ fn window_over_dock() -> bool {
         c.hit
     }
 }
+/// há outro monitor encostado na borda do Dock, na altura do ponteiro?
+fn monitor_depois_da_borda(c: POINT, mon: &RECT) -> bool {
+    let fora = match pos() {
+        1 => POINT { x: mon.left - 1, y: c.y },
+        2 => POINT { x: mon.right, y: c.y },
+        _ => POINT { x: c.x, y: mon.bottom },
+    };
+    unsafe { !MonitorFromPoint(fora, MONITOR_DEFAULTTONULL).is_invalid() }
+}
 /// esconder agora? sempre (ocultação comum) ou só com janela por cima (inteligente); o mouse na borda mostra
 fn want_hidden() -> bool {
     let mut c = POINT::default();
@@ -2034,7 +2056,11 @@ fn want_hidden() -> bool {
         _ => mon.bottom - 1 - c.y,
     };
     let bg = d().bg;
-    let near_edge = along && dist >= 0 && (dist <= 1 || (d().reveal > 0.5 && dist < ((bg.bottom - bg.top + 30.0) * k) as i32));
+    // com outro monitor logo depois da borda o ponteiro não para nela, passa direto: ali a área que chama o Dock vai até
+    // a barrinha (10 pt); o monitor só é procurado com o ponteiro já nessa faixa
+    let na_faixa = along && (0..(10.0 * k).round() as i32).contains(&dist);
+    let chama = dist <= 1 || (na_faixa && monitor_depois_da_borda(c, &mon));
+    let near_edge = along && dist >= 0 && (chama || (d().reveal > 0.5 && dist < ((bg.bottom - bg.top + 30.0) * k) as i32));
     let now = unsafe { GetTickCount() };
     if d().smart && now.wrapping_sub(d().cover_at) >= 100 {
         d().cover_at = now;
@@ -2103,7 +2129,7 @@ fn inicio_da_barra(exato: f32, inteiro: i32, janela: i32, ampliando: bool) -> f3
     (if ampliando { exato } else { inteiro as f32 }) - janela as f32
 }
 fn dock_liq_margem(k: f32) -> i32 {
-    if !comum::liquido::ligado() || !backdrop::real() || comum::liquido_gpu::falhou() {
+    if d().fosco_todos || !comum::liquido::ligado() || !backdrop::real() || comum::liquido_gpu::falhou() {
         return 0;
     }
     (41.0 * k).round() as i32
@@ -2305,7 +2331,7 @@ fn paint_back() {
             let _ = ShowWindow(st.back, SW_HIDE);
             st.last_bg = rf(0.0, 0.0, 0.0, 0.0);
             // escondido pela ocultação: o vidro real segue capturando o que fica atrás de onde ele surge
-            crate::backdrop::rg::manter_area(st.back.0 as isize, if st.autohide && st.glass && !leo() && !s1() { st.area_vidro } else { None });
+            crate::backdrop::rg::manter_area(st.back.0 as isize, if st.autohide && st.glass && !st.fosco_todos && !leo() && !s1() { st.area_vidro } else { None });
             return;
         }
         if st.reveal >= 0.99 {
@@ -2335,6 +2361,7 @@ fn paint_back() {
         st.last_bg = st.bg;
         let rad = dock_radius();
         if st.glass {
+            backdrop::dock_frost(st.back, st.fosco_todos);
             let m = dock_liq_margem(k);
             let faixa = strip();
             let alvo = if m == 0 { bgs } else { janela_do_vidro(bgs, faixa, m, vert()) };
@@ -3078,9 +3105,10 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
     }
     let baseline = bg.top + pad_top() + tile;
     let l = apps::list();
-    // ícones de vidro (Transparente/Tingido) com o vidro pela GPU: cada ícone ganha uma lente do shader atrás, na
-    // janela de fundo do Dock (o corpo do ícone é 80 % do quadro, cantos de 22,5 %, como a grade do macOS)
-    let com_lentes = !leo && st.glass && st.foto.is_none() && backdrop::real() && backdrop::vidro_gpu() && matches!(ui::icon_style().as_str(), "transparente" | "tingido");
+    // ícones de vidro (Transparente) com o vidro pela GPU: cada ícone ganha uma lente do shader atrás, na
+    // janela de fundo do Dock (o corpo do ícone é 80 % do quadro, cantos de 22,5 %, como a grade do macOS).
+    // No modo Tingido o próprio ícone já pinta o corpo colorido (ui.rs: `lente = tema.gpu && !tinted`).
+    let com_lentes = !leo && st.glass && !st.fosco_todos && st.foto.is_none() && backdrop::real() && backdrop::vidro_gpu() && ui::icon_style() == "transparente";
     let bgw = rect_to_win(bg);
     st.lentes.clear();
     for i in 0..st.items.len() {
@@ -3216,7 +3244,7 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
         // ícones do pacote já têm a margem do Mac; os do Windows (recortados) ficam com o mesmo corpo visual
         let art = s * if mac { art_pack() } else { art_win() };
         let ir = rf(it.cx - art / 2.0, baseline - (s + art) / 2.0 + dy, it.cx + art / 2.0, baseline - (s - art) / 2.0 + dy);
-        if com_lentes && b.is_some() && matches!(it.kind, Kind::App | Kind::Launchpad) && !(st.dragging && i as i32 == st.press) {
+        if com_lentes && mac && b.is_some() && matches!(it.kind, Kind::App | Kind::Launchpad) && !(st.dragging && i as i32 == st.press) {
             let iw = up(ir);
             let (cx, cy, c) = ((iw.left + iw.right) / 2.0, (iw.top + iw.bottom) / 2.0, s * 0.80 / 2.0);
             let lr = rf((cx - c - bgw.left) * k, (cy - c - bgw.top) * k, (cx + c - bgw.left) * k, (cy + c - bgw.top) * k);
@@ -3277,7 +3305,9 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             rt.SetTransform(&dock_t);
         }
         // ponto de app aberto; o Finder, como no Mac, está sempre aberto
-        if it.kind == Kind::App && (!l[it.app as usize].wins.is_empty() || l[it.app as usize].finder) && shell::setting("indicadores", "1") == "1" {
+        // só os apps têm índice na lista: Lixeira, pastas e Downloads não (it.app = -1)
+        let app_item = if it.kind == Kind::App { l.get(it.app as usize) } else { None };
+        if app_item.is_some_and(|a| apps::deve_mostrar_ponto_dock(!a.wins.is_empty(), a.finder, a.na_bandeja)) && shell::setting("indicadores", "1") == "1" {
             if leo {
                 // Leopard: a luz azul do app aberto, acesa no tampo junto da borda da frente
                 let lc = pt(it.cx, bg.bottom - tile * 0.13);
@@ -4515,6 +4545,8 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 return LRESULT(0);
             }
             let it = st.items[i as usize];
+            // veio de um programa sem administrador (ver mouse_atalhos): só fecha, nunca abre nada
+            let repassado = w.0 == crate::mouse_atalhos::MEIO_REPASSADO;
             match it.kind {
                 Kind::App => {
                     // opção do Dock (desligada por padrão): o botão do meio fecha o app
@@ -4529,6 +4561,9 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                             }
                         }
                     }
+                    if repassado {
+                        return LRESULT(0);
+                    }
                     let Some(a) = apps::list().get_mut(it.app as usize) else { return LRESULT(0) };
                     let exe = a.exe.rsplit('\\').next().unwrap_or("").to_lowercase();
                     let chromium = ["chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "thorium.exe"].contains(&exe.as_str());
@@ -4540,6 +4575,7 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                     log!("dock: nova janela de {} (botão do meio)", a.name);
                     ui::frame_clock(st.icons, WM_DOCKFRAME, true);
                 }
+                _ if repassado => {}
                 Kind::Trash => open_finder("shell:RecycleBinFolder"),
                 Kind::Downloads => open_finder("shell:Downloads"),
                 _ => {}
@@ -5096,9 +5132,34 @@ fn sync_displays() {
         }
         mudou = true;
     }
+    // A montagem do vidro real só cobre uma tela. O ajuste vale enquanto
+    // há um Dock extra, inclusive ao ligar ou desligar um monitor.
+    let fosco = fosco_espelhado(&shell::setting("dock_fosco_todos", "0"), EXTRA.get().len());
+    if mudou || primary().fosco_todos != fosco {
+        for view in views() {
+            let _g = UseView::new(view);
+            let st = d();
+            if st.fosco_todos != fosco {
+                st.fosco_todos = fosco;
+                st.last_bg = rf(0.0, 0.0, 0.0, 0.0);
+                paint_v();
+            }
+        }
+    }
     if mudou {
         crate::apply_work_area();
     }
+}
+fn fosco_espelhado(ajuste: &str, extras: usize) -> bool {
+    extras > 0 && ajuste == "1"
+}
+#[cfg(test)]
+#[test]
+fn dock_frost_only_when_mirrored() {
+    assert!(!fosco_espelhado("0", 1));
+    assert!(!fosco_espelhado("1", 0));
+    assert!(fosco_espelhado("1", 1));
+    assert!(fosco_espelhado("1", 2));
 }
 /// PR #355: o Dock deste monitor existe (o principal ou o de "Todos os monitores")
 pub fn on_monitor(hm: HMONITOR) -> bool {
@@ -5155,6 +5216,17 @@ pub fn restore_origin(h: HWND) -> RECT {
     }
     minimize_target(h)
 }
+/// the Dock hidden by a full-screen app does not paint, so `build_items` leaves every icon at 0 until it comes back. When
+/// Windows asks for the place before that, the genie ran into the corner of the screen: work the places out here, at rest
+/// (the magnification is frozen as it was when the Dock went away)
+fn place_hidden_icons() {
+    if !d().fullscreen {
+        return;
+    }
+    let mag = std::mem::replace(&mut d().mag_amt, 0.0);
+    layout();
+    d().mag_amt = mag;
+}
 /// tela: onde a janela minimizada vai parar (no ícone do app com dock_minimizar_no_icone)
 pub fn minimize_target(h: HWND) -> RECT {
     // PR #355: com um Dock em cada monitor, o do monitor da janela
@@ -5164,6 +5236,7 @@ pub fn minimize_target(h: HWND) -> RECT {
             return minimize_target(h);
         }
     }
+    place_hidden_icons();
     if d().min_no_icone && !h.0.is_null() {
         let r = app_icon_target(h);
         if r.right > r.left {
@@ -5189,6 +5262,7 @@ pub fn app_icon_target(h: HWND) -> RECT {
         return RECT::default();
     }
     let Some(id) = apps::of_window(h).map(|a| a.id.clone()) else { return RECT::default() };
+    place_hidden_icons();
     for it in d().items.clone().iter() {
         if it.kind == Kind::App && apps::list().get(it.app as usize).is_some_and(|a| a.id == id) {
             return icon_slot_rect(it);
@@ -5279,14 +5353,26 @@ pub fn set_fullscreen(on: bool) {
 /// Esvaziar Lixeira (menu da Lixeira no Dock e o do Finder): o alerta do Mac, e só depois a Lixeira é esvaziada, sem a
 /// confirmação do Windows
 pub fn esvaziar_lixeira() {
+    if comum::lixeira::em_andamento() {
+        return;
+    }
     alertas::confirm(&tr("Tem certeza de que deseja apagar permanentemente os itens da Lixeira?"), &tr("Você não pode desfazer esta ação."), &tr("Esvaziar Lixeira"), Box::new(|| {
-        unsafe {
-            let _ = SHEmptyRecycleBinW(None, PCWSTR::null(), SHERB_NOCONFIRMATION | SHERB_NOSOUND);
+        if comum::lixeira::esvaziar(
+            || Some(SHERB_NOCONFIRMATION | SHERB_NOSOUND),
+            |resultado| shell::na_interface(Box::new(move || fim_lixeira(resultado))),
+        ).is_err() {
+            fim_lixeira(comum::lixeira::Resultado::Falha);
         }
-        shell::sound("empty_trash");
-        build_items();
-        paint();
     }), "");
+}
+fn fim_lixeira(resultado: comum::lixeira::Resultado) {
+    use comum::lixeira::Resultado;
+    pedir_lixeira();
+    match resultado {
+        Resultado::Esvaziada => shell::sound("empty_trash"),
+        Resultado::Falha => alertas::informar(&tr("Esvaziar Lixeira"), &tr("Não foi possível concluir a operação."), ""),
+        Resultado::SemAcao => (),
+    }
 }
 fn set_fullscreen_v(on: bool) {
     let st = d();
@@ -5546,6 +5632,27 @@ fn label_of_an_app_index_outside_the_list_is_empty() {
 #[cfg(test)]
 mod dock_physics_tests {
     use super::*;
+
+    #[test]
+    fn hidden_dock_still_knows_where_its_icons_are() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut view = new_d();
+        let _view = UseView::new(&mut view as *mut D as usize);
+        view.min_no_icone = false;
+        build_items();
+        layout();
+        let place = |r: RECT| (r.left, r.top, r.right, r.bottom);
+        let shown = place(minimize_target(HWND::default()));
+        // a full-screen app hides the Dock while the pointer magnifies it, and then the list of apps changes
+        view.fullscreen = true;
+        view.magnify = true;
+        view.mag_amt = 1.0;
+        view.last_mouse_x = view.items[0].cx;
+        update_v();
+        assert!(view.items.iter().all(|it| it.cx == 0.0));
+        assert_eq!(place(minimize_target(HWND::default())), shown);
+        assert_eq!(view.mag_amt, 1.0);
+    }
 
     #[test]
     fn fullscreen_dock_ignores_a_frame_already_in_the_queue() {

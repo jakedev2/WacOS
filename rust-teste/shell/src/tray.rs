@@ -720,10 +720,68 @@ pub fn abrir_pelo_icone(exe: &str) -> bool {
     click(i, WM_LBUTTONUP, p);
     true
 }
+/// Envia clique duplo esquerdo ao ícone da bandeja do app (Qt apps como KakaoTalk ignoram o clique simples).
+pub fn duplo_clique_icone(exe: &str) -> bool {
+    let Some((achado, por_nome, alvo_nome)) = achar_icone(exe) else { return false };
+    let Some((i, _)) = achado.or(por_nome) else { return false };
+    let Some(mut c) = s().icons.get(i).cloned() else { return false };
+    unsafe {
+        if !IsWindow(c.hwnd).as_bool() {
+            remover_icone(&mut s().icons, i);
+            if let Some(f) = &s().changed {
+                f();
+            }
+            return false;
+        }
+        if c.callback == 0 {
+            let r = retorno_no_explorador(c.hwnd, c.uid);
+            if r == 0 {
+                let _ = PostMessageW(c.hwnd, RegisterWindowMessageW(w!("TaskbarCreated")), WPARAM(0), LPARAM(0));
+                return false;
+            }
+            c.callback = r;
+            if let Some(x) = s().icons.get_mut(i) {
+                x.callback = r;
+            }
+        }
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        let mut pid = 0;
+        GetWindowThreadProcessId(c.hwnd, Some(&mut pid));
+        keybd_event(0xE8, 0, KEYBD_EVENT_FLAGS(0), 0);
+        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+        let _ = AllowSetForegroundWindow(pid);
+        ULTIMO_CLIQUE.store(((p.x as i64) << 32) | (p.y as u32 as i64), Ordering::Relaxed);
+        let versao = if c.version == 0 && crate::apps::exe_of_pid(pid).to_lowercase().ends_with("\\explorer.exe") { 4 } else { c.version };
+        log!("dock: {} sem resposta ao clique simples; enviando clique duplo na bandeja", alvo_nome);
+        send_icon(&c, versao, WM_LBUTTONDBLCLK, p);
+        send_icon(&c, versao, WM_LBUTTONUP, p);
+    }
+    true
+}
 /// o processo dono do ícone da bandeja do app, sem clicar nele; só pelo caminho inteiro do .exe (o nome sozinho, como
 /// "launcher.exe", pode ser de outro app)
 pub fn icone_do_exe(exe: &str) -> Option<u32> {
     achar_icone(exe)?.0.map(|(_, pid)| pid)
+}
+/// o caminho inteiro (minúsculas) do .exe dono de cada ícone visível da bandeja, como o icone_do_exe compara
+pub fn exes_com_icone() -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for c in s().icons.iter() {
+        if c.hidden || !unsafe { IsWindow(c.hwnd).as_bool() } {
+            continue;
+        }
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(c.hwnd, Some(&mut pid)) };
+        if pid == 0 {
+            continue;
+        }
+        let dono = crate::apps::exe_of_pid(pid).to_lowercase();
+        if !dono.is_empty() && !dono.ends_with("\\explorer.exe") && !v.contains(&dono) {
+            v.push(dono);
+        }
+    }
+    v
 }
 /// o ícone do processo do app: (pelo caminho inteiro, só pelo nome do .exe, o nome), cada um (índice, pid)
 #[allow(clippy::type_complexity)]

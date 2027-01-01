@@ -199,6 +199,29 @@ mod testes_tamanho_f11 {
     use super::*;
 
     #[test]
+    fn f11_com_titulo_preserva_o_cliente_do_tamanho_da_tela() {
+        unsafe {
+            let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!(""),
+                WS_OVERLAPPEDWINDOW, 20, 30, 600, 400, None, None, None, None).unwrap();
+            let mut i = Info::new(h);
+            i.style = get_style(h);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            assert!(GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool());
+            let m = mi.rcMonitor;
+            let (wr, cr, o) = (win_rect(h), client_rect(h), client_origin(h));
+            SetWindowPos(h, None, m.left - (o.x - wr.left), m.top - (o.y - wr.top),
+                m.right - m.left + wr.right - wr.left - cr.right, m.bottom - m.top + wr.bottom - wr.top - cr.bottom,
+                SWP_NOZORDER | SWP_NOACTIVATE).unwrap();
+            let antes = win_rect(h);
+            assert!(fullscreen(h) && !zoomed(h));
+            fix_oversize(&mut i);
+            let depois = win_rect(h);
+            DestroyWindow(h).unwrap();
+            assert_eq!(depois, antes);
+        }
+    }
+
+    #[test]
     fn maximizada_respeita_barra_e_nao_insiste_contra_o_app() {
         unsafe {
             let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!(""),
@@ -337,6 +360,11 @@ pub fn fix_oversize(i: &mut Info) {
                 }
             }
         }
+        return;
+    }
+    // #1416: ao reabrir em F11, o app pode manter WS_CAPTION, mas o cliente
+    // já cobre o monitor. Não trate essa tela cheia como uma janela grande demais.
+    if fullscreen(h) {
         return;
     }
     let (l, t, r, b) = insets(i);

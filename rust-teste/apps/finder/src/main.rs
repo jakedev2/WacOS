@@ -869,14 +869,47 @@ fn paint_window() {
 }
 // ---------------------------------------------------------------------------
 // entrada
+fn rects_overlap(a: RectF, b: RectF) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+fn band_hits_item(view: View, cell: RectF, icon: RectF, label: RectF, bx: RectF) -> bool {
+    if matches!(view, View::List | View::Columns) {
+        rects_overlap(cell, bx)
+    } else {
+        rects_overlap(inflate(icon, 2.0), bx) || rects_overlap(label, bx)
+    }
+}
+#[cfg(test)]
+mod column_band_tests {
+    use super::*;
+
+    #[test]
+    fn column_view_band_hits_full_row_and_skips_outside_rows() {
+        let cell = rf(142.0, 26.0, 362.0, 48.0);
+        let icon = rf(154.0, 29.0, 170.0, 45.0);
+        let label = rf(177.0, 26.0, 260.0, 48.0);
+        // Dragging through empty space on the right side of the row still selects it in column view.
+        let right_side_band = rf(310.0, 30.0, 420.0, 90.0);
+        assert!(band_hits_item(View::Columns, cell, icon, label, right_side_band));
+        assert!(band_hits_item(View::List, cell, icon, label, right_side_band));
+        // Icons view still checks only the icon and label rects.
+        assert!(!band_hits_item(View::Icons, cell, icon, label, right_side_band));
+        // A band strictly below the row does not hit it.
+        let below_band = rf(142.0, 60.0, 362.0, 120.0);
+        assert!(!band_hits_item(View::Columns, cell, icon, label, below_band));
+        // A band strictly to the right of the column does not hit it.
+        let outside_right_band = rf(370.0, 10.0, 460.0, 120.0);
+        assert!(!band_hits_item(View::Columns, cell, icon, label, outside_right_band));
+    }
+}
 fn update_band(view_pt: Ponto) {
     let c = content_rect();
     s().band_end = pt(view_pt.x.clamp(c.left, c.right), view_pt.y - c.top + s().scroll);
     let (a, e) = (s().band_start, s().band_end);
     let bx = rf(a.x.min(e.x), a.y.min(e.y), a.x.max(e.x), a.y.max(e.y));
-    let hit = |r: RectF| r.left < bx.right && r.right > bx.left && r.top < bx.bottom && r.bottom > bx.top;
+    let view = s().view;
     for i in 0..s().items.len() {
-        let h = if s().view == View::List { hit(cell_doc(i)) } else { hit(inflate(icon_doc(i), 2.0)) || hit(label_doc(i)) }; // lista: a linha inteira conta
+        let h = band_hits_item(view, cell_doc(i), icon_doc(i), label_doc(i), bx); // lista e colunas: a linha inteira conta
         let base = s().band_base.get(i).copied().unwrap_or(false);
         let mods = s().band_mods;
         s().items[i].sel = if mods & MK_CONTROL.0 != 0 {
@@ -1050,6 +1083,10 @@ fn handle_key(mut vk: u16, lparam: isize) -> bool {
     }
     if painel::go_key(vk, shift, ctrl) {
         return true; // Ir para a Pasta aberto
+    }
+    if ctrl && !shift && vk == b'K' as u16 && !s().search_focus && !s().pick.on {
+        shell_open("explorer.exe", Some("shell:NetworkPlacesFolder"));
+        return true;
     }
     if ctrl && shift && vk == b'G' as u16 {
         painel::go_open(true);
@@ -2088,7 +2125,7 @@ fn clique_outra_coluna(p: Ponto, so_item: bool) -> bool {
         }
         vistas::column_enter_select(si, false, &pick);
         invalidate();
-        return true;
+        return !pick.is_empty() || s().loading;
     }
     false
 }
@@ -2237,12 +2274,8 @@ unsafe fn on_lbutton_down(h: HWND, w: WPARAM, l: LPARAM) {
     let i = hit_item_ex(p, shift);
     s().drag_start_px = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
     *PRESS_BAND.get() = false;
-    if i < 0 && (s().view == View::Columns || s().view == View::Gallery) {
-        // sem retângulo de seleção nessas visões
-        if s().view == View::Columns {
-            clear_sel();
-            s().focus = -1;
-        }
+    if i < 0 && s().view == View::Gallery {
+        // sem retângulo de seleção na galeria
         invalidate();
         return;
     }
@@ -2281,6 +2314,7 @@ unsafe fn on_lbutton_down(h: HWND, w: WPARAM, l: LPARAM) {
         s().band_mods = w.0 as u32 & (MK_CONTROL.0 | MK_SHIFT.0);
         if s().band_mods == 0 {
             clear_sel();
+            s().focus = -1;
         }
         s().band_base = s().items.iter().map(|e| e.sel).collect();
         let c = content_rect();
@@ -3694,6 +3728,14 @@ fn main() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        // Open/Save picker: the result file is already written and the window is gone, and the app that asked is
+        // waiting for this process to end. The normal teardown (thumbnail threads still inside a shell extension or
+        // Media Foundation, OLE, DLL detach) sometimes spun for 12+ s or crashed in WerFault, so the browser froze or
+        // got "cancelled" (Discord build-74; issues #1540, #1285). Nothing left to save: end right here with the code.
+        if s().pick.on {
+            use comum::windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            let _ = TerminateProcess(GetCurrentProcess(), s().exit_code as u32);
+        }
         // Shell can also post WM_QUIT directly to the unused reserve.
         if em_reserva() {
             retire_spare(h);
@@ -3708,7 +3750,22 @@ fn main() {
             OleUninitialize();
         }
     }
-    std::process::exit(if s().pick.on { s().exit_code } else { 0 });
+    let code = if s().pick.on { s().exit_code } else { 0 };
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // Windows.Data.Pdf.dll (loaded for PDF thumbnails / Quick Look) releases a cached D3D11/DXGI
+    // device inside DllMain(DLL_PROCESS_DETACH), raising 0x0000087a (DXGI_ERROR_INVALID_CALL) during
+    // ExitProcess on some GPU drivers. That turned a successful --escolher Save (exit code 0) into a
+    // crash/cancel and triggered WER. All Finder state, options, and --resultado files are already
+    // flushed above, so exit cleanly via TerminateProcess (matching shell/src/principal.rs).
+    unsafe {
+        let _ = comum::windows::Win32::System::Threading::TerminateProcess(
+            comum::windows::Win32::System::Threading::GetCurrentProcess(),
+            code as u32,
+        );
+    }
+    std::process::exit(code);
 }
 fn drop_ole(_d: IDropTarget) {}
 fn _uso(_: &COPYDATASTRUCT) {}

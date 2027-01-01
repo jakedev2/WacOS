@@ -8,6 +8,7 @@ use std::sync::Mutex;
 
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
+use comum::windows::Win32::Graphics::Gdi::ScreenToClient;
 use comum::windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
@@ -54,6 +55,12 @@ static HOOK_WANT: AtomicBool = AtomicBool::new(false);
 static HOOK_STARTING: AtomicBool = AtomicBool::new(false);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static WHEEL_SMOOTH_ON: AtomicBool = AtomicBool::new(false);
+/// dock_meio_fecha: o botão do meio no ícone do Dock fecha o app
+static DOCK_QUIT: AtomicBool = AtomicBool::new(false);
+/// a janela do Dock em que desceu um botão do meio que o Windows não entregaria (ver `repassa_meio`)
+static MEIO_EM: AtomicIsize = AtomicIsize::new(0);
+/// o wParam do WM_MBUTTONUP repassado por `repassa_meio`
+pub const MEIO_REPASSADO: usize = 0x4D45_494F;
 static MOUSE_ACT_MEIO: AtomicU32 = AtomicU32::new(0);
 static MOUSE_ACT_X1: AtomicU32 = AtomicU32::new(0);
 static MOUSE_ACT_X2: AtomicU32 = AtomicU32::new(0);
@@ -105,12 +112,38 @@ fn is_modern_scroll_window(pt: POINT) -> bool {
     }
 }
 
+/// Com o Shell como administrador, o Windows não entrega às janelas dele o clique que um programa sem administrador
+/// injeta (o Logi Options+ manda assim o botão do meio). O gancho ainda o vê, marcado com LLMHF_LOWER_IL_INJECTED.
+fn bloqueado_pelo_windows(flags: u32, msg: u32) -> bool {
+    flags & LLMHF_LOWER_IL_INJECTED != 0 && matches!(msg, WM_MBUTTONDOWN | WM_MBUTTONUP)
+}
+
+/// repassa esse clique ao Dock, só com "Fechar o app com o botão do meio" ligado. true = tratado aqui
+unsafe fn repassa_meio(msg: u32, pt: POINT) -> bool {
+    let h = WindowFromPoint(pt);
+    let no_dock = DOCK_QUIT.load(Ordering::Relaxed) && !h.0.is_null() && shell::class_name(h) == "ShellDock";
+    if msg == WM_MBUTTONDOWN {
+        MEIO_EM.store(if no_dock { h.0 as isize } else { 0 }, Ordering::Relaxed);
+        return no_dock;
+    }
+    if MEIO_EM.swap(0, Ordering::Relaxed) != h.0 as isize || !no_dock {
+        return false;
+    }
+    let mut p = pt;
+    let _ = ScreenToClient(h, &mut p);
+    let _ = PostMessageW(h, WM_MBUTTONUP, WPARAM(MEIO_REPASSADO), LPARAM(((p.y as u16 as u32) << 16 | p.x as u16 as u32) as isize));
+    true
+}
+
 unsafe extern "system" fn mouse_hook(code: i32, w_: WPARAM, l: LPARAM) -> LRESULT {
     let hk = HHOOK(HOOK.load(Ordering::Relaxed) as *mut _);
     if code != HC_ACTION as i32 || PAUSED.load(Ordering::Relaxed) {
         return CallNextHookEx(hk, code, w_, l);
     }
     let ms = &*(l.0 as *const MSLLHOOKSTRUCT);
+    if bloqueado_pelo_windows(ms.flags, w_.0 as u32) && repassa_meio(w_.0 as u32, ms.pt) {
+        return LRESULT(1);
+    }
     if (ms.flags & LLMHF_INJECTED) != 0 || ms.dwExtraInfo == shell::KEY_MARK {
         return CallNextHookEx(hk, code, w_, l);
     }
@@ -265,7 +298,10 @@ pub fn reload() {
     MOUSE_ACT_X2.store(m_x2, Ordering::Relaxed);
     WHEEL_SMOOTH_ON.store(smooth, Ordering::Relaxed);
 
-    ensure_hook(m_meio != 0 || m_x1 != 0 || m_x2 != 0 || smooth);
+    let quit = shell::setting("dock_meio_fecha", "0") == "1";
+    DOCK_QUIT.store(quit, Ordering::Relaxed);
+
+    ensure_hook(m_meio != 0 || m_x1 != 0 || m_x2 != 0 || smooth || (quit && crate::principal::esta_elevado()));
 }
 
 pub fn pausar(on: bool) {
@@ -336,5 +372,15 @@ mod mouse_atalhos_tests {
             sum += s;
         }
         assert_eq!(sum, 240);
+    }
+
+    /// só o botão do meio que o Windows barraria (de um programa sem administrador); o do mouse chega sozinho à janela
+    #[test]
+    fn so_repassa_o_clique_barrado() {
+        assert!(bloqueado_pelo_windows(LLMHF_LOWER_IL_INJECTED | LLMHF_INJECTED, WM_MBUTTONUP));
+        assert!(bloqueado_pelo_windows(LLMHF_LOWER_IL_INJECTED | LLMHF_INJECTED, WM_MBUTTONDOWN));
+        assert!(!bloqueado_pelo_windows(LLMHF_INJECTED, WM_MBUTTONUP));
+        assert!(!bloqueado_pelo_windows(0, WM_MBUTTONUP));
+        assert!(!bloqueado_pelo_windows(LLMHF_LOWER_IL_INJECTED | LLMHF_INJECTED, WM_LBUTTONUP));
     }
 }

@@ -2295,7 +2295,11 @@ fn ajustes(p: RectF) {
                     let sr = (sw.bottom - sw.top) / 2.0;
                     if crate::liq::ligado() {
                         // Animações líquidas: o interruptor do comum::kit (o Toggle do rust-glass, a bolinha vira lente)
-                        comum::kit::interruptor(sw, on, true);
+                        // no trilho do tamanho dos Ajustes do WacOS (36 x 16). Num trilho de 38 x 22 a pílula do
+                        // rust-glass (36 x 23 num trilho de altura 27) ocupava quase tudo e andava 5 px: parecia presa
+                        // no meio, larga e encostada à direita
+                        let cy = (sw.top + sw.bottom) / 2.0;
+                        comum::kit::interruptor(rf(sw.right - 36.0, cy - 8.0, sw.right, cy + 8.0), on, true);
                     } else {
                         fill(sw, if on { azul() } else if e { rgb(80, 80, 84, 1.0) } else { rgb(225, 225, 228, 1.0) }, sr);
                         let ccx = if on { sw.right - sr } else { sw.left + sr };

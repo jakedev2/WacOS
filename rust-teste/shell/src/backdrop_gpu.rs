@@ -27,6 +27,8 @@ pub(super) mod gpu {
     /// a peça é a lente de um ícone de vidro (Dock, Transparente/Tingido): o material do Dock um tom acima,
     /// como o corpo dos ícones do Clear do macOS 26
     pub(super) static ICONE: AtomicBool = AtomicBool::new(false);
+    /// a peça não tem aro nem fio de luz na borda (backdrop::sem_aro: o vidro atrás da barra de menus)
+    pub(super) static SEM_ARO: AtomicBool = AtomicBool::new(false);
     /// quanto da tinta da peça fica por cima do vidro pela GPU no claro (diag_vidro_claro, 6º número, troca na hora)
     pub fn tinta_claro() -> f32 {
         let d: Vec<f32> = crate::shell::setting("diag_vidro_claro", "").split(',').filter_map(|v| v.trim().parse().ok()).collect();
@@ -180,7 +182,7 @@ float4 ps_vidro(V i) : SV_Target {
         // (sem a luz que a lente concentrava do outro lado: era a borda de baixo acesa)
         // a linha escura logo dentro do contorno leva a cor do corpo inteiro (é onde os raios mais viram)
         float lin = exp(-pow(max(dd - 0.18 * e.x, 0) / max(0.40 * e.x, 0.7), 2));
-        if (lin > 0.01 && h.z > 0) {
+        if (lin > 0.01 && h.z > 0 && g.z < 0.5) {
             float3 cc = vibra(fundo(lerp(base - n * meio, base - cp, 0.8)), 10.0);
             col = lerp(col, cc * 0.5, h.z * lin * (1 - 0.92 * smoothstep(0.1, 0.8, longe)));
         }
@@ -393,7 +395,8 @@ float4 ps_vidro(V i) : SV_Target {
             let (wc, hc) = (w.ceil().max(1.0) as u32, h.ceil().max(1.0) as u32);
             // vidro_lente=1: o material do rust-glass por cima da lente (arco-íris contínuo, borda e fio com cor)
             let lente_on = crate::shell::setting("vidro_lente", "1") == "1";
-            let lente = if lente_on { [1.0f32, 0.14, 0.22, 0.18] } else { [0.0f32; 4] };
+            let sem_aro = SEM_ARO.load(Ordering::Relaxed);
+            let lente = if lente_on && sem_aro { [1.0f32, 0.0, 0.0, 0.0] } else if lente_on { [1.0f32, 0.14, 0.22, 0.18] } else { [0.0f32; 4] };
             let kk = if cromatico { 0.06f32 } else if lente_on { 0.05 } else { 0.0 };
             // comparado com o Dock da Apple a lente do D2D dobrava demais: metade do desvio, faixa 30 % mais estreita
             let (dmax, bezel) = (dmax * 0.45, bezel * 0.7);
@@ -434,7 +437,7 @@ float4 ps_vidro(V i) : SV_Target {
             passada(&ctx, g.blur.as_ref().unwrap(), &a1.srv, a0, bw, bh, &[[0.0, 1.0, sd, pares], inv, z, z, z, z, z, z]);
             let fio = comum::vidro::contorno();
             let escuro = ui::dark();
-            let ganho = if brilho { (if escuro { 0.75 } else { 0.85 }) * fio } else { 0.0 };
+            let ganho = if brilho && !sem_aro { (if escuro { 0.75 } else { 0.85 }) * fio } else { 0.0 };
             let faixa = 3.0 * px;
             // dockLight: saturação 1,8, +0,08, luma 0,30..0,77; dockDark: saturação 1,6, luma 0,08..0,65
             // claro medido contra um print do macOS 26 (MacStories, tema claro) no mesmo papel de parede: sobre um azul-marinho

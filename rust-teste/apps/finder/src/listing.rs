@@ -81,6 +81,12 @@ pub enum ListResult {
         is_reload: bool,
         silent: bool,
     },
+    BitLockerLocked {
+        gen: u32,
+        folder: String,
+        is_reload: bool,
+        silent: bool,
+    },
 }
 
 pub struct DriveProbeResult {
@@ -495,6 +501,26 @@ fn run_job(job: ListJob) {
         }
     }
     let mut a_ = attrs_raw(&job.folder);
+    // volume bloqueado pelo BitLocker: não espera 1,5 s tentando ler; pede o desbloqueio nativo do Windows
+    if a_.is_none() && !is_network_path(&job.folder) {
+        if let Some(root) = comum::bitlocker::drive_root(&job.folder) {
+            if comum::bitlocker::is_drive_root_path(&job.folder) && comum::bitlocker::is_locked(&root) {
+                if is_cur() {
+                    post(
+                        job.hwnd,
+                        job.gen,
+                        ListResult::BitLockerLocked {
+                            gen: job.gen,
+                            folder: root,
+                            is_reload: job.is_reload,
+                            silent: job.silent,
+                        },
+                    );
+                }
+                return;
+            }
+        }
+    }
     // raiz de unidade local recém-conectada: tenta por até ~1,5 s fora da thread da interface
     if a_.is_none() && !is_network_path(&job.folder) && job.folder.len() <= 3 && job.folder.len() >= 2 && job.folder.as_bytes()[1] == b':' {
         let root = format!("{}\\", &job.folder[..2]);
@@ -761,8 +787,13 @@ pub fn request_drive_probe(hwnd: HWND, root: &str, force: bool) {
                     }
                 }
             }
-            let md = std::fs::metadata(&root_up).ok();
-            let exists = md.is_some();
+            let md = std::fs::metadata(&root_up);
+            let bitlocker_locked = matches!(
+                &md,
+                Err(e) if e.raw_os_error().map(|c| comum::bitlocker::is_locked_code(c as u32)).unwrap_or(false)
+            ) || (md.is_err() && comum::bitlocker::is_locked(&root_up));
+            let md = md.ok();
+            let exists = md.is_some() || bitlocker_locked;
             let (mtime, ctime) = if let Some(ref m) = md {
                 use std::os::windows::fs::MetadataExt;
                 (m.last_write_time(), m.creation_time())
@@ -776,7 +807,7 @@ pub fn request_drive_probe(hwnd: HWND, root: &str, force: bool) {
                 root_up.clone()
             };
             let (mut free_bytes, mut total_bytes) = (0u64, 0u64);
-            if exists && (drive_type == 2 || drive_type == 3) {
+            if exists && !bitlocker_locked && (drive_type == 2 || drive_type == 3) {
                 unsafe {
                     if GetDiskFreeSpaceExW(pc(&rw), Some(&mut free_bytes), Some(&mut total_bytes), None).is_err() {
                         free_bytes = 0;

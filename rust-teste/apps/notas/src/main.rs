@@ -1873,6 +1873,21 @@ unsafe fn br_rim(rt: &ID2D1RenderTarget, r: RectF, raio: f32, c: Cor) {
 fn cantos_win10() -> bool {
     !comum::squircle::win11() && GFX.get().is_some() && !semaforo::leopard()
 }
+// A lateral deixa o acrílico do DWM à mostra. Como no Finder, a cor de destaque
+// da barra nativa não deve aparecer por trás dos botões da janela (#1159).
+fn frame_colors(h: HWND, dark: bool) {
+    let dm = BOOL::from(dark);
+    let border = if dark { app2d::colorref(88, 88, 92) } else { app2d::colorref(196, 196, 200) };
+    let caption = DWMWA_COLOR_NONE;
+    unsafe {
+        let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dm as *const _ as *const c_void, 4);
+        let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &border as *const _ as *const c_void, 4);
+        if DwmSetWindowAttribute(h, DWMWA_CAPTION_COLOR, &caption as *const _ as *const c_void, 4).is_err() {
+            let side = if dark { app2d::colorref(32, 34, 38) } else { app2d::colorref(236, 236, 240) };
+            let _ = DwmSetWindowAttribute(h, DWMWA_CAPTION_COLOR, &side as *const _ as *const c_void, 4);
+        }
+    }
+}
 fn quadro_win10(h: HWND) {
     if comum::squircle::win11() {
         return;
@@ -2886,10 +2901,9 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 }
                 invalidate();
             }
-            WM_SETTINGCHANGE => {
+            WM_SETTINGCHANGE | WM_THEMECHANGED => {
                 a().dark = app2d::dark() && !semaforo::leopard();
-                let dm = BOOL::from(a().dark);
-                let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(20), &dm as *const _ as *const c_void, 4);
+                frame_colors(h, a().dark);
                 editor::set_dark(a().dark);
                 invalidate();
             }
@@ -3895,10 +3909,7 @@ fn main() {
         a().scale = GetDpiForWindow(h) as f32 / 96.0;
         let mg = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
         let _ = DwmExtendFrameIntoClientArea(h, &mg);
-        let dm = BOOL::from(dark);
-        let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(20), &dm as *const _ as *const c_void, 4);
-        let border = if dark { app2d::colorref(88, 88, 92) } else { app2d::colorref(196, 196, 200) };
-        let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(34), &border as *const _ as *const c_void, 4);
+        frame_colors(h, dark);
         let backdrop = 3i32; // DWMSBT_TRANSIENTWINDOW: acrílico (a barra lateral é transparente)
         let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(38), &backdrop as *const _ as *const c_void, 4);
         match comum::tahoe::Gfx::init(h) {

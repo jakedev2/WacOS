@@ -185,11 +185,14 @@ pub fn wacos_fora_da_instalacao(exe: &str, localappdata: &str) -> bool {
     let dir = format!("{}\\programs\\wacos\\", localappdata.trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase());
     !exe.replace('/', "\\").to_lowercase().starts_with(&dir)
 }
-/// o alerta na thread da interface (menos o Explorador, que volta sozinho, o próprio WerFault e as builds de teste do
+fn processo_ignorado(exe: &str) -> bool {
+    let base = exe.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
+    exe.is_empty() || matches!(base.as_str(), "explorer.exe" | "werfault.exe" | "logonui.exe")
+}
+/// o alerta na thread da interface (menos o Explorador, que volta sozinho, o próprio WerFault, o LogonUI.exe e as builds de teste do
 /// WacOS fora da instalação)
 fn avisa(exe: String, origem: &str) {
-    let base = exe.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
-    if exe.is_empty() || base == "explorer.exe" || base == "werfault.exe" {
+    if processo_ignorado(&exe) {
         return;
     }
     if wacos_fora_da_instalacao(&exe, &std::env::var("LOCALAPPDATA").unwrap_or_default()) {
@@ -302,7 +305,7 @@ pub fn sync() {
 
 #[cfg(test)]
 mod testes {
-    use super::{dado_do_evento, e_werfault, pid_da_falha, pid_do_evento, pids_novos, wacos_fora_da_instalacao};
+    use super::{dado_do_evento, e_werfault, pid_da_falha, pid_do_evento, pids_novos, processo_ignorado, wacos_fora_da_instalacao};
 
     #[test]
     fn build_de_teste_do_wacos() {
@@ -354,5 +357,14 @@ mod testes {
         assert_eq!(pid_da_falha("WerFault.exe -u -p 0 -s 1"), None);
         assert_eq!(pid_da_falha("WerFault.exe /h /shared Global\\abc /t 1 /p 99"), None);
         assert_eq!(pid_da_falha("WerFault.exe -k -rq"), None);
+    }
+
+    #[test]
+    fn ignora_processos_do_sistema_e_logonui() {
+        assert!(processo_ignorado(""));
+        assert!(processo_ignorado(r"C:\Windows\explorer.exe"));
+        assert!(processo_ignorado(r"C:\Windows\System32\WerFault.exe"));
+        assert!(processo_ignorado(r"C:\Windows\System32\LogonUI.exe"));
+        assert!(!processo_ignorado(r"C:\Program Files\App\app.exe"));
     }
 }

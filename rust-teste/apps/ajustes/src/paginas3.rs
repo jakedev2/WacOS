@@ -349,6 +349,8 @@ pub fn mesa_dock() -> Page {
         d1.iter().position(|d| d.eq_ignore_ascii_case(&v)).unwrap_or(0) as i32
     }, move |i| set_setting("dock_monitor", &d2[(i.max(0) as usize).min(d2.len() - 1)]));
     mon_row.enabled = devs.len() > 2;
+    let mut fosco_todos = flag("Vidro fosco no Dock em todas as telas", "dock_fosco_todos", "0", "Com o Dock em vários monitores, usa o mesmo vidro fosco em todos sem mudar os menus e painéis.");
+    fosco_todos.enabled = devs.len() > 2;
     // GitHub #14: a barra de tarefas do Windows nos monitores secundários (o Dock fica só no principal)
     let mut barra_win = flag("Manter a barra de tarefas do Windows nos outros monitores", "barra_windows_secundaria", "0", "O Dock fica só na tela principal.");
     barra_win.enabled = devs.len() > 2;
@@ -425,7 +427,7 @@ pub fn mesa_dock() -> Page {
     let pers = link_subpagina("Personalizar o Dock…", "Personalizar o Dock", personalizar_dock, 0, 0);
     let mut linhas = vec![dock];
     if dock_on {
-        linhas.extend([size, mag, mag_size, pos, mon_row, barra_win, hide, barra, min_efeito, min_jogos, titulo_duplo, min_icon, meio_fecha, clique_oculta, travar, anim, velocidade, ind, previa, previa_tam, previa_atraso, limites, dl, mesa_btn, mola, pers]);
+        linhas.extend([size, mag, mag_size, pos, mon_row, fosco_todos, barra_win, hide, barra, min_efeito, min_jogos, titulo_duplo, min_icon, meio_fecha, clique_oculta, travar, anim, velocidade, ind, previa, previa_tam, previa_atraso, limites, dl, mesa_btn, mola, pers]);
     }
     p.groups.push(g(linhas, "Dock", ""));
     for (dev, name) in mons.iter().skip(2) {

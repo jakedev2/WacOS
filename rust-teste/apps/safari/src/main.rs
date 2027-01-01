@@ -367,11 +367,26 @@ pub fn nova_aba(url: Option<&str>, ir: bool) -> usize {
     i
 }
 
+/// o campo de endereço aberto é da aba que saiu: fecha sem navegar (como o Esc). Senão a aba que volta aparecia com
+/// o campo vazio e o cursor piscando, sem o endereço dela (fechar a aba nova da Página Inicial)
+fn fechar_edicao() {
+    if a().editando {
+        ui::fechar_campo(0);
+        if !app2d::s().field.h.0.is_null() {
+            field_close();
+        }
+        a().editando = false;
+    }
+}
+
 pub fn mostrar_aba(i: usize) {
     if i >= a().abas.len() {
         return;
     }
     let antes = a().atual;
+    if i != antes {
+        fechar_edicao();
+    }
     if let Some(t) = a().abas.get(antes) {
         if let (Some(wv), false) = (t.wv.clone(), t.inicio) {
             web::capturar(t.id, &wv);
@@ -438,6 +453,9 @@ pub fn fechar_aba(i: usize) {
         return;
     }
     let era_atual = a().atual == i;
+    if era_atual {
+        fechar_edicao();
+    }
     if a().atual >= i && a().atual > 0 {
         a().atual -= 1;
     }
@@ -2696,11 +2714,18 @@ fn ao_evento(e: web::Ev) {
             // web app: um link para outra janela abre no Safari de sempre
             // (extensões vindas do Chrome abrem a página de boas-vindas ao instalar: lá já foram vistas)
             if !container.is_empty() && a().app_web.is_empty() {
+                web::soltar_janela(origem);
                 nova_aba_em_container(Some(&u), &container);
             } else if !a().app_web.is_empty() {
+                web::soltar_janela(origem);
                 abrir_janela(format!("{} \"{u}\"", args_desta_janela()).trim_start());
             } else if tick() >= a().silencio_ate {
-                nova_aba(Some(&u), true);
+                let i = nova_aba(Some(&u), true);
+                if let Some(nova) = a().abas.get(i).map(|t| t.id) {
+                    web::janela_para_aba(origem, nova);
+                }
+            } else {
+                web::soltar_janela(origem);
             }
         }
         Ev::Busca(n, i) => {

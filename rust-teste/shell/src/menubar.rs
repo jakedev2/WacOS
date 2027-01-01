@@ -454,6 +454,7 @@ static KEY_CMDS: &[KeyCmd] = &[
     KeyCmd { id: 1040, label: "Voltar", shortcut: "Alt+←", keys: &[ALT, 0x25] },
     KeyCmd { id: 1041, label: "Avançar", shortcut: "Alt+→", keys: &[ALT, 0x27] },
     KeyCmd { id: 1042, label: "Pasta Superior", shortcut: "Ctrl+↑", keys: &[CTRL, 0x26] },
+    KeyCmd { id: 1044, label: "Rede", shortcut: "Ctrl+K", keys: &[CTRL, k(b'K')] },
     KeyCmd { id: 1043, label: "Ir para a Pasta…", shortcut: "Ctrl+Shift+G", keys: &[CTRL, SHIFT, k(b'G')] },
     KeyCmd { id: 1050, label: "Ajuda", shortcut: "F1", keys: &[0x70] },
     KeyCmd { id: 1051, label: "Ajustes…", shortcut: "Ctrl+,", keys: &[CTRL, 0xBC] },
@@ -2191,7 +2192,7 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     };
     if shell::setting("logo_barra", "apple") == "windows" {
         // issue #150: logo do Windows no lugar da maçã: quatro quadrados retos
-        let (cx, cy, sq, gp) = (x + 17.0, hh / 2.0, 6.2f32, 1.2f32);
+        let (cx, cy, sq, gp) = (x + logo_w / 2.0, hh / 2.0, 6.2f32, 1.2f32);
         for i in 0..4 {
             let qx = cx - sq - gp / 2.0 + (i % 2) as f32 * (sq + gp);
             let qy = cy - sq - gp / 2.0 + (i / 2) as f32 * (sq + gp);
@@ -2209,10 +2210,10 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         let ok = gradient(rt, &[(0.0, col(0.62, 0.62, 0.63, 1.0)), (0.45, col(0.36, 0.36, 0.37, 1.0)), (1.0, col(0.16, 0.16, 0.17, 1.0))], pt(0.0, hh / 2.0 - 7.5), pt(0.0, hh / 2.0 + 6.5)).map(|lb| simbolo::draw(rt, "apple.logo", maca, &lb.cast().unwrap())).unwrap_or(false);
         if !ok {
             br.SetColor(&col(0.30, 0.30, 0.31, 1.0));
-            draw_logo(rt, &br, x + 17.0, hh / 2.0);
+            draw_logo(rt, &br, x + logo_w / 2.0, hh / 2.0);
         }
     } else if !simbolo::draw(rt, "apple.logo", maca, &br.cast().unwrap()) {
-        draw_logo(rt, &br, x + 17.0, hh / 2.0);
+        draw_logo(rt, &br, x + logo_w / 2.0, hh / 2.0);
     }
     x += logo_w;
     // issue #651: o nome vem da descrição do .exe, que em alguns programas é uma frase inteira ("A free,
@@ -2292,28 +2293,6 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     let (s1_hits, s1_r) = (bs().hits.len(), r);
     if s1 {
         rt.PushAxisAlignedClip(&rf(r, 0.0, ww, hh), D2D1_ANTIALIAS_MODE_ALIASED);
-    }
-    // #342: a letra da música à esquerda do relógio (a linha que está tocando, cortada se for longa). Sem faixa ou sem
-    // letra nada ocupa o lugar; barra_letra=0 tira
-    if shell::setting("barra_letra", "1") != "0" {
-        let mut t = ilha::letra_texto();
-        if !t.is_empty() {
-            const MAX_W: f32 = 260.0;
-            if ui::text_width(&tf_n, &t) > MAX_W {
-                let mut corte: Vec<char> = t.chars().collect();
-                while !corte.is_empty() && ui::text_width(&tf_n, &format!("{}…", corte.iter().collect::<String>())) > MAX_W {
-                    corte.pop();
-                }
-                t = format!("{}…", corte.iter().collect::<String>());
-            }
-            let w_ = ui::text_width(&tf_n, &t).min(MAX_W) + 2.0 * padd;
-            if r - w_ > lim_d {
-                add(rf(r - w_, 0.0, r, hh), Kind::Letra, 0);
-                br.SetColor(&fg_or_lit());
-                txt(rt, &t, &tf_n, rf(r - w_ + padd, 0.0, r - padd, hh), &br);
-                r -= w_;
-            }
-        }
     }
     // microfone/câmera em uso (issue #8): a bolinha laranja (microfone) ou verde (câmera) no vão antes da data/hora
     if shell::setting("barra_privacidade", "1") != "0" {
@@ -2767,7 +2746,49 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         txt(rt, t, &tf_n, rf(x + menu_pad, 0.0, x + w_, hh), &br);
         x += w_;
     }
+    // A letra usa só a sobra entre menus, Ilha e ícones. A linha da música
+    // não pode deslocar a bandeja para baixo da Ilha (#1514).
+    if !s1 && shell::setting("barra_letra", "1") != "0" {
+        let letra = ilha::letra_texto();
+        if !letra.is_empty() {
+            let mut wr = RECT::default();
+            let ilha_d = if GetWindowRect(bar, &mut wr).is_ok() {
+                ilha::limite_letra(wr).map_or(0.0, |d| (d - wr.left) as f32 / sc)
+            } else {
+                0.0
+            };
+            let livre = r - x.max(lim_d).max(ilha_d) - 8.0 - 2.0 * padd;
+            let t = ajustar_letra(&letra, livre.min(260.0), |v| ui::text_width(&tf_n, v));
+            if !t.is_empty() {
+                let w_ = ui::text_width(&tf_n, &t) + 2.0 * padd;
+                add(rf(r - w_, 0.0, r, hh), Kind::Letra, 0);
+                br.SetColor(&fg_or_lit());
+                txt(rt, &t, &tf_n, rf(r - w_ + padd, 0.0, r - padd, hh), &br);
+            }
+        }
+    }
 }
+fn ajustar_letra(t: &str, largura: f32, medir: impl Fn(&str) -> f32) -> String {
+    if largura <= 0.0 || t.is_empty() {
+        return String::new();
+    }
+    if medir(t) <= largura {
+        return t.to_string();
+    }
+    let cortes: Vec<_> = t.char_indices().map(|(i, _)| i).collect();
+    let n = cortes.partition_point(|&i| medir(&format!("{}…", &t[..i])) <= largura);
+    if n < 2 { String::new() } else { format!("{}…", &t[..cortes[n - 1]]) }
+}
+
+#[test]
+fn letra_cabe_sem_deslocar_icones() {
+    let medir = |s: &str| s.chars().count() as f32;
+    assert_eq!(ajustar_letra("音乐测试", 3.0, medir), "音乐…");
+    assert_eq!(ajustar_letra("ação", 4.0, medir), "ação");
+    assert_eq!(ajustar_letra("texto", 1.0, medir), "");
+    assert_eq!(ajustar_letra("texto", -5.0, medir), "");
+}
+
 // ---- menus
 /// menus próprios para os apps sem menu Win32 (os itens mandam o atalho do Windows do app); 0 = separador
 struct MenuDef {
@@ -2899,7 +2920,7 @@ fn generic_menu(title: &str, app: Option<&App>) -> Vec<Item> {
         return vec![kc(1030), kc(1031), kc(1032), kc(1033), sep(), hid, kc(1034)];
     }
     if title == tr("Ir") {
-        return vec![kc(1040), kc(1041), kc(1042), sep(), kc(1043), sep(), it(&tr("Recentes"), 1100), it(&tr("Documentos"), 1101), it(&tr("Mesa"), 1102), it(&tr("Downloads"), 1103), it(&tr("Início"), 1104), it(&tr("Este Computador"), 1105), it(&tr("Aplicativos"), 1106)];
+        return vec![kc(1040), kc(1041), kc(1042), sep(), kc(1043), kc(1044), sep(), it(&tr("Recentes"), 1100), it(&tr("Documentos"), 1101), it(&tr("Mesa"), 1102), it(&tr("Downloads"), 1103), it(&tr("Início"), 1104), it(&tr("Este Computador"), 1105), it(&tr("Aplicativos"), 1106)];
     }
     if title == tr("Janela") {
         let mut v = pre;
@@ -3005,6 +3026,19 @@ fn app_store() -> Option<String> {
     let a = std::path::Path::new(&shell::dir()).join(comum::nomes::EXE_APPSTORE);
     (shell::setting("appstore_padrao", "0") == "1" && a.exists()).then(|| a.to_string_lossy().into_owned())
 }
+/// O protocolo ms-windows-store: só existe com a Microsoft Store instalada (a chave fica presa ao pacote dela).
+/// Sem ele o ShellExecute devolvia o aviso do próprio Windows, "Este ficheiro não tem nenhuma aplicação associada"
+/// (issue #1706). A App Store do WacOS trata esses links, então é ela que abre quando a Store não está aqui.
+fn loja_do_windows() -> bool {
+    let mut k = HKEY::default();
+    let ok = unsafe { RegOpenKeyExW(HKEY_CLASSES_ROOT, w!("ms-windows-store"), 0, KEY_READ, &mut k).is_ok() };
+    if ok {
+        unsafe {
+            let _ = RegCloseKey(k);
+        }
+    }
+    ok
+}
 fn open_finder(args: &str) {
     if let Some(a) = apps::list().iter().find(|a| a.finder) {
         shell::abrir(Some("open"), &a.launch, args, "", SW_SHOWNORMAL);
@@ -3046,10 +3080,21 @@ fn run(id: i32, app: Option<&mut App>) {
             100 => sobre::show(),
             110 => crate::novidades::show(),
             101 => shell::open_settings(""),
-            102 => match app_store() {
-                Some(a) => open(&a, ""),
-                None => open("ms-windows-store:", ""),
-            },
+            102 => {
+                let nossa = std::path::Path::new(&shell::dir()).join(comum::nomes::EXE_APPSTORE);
+                if let Some(a) = app_store() {
+                    open(&a, "");
+                } else if loja_do_windows() {
+                    open("ms-windows-store:", "");
+                } else if nossa.exists() {
+                    // sem a Microsoft Store neste Windows: abre a nossa, que já trata os links ms-windows-store:
+                    log!("apple: a Microsoft Store não está neste Windows; abre a App Store do WacOS");
+                    open(&nossa.to_string_lossy(), "");
+                } else {
+                    // sem nenhuma das duas: o alerta do Mac, em vez do diálogo do Windows
+                    alertas::informar(&tr("Microsoft Store"), &tr("A Microsoft Store não está instalada neste Windows."), icone_pc());
+                }
+            }
             103 => shell::open_force_quit(false),
             104 => bloqueio::repousar(),
             // como no Mac: alerta com o ícone do computador, Cancelar | Reiniciar/Desligar
@@ -3993,6 +4038,7 @@ fn sync_vidro(bar: HWND) {
                     log!("barra de menus: vidro indisponível");
                     return;
                 }
+                backdrop::sem_aro(v); // a barra de vidro do Mac não tem contorno: sem o aro ficava uma moldura de 1 px em volta
                 apps::ours().push(v);
                 s().vidro.insert(key, v);
                 v
@@ -4553,6 +4599,40 @@ fn ocultar() -> bool {
 fn imersivo() -> bool {
     shell::setting("barra_ocultar_maximizada", "0") == "1" && !embaixo() && !ocultar()
 }
+// A ampliação com cantos usa uma janela normal com 2 px de margem, sem
+// WS_MAXIMIZE. A marca pode sobreviver a um redimensionamento manual. Confira
+// também o quadro visível, com e sem a reserva da barra após apply_work_area.
+fn ocupa_area_ampliada(r: RECT, area: RECT, topo_com_barra: i32) -> bool {
+    let perto = |a: i32, b: i32| a.abs_diff(b) <= 4;
+    perto(r.left, area.left) && perto(r.right, area.right) && perto(r.bottom, area.bottom)
+        && (perto(r.top, area.top) || perto(r.top, topo_com_barra))
+}
+
+#[cfg(test)]
+mod imersivo_tests {
+    use super::*;
+
+    #[test]
+    fn ampliada_antes_e_depois_de_liberar_o_topo() {
+        let area = RECT { left: -1920, top: -100, right: 0, bottom: 920 };
+        let janela = RECT { left: -1918, top: -66, right: -2, bottom: 918 };
+        assert!(ocupa_area_ampliada(janela, RECT { top: -68, ..area }, -68));
+        assert!(ocupa_area_ampliada(janela, area, -68));
+        assert!(ocupa_area_ampliada(RECT { top: -98, ..janela }, area, -68));
+        assert!(!ocupa_area_ampliada(RECT { top: 100, ..janela }, area, -68));
+        assert!(!ocupa_area_ampliada(RECT { right: -960, ..janela }, area, -68));
+    }
+}
+
+unsafe fn ampliada_com_cantos(fg: HWND, mon: HMONITOR) -> bool {
+    if GetPropW(fg, w!("MacJanelaAmpliada")).is_invalid() && GetPropW(fg, w!("WacOSZoomComCantos")).is_invalid() {
+        return false;
+    }
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    GetMonitorInfoW(mon, &mut mi).as_bool()
+        && ocupa_area_ampliada(comum::ampliacao::visivel(fg), mi.rcWork, mi.rcMonitor.top + height_on(mon))
+}
+
 /// a janela da frente mudou ou mudou de tamanho: maximizada (modo imersivo) esconde a barra do monitor dela
 pub fn set_maximizada(fg: HWND) {
     if s().bar.0.is_null() || desligada() {
@@ -4566,8 +4646,11 @@ pub fn set_maximizada(fg: HWND) {
             }
             let mut cloak = 0u32;
             let cloaked = DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &mut cloak as *mut _ as *mut c_void, 4).is_ok() && cloak != 0;
-            if IsZoomed(fg).as_bool() && !IsIconic(fg).as_bool() && IsWindowVisible(fg).as_bool() && !cloaked {
-                mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            if !IsIconic(fg).as_bool() && IsWindowVisible(fg).as_bool() && !cloaked {
+                let alvo = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+                if IsZoomed(fg).as_bool() || ampliada_com_cantos(fg, alvo) {
+                    mon = alvo;
+                }
             }
         }
         if mon == s().max_mon {
@@ -4926,10 +5009,19 @@ pub fn displays() {
         }
         assenta();
         if !baixo {
-            let alheias = shell::alheias_no_topo();
-            let _ = SetWindowPos(s().bar, HWND_TOPMOST, prim.1.left, prim.1.top, prim.1.right - prim.1.left, height_on(prim.0), SWP_NOACTIVATE);
-            crate::ilha::raise(); // a Ilha fica acima da barra (issue #1056)
-            shell::devolve_alheias(&alheias);
+            // o jogo que volta para a tela cheia exclusiva também manda WM_DISPLAYCHANGE, antes de o Shell ver a tela cheia:
+            // subir a barra por cima dele nessa hora tirava o foco dele, e ele se minimizava de novo. Sem olhar o monitor: na
+            // volta a janela do jogo passa um instante pelo do lado
+            let jogo = janela_de_jogo(GetForegroundWindow());
+            let (x, y, w, h) = (prim.1.left, prim.1.top, prim.1.right - prim.1.left, height_on(prim.0));
+            if jogo {
+                let _ = SetWindowPos(s().bar, None, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+            } else {
+                let alheias = shell::alheias_no_topo();
+                let _ = SetWindowPos(s().bar, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+                crate::ilha::raise(); // a Ilha fica acima da barra (issue #1056)
+                shell::devolve_alheias(&alheias);
+            }
         }
         // sobrando (monitor desligado): fecha
         while s().extras.len() > others.len() {

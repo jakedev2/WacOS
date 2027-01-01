@@ -838,7 +838,12 @@ unsafe fn glass_rect(dc: &ID2D1DeviceContext, r: RectF, radius: f32, tint: Cor, 
         return;
     }
     let mut pr = rf(r.left * k, r.top * k, r.right * k, r.bottom * k);
-    let cut = cut_top * k;
+    // O fundo da Central começa na borda da área visível. Preserve a forma toda
+    // da peça (inclusive os cantos) e deixe a janela recortar a parte de fora.
+    let inset = if st.banner_host { 0.0 } else { panel_inset(k) };
+    pr.top -= inset;
+    pr.bottom -= inset;
+    let cut = cut_top * k - inset;
     if st.real && !st.banner_host {
         // vidro real (issue #51): só junta a peça (o recorte das camadas da pilha vira o topo dela)
         if cut > pr.top {
@@ -911,7 +916,7 @@ fn glass_end() {
         }
         // cartões com texto: piso de tinta e um desfoque leve, como a Central de Controle (4,5); com 0 a tinta baixa
         // deixava o texto em cima do app de trás, com 20 o vidro real virava fosco chapado (sem clareza nem refração)
-        backdrop::set_pieces(st.back, wr.right as f32, wr.bottom as f32, &st.pecas, st.peca_tinta, 5.0);
+        backdrop::set_scrolling_pieces(st.back, wr.right as f32, wr.bottom as f32, &st.pecas, st.peca_tinta, 5.0);
         st.pecas.clear();
         return;
     }
@@ -1994,6 +1999,32 @@ fn cur(a: &Anim) -> RectF {
 fn off(r: RectF, dx: f32, dy: f32) -> RectF {
     rf(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy)
 }
+// A coluna já reserva 16 pt em cima e embaixo no Liquid Glass. Metade
+// fica para o botão de fechar e a sombra. Arredonde como no SetWindowPos.
+fn panel_inset(k: f32) -> f32 {
+    ((top() - 8.0).max(0.0) * k).round()
+}
+fn visible_part(r: RectF, view: RectF) -> Option<RectF> {
+    let cut = rf(r.left.max(view.left), r.top.max(view.top), r.right.min(view.right), r.bottom.min(view.bottom));
+    (cut.left < cut.right && cut.top < cut.bottom).then_some(cut)
+}
+#[cfg(test)]
+mod notification_scroll {
+    use super::*;
+
+    #[test]
+    fn clips_both_edges_after_scrolling() {
+        let view = rf(0.0, 8.0, COL_W, 392.0);
+        let card = rf(PAD_L, 16.0, PAD_L + CARD_W, 76.0);
+        let upper = visible_part(off(card, 0.0, -38.0), view).unwrap();
+        assert_eq!((upper.top, upper.bottom), (8.0, 38.0));
+        let lower = visible_part(off(card, 0.0, 350.0), view).unwrap();
+        assert_eq!((lower.top, lower.bottom), (366.0, 392.0));
+        assert!(visible_part(off(card, 0.0, -68.0), view).is_none());
+        assert!(visible_part(off(card, 0.0, 376.0), view).is_none());
+        assert!(visible_part(off(card, COL_W, 0.0), view).is_none());
+    }
+}
 fn view_h() -> f32 {
     let st = n();
     if let Some((_, _, h)) = st.foto {
@@ -2033,19 +2064,22 @@ fn paint() {
         veil_opacity((1.0 - st.slide).clamp(0.0, 1.0));
     }
 }
-unsafe fn paint_on(dc: &ID2D1DeviceContext, _k: f32, vh: f32) {
+unsafe fn paint_on(dc: &ID2D1DeviceContext, k: f32, vh: f32) {
     let st = n();
     let p = colors();
     let dark = ui::dark();
     let Ok(br) = dc.CreateSolidColorBrush(&p.text, None) else { return };
     let (ox, oy) = (PAD_L + st.slide * COL_W, -st.scroll);
     let leo = liquid::leopard();
+    let inset = panel_inset(k) / k;
+    let view = rf(0.0, inset, COL_W, vh - inset);
+    dc.PushAxisAlignedClip(&view, D2D1_ANTIALIAS_MODE_ALIASED);
     let order = st.order.clone();
     for key in &order {
         let Some(a) = st.anim.get_mut(key) else { continue };
         let e = a.el.clone();
         let r = off(cur(a), ox, oy);
-        if r.bottom < -20.0 || r.top > vh + 20.0 {
+        if visible_part(r, view).is_none() {
             continue;
         }
         let mut alpha = a.a.x;
@@ -2188,7 +2222,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, _k: f32, vh: f32) {
         continue_layer(dc, clip, fade);
     }
     // ✕ do cartão sob o mouse, no canto de cima à esquerda (por cima de tudo)
-    if st.hover.starts_with("n:") {
+    if st.hover.starts_with("n:") && st.hits.iter().any(|h| h.key == st.hover) {
         if let Some(a) = st.anim.get(&st.hover) {
             if a.live && a.a.x > 0.5 {
                 let r = off(cur(a), ox, oy);
@@ -2205,6 +2239,13 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, _k: f32, vh: f32) {
             }
         }
     }
+    dc.PopAxisAlignedClip();
+    // Inclui Opções e o botão de fechar. O gesto horizontal usa a mesma lista.
+    st.hits.retain_mut(|h| {
+        let Some(r) = visible_part(h.r, view) else { return false };
+        h.r = r;
+        true
+    });
 }
 unsafe fn continue_layer(dc: &ID2D1DeviceContext, clip: bool, fade: bool) {
     if clip {
@@ -2254,7 +2295,8 @@ fn place() {
         let (w_, h) = ((COL_W * k).round() as i32, 100.max(mi.rcWork.bottom - tp));
         let x = mi.rcMonitor.right - w_;
         let _ = SetWindowPos(st.wnd, HWND_TOPMOST, x, tp, w_, h, SWP_NOACTIVATE);
-        let _ = SetWindowPos(st.back, st.wnd, x, tp, w_, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let inset = panel_inset(k) as i32;
+        let _ = SetWindowPos(st.back, st.wnd, x, tp + inset, w_, h - 2 * inset, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         veil_opacity((1.0 - st.slide).clamp(0.0, 1.0));
         veil_show(mon, &mi, tp, w_, k, st.back);
     }

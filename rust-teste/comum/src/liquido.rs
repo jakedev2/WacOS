@@ -1409,7 +1409,10 @@ pub fn instancia(g: &Vidro, s: f32, o: V2) -> Option<Inst> {
     inst.lente = [refraction * s, depth * s, m.outer_refraction * k * presence * s, m.outer_depth * k * s];
     inst.disp = [m.dispersion, blur * s * presence.sqrt(), lerp(1.0, m.magnify, presence), presence];
     inst.face = [lo, hi, m.saturation, g.light_bend];
-    inst.aro = [(m.rim * lerp(1.0, 0.72, d)).min(1.0), m.rim_width * s.max(1.0), (m.dark_edge + hc).min(0.9), m.light_spill * presence];
+    // vidro_contorno (GitHub #3): a força do aro, como nos outros desenhos do vidro; 100 % = o original. Abaixo disso a linha
+    // escura some junto: sem o aro por cima, ela virava um contorno escuro no modo claro
+    let fio = crate::vidro::contorno();
+    inst.aro = [(m.rim * lerp(1.0, 0.72, d)).min(1.0) * fio, m.rim_width * s.max(1.0), (m.dark_edge * fio.min(1.0) + hc).min(0.9), m.light_spill * presence];
     inst.luz = [m.inner_glow * lerp(1.0, 0.6, d), m.inner_shadow, g.brightness, m.rim_base];
     let oc = px(c.x, c.y);
     inst.pinch = [m.pinch * k * presence * s, m.pinch_width * k * s, oc[0], oc[1]];
@@ -1582,6 +1585,22 @@ mod tests {
         let s2 = v.sombra_que_cabe(rf(-meio, -meio, 200.0 + meio, 100.0 + meio));
         assert!(s2.material.shadow > 0.0 && s2.material.shadow < m.shadow);
         assert!(s2.material.shadow_radius * 2.0 + s2.material.shadow_y.abs() <= meio + 1e-3);
+    }
+
+    #[test]
+    fn contorno_do_vidro_muda_o_aro() {
+        let v = Vidro::new(RectF { left: 0.0, top: 0.0, right: 200.0, bottom: 100.0 }, Corner::Radius(20.0), Material::THICK);
+        let aro = |c: &str| {
+            crate::vidro::set_contorno(c);
+            instancia(&v, 1.0, V2::ZERO).unwrap().aro
+        };
+        let (nada, normal, forte) = (aro("0"), aro("100"), aro("200"));
+        crate::vidro::set_contorno("100");
+        assert_eq!(nada[0], 0.0);
+        assert_eq!(normal[0], Material::THICK.rim.min(1.0)); // 100 % = o desenho original
+        assert_eq!(forte[0], normal[0] * 2.0);
+        assert!(nada[2] < normal[2]); // a linha escura some com o aro
+        assert_eq!(forte[1..], normal[1..]);
     }
 
     #[test]

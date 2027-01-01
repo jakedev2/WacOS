@@ -227,21 +227,38 @@ impl Everything {
     }
 
     pub fn covers(&self, path: &str) -> bool {
-        let Some(Component::Prefix(prefix)) = Path::new(path).components().next() else {
-            return false;
+        self.drive_status(path, SEND_TIMEOUT_MS).unwrap_or(false)
+    }
+
+    // Fixture checks need a definite yes/no. A busy provider must not count
+    // as proof that a drive is unindexed. Keep the short fallback in Finder.
+    #[cfg(test)]
+    pub fn live_drive_status(&self, path: &str) -> Option<bool> {
+        self.drive_status(path, 2_000)
+    }
+
+    fn drive_status(&self, path: &str, timeout_ms: u32) -> Option<bool> {
+        let Component::Prefix(prefix) = Path::new(path).components().next()? else {
+            return None;
         };
         let letter = match prefix.kind() {
             Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter.to_ascii_uppercase(),
-            _ => return false,
+            _ => return None,
         };
-        (b'A'..=b'Z').contains(&letter)
-            && send(
-                self.0,
-                WM_USER,
-                WPARAM(IS_NTFS_DRIVE_INDEXED),
-                LPARAM((letter - b'A') as isize),
-                SEND_TIMEOUT_MS,
-            ) == Some(1)
+        if !letter.is_ascii_uppercase() {
+            return None;
+        }
+        match send(
+            self.0,
+            WM_USER,
+            WPARAM(IS_NTFS_DRIVE_INDEXED),
+            LPARAM((letter - b'A') as isize),
+            timeout_ms,
+        ) {
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            _ => None,
+        }
     }
 
     /// True means the indexed results were exhausted or the consumer has enough results.
@@ -417,6 +434,10 @@ mod tests {
             PostQuitMessage(0);
             return LRESULT(0);
         }
+        if message == WM_USER && w.0 == IS_NTFS_DRIVE_INDEXED {
+            std::thread::sleep(Duration::from_millis(200));
+            return LRESULT(if l.0 == 2 { 1 } else { 0 });
+        }
         if message != WM_COPYDATA {
             return DefWindowProcW(hwnd, message, w, l);
         }
@@ -495,6 +516,12 @@ mod tests {
             });
 
             let window = HWND(receive_hwnd.recv_timeout(Duration::from_secs(5)).unwrap() as _);
+            if matches!(response, Response::SlowEmpty) {
+                let provider = Everything(window);
+                assert_eq!(provider.drive_status(r"C:\Windows", SEND_TIMEOUT_MS), None);
+                assert_eq!(provider.live_drive_status(r"C:\Windows"), Some(true));
+                assert_eq!(provider.live_drive_status(r"D:\sample"), Some(false));
+            }
             let start = Instant::now();
             let complete = Everything(window).search("invoice", &|| true, &mut |_| true);
             unsafe {
@@ -511,7 +538,7 @@ mod tests {
     fn live_everything_search() {
         let system = std::env::var("WINDIR").unwrap();
         let provider = Everything::running().expect("Everything IPC not available");
-        assert!(provider.covers(&system));
+        assert_eq!(provider.live_drive_status(&system), Some(true));
         let query = format!("\"{}\\\" notepad.exe", system.trim_end_matches('\\'));
         let start = Instant::now();
         let mut found = None;

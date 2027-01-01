@@ -691,9 +691,16 @@ fn render_at(p: f32) -> bool {
     else {
         return false;
     };
-    let verts = build_mesh_vertices(p, g.win_w, g.win_h, g.margin, g.ov_left, g.ov_top, |pp, v0, v1| {
+    // Side Dock: the mesh is built as if the Dock were at the bottom, then turned.
+    let lado = genio::lado();
+    let (mw, mh) = lado.medidas(g.win_w, g.win_h);
+    let (ox, oy) = lado.origem(g.ov_left, g.ov_top);
+    let mut verts = build_mesh_vertices(p, mw, mh, g.margin, ox, oy, |pp, v0, v1| {
         genio::strip_at(pp, v0, v1)
     });
+    for v in &mut verts {
+        *v = Vertex { pos: lado.ponto(v.pos), uv: lado.uv(v.uv) };
+    }
     let consts = Consts {
         size: [g.ov_w as f32, g.ov_h as f32],
         // Fade the shadow with the image, only once there is a window
