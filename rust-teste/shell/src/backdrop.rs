@@ -22,7 +22,8 @@ use comum::windows::Win32::System::WinRT::Composition::*;
 use comum::windows::Win32::System::WinRT::Graphics::Direct2D::*;
 use comum::windows::Win32::System::WinRT::*;
 use comum::windows::Win32::UI::HiDpi::GetDpiForWindow;
-use comum::windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use comum::windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use comum::windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SET_WINDOW_POS_FLAGS, SWP_HIDEWINDOW, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WINDOWPOS, WM_NCDESTROY, WM_WINDOWPOSCHANGED};
 use comum::windows::UI::Color;
 use comum::windows::UI::Composition::Desktop::DesktopWindowTarget;
 use comum::windows::UI::Composition::*;
@@ -229,6 +230,8 @@ struct Entry {
     surf_w: i32,
     surf_h: i32,
     last_rect: RECT,
+    /// vidro real: quando o vidro foi redesenhado porque a janela andou (rg::andou)
+    andou_em: f64,
     /// vidro real: a montagem do fundo usada no último desenho (0 = desenhar de novo)
     rg_gen: u64,
     ws_glass_cache: Vec<(GlassCacheKey, ID2D1Bitmap1)>,
@@ -877,10 +880,14 @@ pub fn attach(h: HWND) -> bool {
             surf_w: 0,
             surf_h: 0,
             last_rect: RECT::default(),
+            andou_em: 0.0,
             rg_gen: 0,
             ws_glass_cache: Vec::new(),
         };
         s.entries.insert(h.0 as isize, e);
+        unsafe {
+            let _ = SetWindowSubclass(h, Some(vidro_andou), SUB_ANDOU, 0);
+        }
         if STYLE.get().real && !rg::active() {
             rg::set_active(true); // o ajuste foi lido antes do primeiro vidro existir
         }
@@ -891,8 +898,28 @@ pub fn attach(h: HWND) -> bool {
     }
     r.is_ok()
 }
+const SUB_ANDOU: usize = 0x56_41;
+/// The glass shows what is behind it, so it has to be redrawn when its own window moves. The move hook of the real glass
+/// skips this process (shell::sem_proprio), and a dragged widget only got new glass from the 250 ms safety timer
+unsafe extern "system" fn vidro_andou(h: HWND, m: u32, w: WPARAM, l: LPARAM, id: usize, _: usize) -> LRESULT {
+    if m == WM_NCDESTROY {
+        let _ = RemoveWindowSubclass(h, Some(vidro_andou), id);
+    }
+    let r = DefSubclassProc(h, m, w, l);
+    if m == WM_WINDOWPOSCHANGED && l.0 != 0 && so_andou((*(l.0 as *const WINDOWPOS)).flags) {
+        rg::andou(h);
+    }
+    r
+}
+/// only the position changed: whoever resizes or shows the window draws its glass right after
+fn so_andou(f: SET_WINDOW_POS_FLAGS) -> bool {
+    !f.contains(SWP_NOMOVE) && f.contains(SWP_NOSIZE) && f.0 & (SWP_SHOWWINDOW.0 | SWP_HIDEWINDOW.0) == 0
+}
 /// a janela vai ser destruída: solta o vidro dela
 pub fn detach(h: HWND) {
+    unsafe {
+        let _ = RemoveWindowSubclass(h, Some(vidro_andou), SUB_ANDOU);
+    }
     st().entries.remove(&(h.0 as isize));
 }
 fn entry(h: HWND) -> Option<&'static mut Entry> {
