@@ -32,7 +32,7 @@ pub fn iniciar() {
         // depois da abertura (a rede e o disco ficam para o que o usuário abriu primeiro)
         std::thread::sleep(Duration::from_secs(90));
         for tentativa in 1..=6 {
-            if comum::sf_simbolos::arquivo().is_some() {
+            if comum::sf_simbolos::arquivo_variavel().is_some() {
                 if tentativa > 1 {
                     log!("sf-simbolos: SF-Pro.ttf chegou; os símbolos trocam agora");
                     comum::sf_simbolos::recarregar();
@@ -70,7 +70,7 @@ pub fn iniciar() {
                 }
                 Err(e) => log!("sf-simbolos: não abriu o PowerShell ({e})"),
             }
-            if comum::sf_simbolos::arquivo().is_some() {
+            if comum::sf_simbolos::arquivo_variavel().is_some() {
                 log!("sf-simbolos: SF-Pro.ttf baixada em {}; os símbolos trocam agora", pasta.display());
                 comum::sf_simbolos::recarregar();
                 return;

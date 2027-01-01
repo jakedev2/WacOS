@@ -61,21 +61,56 @@ fn log(s: &str) {
 pub fn pasta_baixada() -> PathBuf {
     PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("WacOS").join("apple")
 }
-/// a SF-Pro.ttf do PC: instalada no Windows (para todos ou só para o usuário) ou baixada pelo Shell
-pub fn arquivo() -> Option<PathBuf> {
+/// as pastas onde uma fonte da Apple pode estar: instalada no Windows (para todos ou só para o usuário) ou baixada
+fn pastas() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Ok(w) = std::env::var("WINDIR") {
+        v.push(PathBuf::from(w).join("Fonts"));
+    }
+    if let Ok(l) = std::env::var("LOCALAPPDATA") {
+        v.push(PathBuf::from(l).join("Microsoft").join("Windows").join("Fonts"));
+    }
+    v.push(pasta_baixada());
+    v
+}
+/// a fonte `nome` nas `pastas`, com os símbolos dentro (as SF Pro antigas, sem eles, têm menos de 1 MB)
+fn achar(pastas: &[PathBuf], nome: &str) -> Option<PathBuf> {
+    pastas.iter().map(|d| d.join(nome)).find(|p| std::fs::metadata(p).map(|m| m.len() > 1_000_000).unwrap_or(false))
+}
+/// A SF-Pro.ttf (a variável, com todos os pesos) do PC. É ela que o Shell baixa quando falta
+pub fn arquivo_variavel() -> Option<PathBuf> {
     // WACOS_SEM_SF=1: como num PC sem a fonte (para comparar e testar a reserva)
     if std::env::var("WACOS_SEM_SF").is_ok_and(|v| v == "1") {
         return None;
     }
-    let mut v = Vec::new();
-    if let Ok(w) = std::env::var("WINDIR") {
-        v.push(PathBuf::from(w).join("Fonts").join("SF-Pro.ttf"));
+    achar(&pastas(), VARIAVEL)
+}
+const VARIAVEL: &str = "SF-Pro.ttf";
+/// as SF Pro de um peso só: também trazem os SF Symbols, um arquivo por peso
+const FIXAS: &[&str] = &["SF-Pro-Text-Regular.otf", "SF-Pro-Display-Regular.otf"];
+fn escolher(pastas: &[PathBuf]) -> Option<PathBuf> {
+    achar(pastas, VARIAVEL).or_else(|| FIXAS.iter().find_map(|n| achar(pastas, n)))
+}
+/// A fonte dos símbolos: a SF-Pro.ttf ou, sem ela, uma SF Pro de peso fixo. Antes só valia a variável: com as .otf no
+/// PC e sem a .ttf, a maçã da barra de menus e os outros símbolos saíam no desenho próprio (issue #1717)
+pub fn arquivo() -> Option<PathBuf> {
+    if std::env::var("WACOS_SEM_SF").is_ok_and(|v| v == "1") {
+        return None;
     }
-    if let Ok(l) = std::env::var("LOCALAPPDATA") {
-        v.push(PathBuf::from(l).join("Microsoft").join("Windows").join("Fonts").join("SF-Pro.ttf"));
-    }
-    v.push(pasta_baixada().join("SF-Pro.ttf"));
-    v.into_iter().find(|p| std::fs::metadata(p).map(|m| m.len() > 1_000_000).unwrap_or(false))
+    escolher(&pastas())
+}
+/// o arquivo irmão da fonte fixa `arq` no peso pedido ("SF-Pro-Text-Bold.otf"); None na variável ou no próprio Regular
+fn irma_do_peso(arq: &Path, wght: f32) -> Option<PathBuf> {
+    let nome = arq.file_name()?.to_str()?;
+    let base = nome.strip_suffix("-Regular.otf")?;
+    let peso = match wght {
+        w if w < 455.0 => return None,
+        w if w < 550.0 => "Medium",
+        w if w < 645.0 => "Semibold",
+        _ => "Bold",
+    };
+    let p = arq.with_file_name(format!("{base}-{peso}.otf"));
+    p.is_file().then_some(p)
 }
 
 /// começa a montar a tabela (numa thread; o cache deixa isso instantâneo depois da primeira vez)
@@ -127,7 +162,7 @@ fn arquivo_cache() -> PathBuf {
 
 fn montar() {
     let Some(arq) = arquivo() else {
-        log("SF-Pro.ttf não está no PC; ficam os desenhos próprios do WacOS");
+        log("nenhuma SF Pro com os símbolos no PC; ficam os desenhos próprios do WacOS");
         *MAPA.lock().unwrap() = None;
         GERACAO.fetch_add(1, Ordering::SeqCst);
         return;
@@ -163,8 +198,17 @@ fn montar() {
 fn fabrica_dw() -> Option<IDWriteFactory6> {
     unsafe { DWriteCreateFactory::<IDWriteFactory6>(DWRITE_FACTORY_TYPE_SHARED).ok() }
 }
-/// a SF Pro no peso `wght` (instância do eixo wght da fonte variável)
+/// a SF Pro no peso `wght`: a instância do eixo wght da fonte variável ou, na de peso fixo, o arquivo desse peso. Os
+/// números dos glifos saem do Regular: um arquivo irmão com outra quantidade de glifos (outra versão) não serve
 unsafe fn face(arq: &Path, wght: f32) -> Option<IDWriteFontFace> {
+    if let Some(irma) = irma_do_peso(arq, wght) {
+        if let (Some(r), Some(i)) = (face_do_arquivo(arq, wght), face_do_arquivo(&irma, wght)) {
+            return Some(if r.GetGlyphCount() == i.GetGlyphCount() { i } else { r });
+        }
+    }
+    face_do_arquivo(arq, wght)
+}
+unsafe fn face_do_arquivo(arq: &Path, wght: f32) -> Option<IDWriteFontFace> {
     let f = fabrica_dw()?;
     let w = crate::wz(&arq.to_string_lossy());
     let file = f.CreateFontFileReference(crate::pc(&w), None).ok()?;
@@ -718,4 +762,65 @@ unsafe fn contorno_f(f: &ID2D1Factory, nome: &str, wght: f32) -> Option<(ID2D1Pa
     });
     let s = s.as_ref()?;
     Some((s.geo.clone(), s.caixa))
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    fn pasta_de_teste(nome: &str, arqs: &[(&str, usize)]) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("wacos-sf-{nome}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for (a, tam) in arqs {
+            std::fs::write(d.join(a), vec![0u8; *tam]).unwrap();
+        }
+        d
+    }
+
+    /// a variável vence; sem ela vale a de peso fixo; uma SF Pro antiga (pequena, sem os símbolos) não serve
+    #[test]
+    fn escolhe_a_sf_pro() {
+        const MB2: usize = 2_000_000;
+        let d = pasta_de_teste("escolhe", &[("SF-Pro-Text-Regular.otf", MB2), ("SF-Pro-Display-Regular.otf", MB2)]);
+        let p = [d.clone()];
+        assert_eq!(escolher(&p), Some(d.join("SF-Pro-Text-Regular.otf")));
+        std::fs::write(d.join("SF-Pro.ttf"), vec![0u8; MB2]).unwrap();
+        assert_eq!(escolher(&p), Some(d.join("SF-Pro.ttf")));
+        let velha = pasta_de_teste("velha", &[("SF-Pro-Text-Regular.otf", 300_000)]);
+        assert_eq!(escolher(&[velha.clone()]), None);
+        let _ = std::fs::remove_dir_all(d);
+        let _ = std::fs::remove_dir_all(velha);
+    }
+
+    #[test]
+    fn irma_do_peso_fixo() {
+        let d = pasta_de_teste("irma", &[("SF-Pro-Text-Regular.otf", 1), ("SF-Pro-Text-Bold.otf", 1)]);
+        let reg = d.join("SF-Pro-Text-Regular.otf");
+        assert_eq!(irma_do_peso(&reg, REGULAR), None);
+        assert_eq!(irma_do_peso(&reg, BOLD), Some(d.join("SF-Pro-Text-Bold.otf")));
+        assert_eq!(irma_do_peso(&reg, MEDIUM), None); // o arquivo não está lá: fica o Regular
+        assert_eq!(irma_do_peso(&d.join("SF-Pro.ttf"), BOLD), None);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Com uma SF Pro de peso fixo no PC (sem ela, não testa nada): os símbolos saem dela, com a maçã certa, e cada
+    /// peso desenha o mesmo glifo (issue #1717)
+    #[test]
+    fn simbolos_da_sf_pro_fixa() {
+        let Some(arq) = FIXAS.iter().find_map(|n| achar(&pastas(), n)) else { return };
+        unsafe {
+            let m = comparar(&arq).unwrap();
+            println!("{} símbolos em {}", m.len(), arq.display());
+            let g = *m.get("apple.logo").expect("a maçã");
+            let fab: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None).unwrap();
+            for w in [REGULAR, MEDIUM, SEMIBOLD, BOLD] {
+                let geo = contorno(&fab, &face(&arq, w).unwrap(), g).unwrap();
+                let b = geo.GetBounds(None).unwrap();
+                let asp = (b.right - b.left) / (b.bottom - b.top);
+                assert!((asp - 0.814).abs() < 0.02, "peso {w}: {asp}");
+            }
+            assert!(m.len() > IMPRESSOES.len() / 2, "só {} de {}", m.len(), IMPRESSOES.len());
+        }
+    }
 }
