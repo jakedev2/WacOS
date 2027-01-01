@@ -2138,6 +2138,9 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 if y < TITLE_H {
                     for k in 0..3 {
                         if (x - semaforo::luz_x(k as i32, client().0, 19.0, 23.0)).abs() <= 9.0 && (y - TITLE_H / 2.0).abs() <= 9.0 {
+                            if !comum::elastico::segurar(h, k as i32) {
+                                return LRESULT(0);
+                            }
                             match k {
                                 0 => {
                                     let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));

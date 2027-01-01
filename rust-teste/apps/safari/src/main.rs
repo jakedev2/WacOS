@@ -3035,6 +3035,15 @@ fn clique(x: f32, y: f32, direito: bool, duplo: bool) {
         return;
     };
     let h = a().hwnd;
+    let luz = match ac {
+        Acao::Fechar => 0,
+        Acao::Minimizar => 1,
+        Acao::Ampliar => 2,
+        _ => -1,
+    };
+    if luz >= 0 && !comum::elastico::segurar(h, luz) {
+        return;
+    }
     unsafe {
         match ac {
             Acao::Fechar => {

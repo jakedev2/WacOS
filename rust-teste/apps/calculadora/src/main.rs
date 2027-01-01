@@ -3373,6 +3373,9 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                         invalidate();
                     }
                     Tg::Light => {
+                        if !comum::elastico::segurar(h, tg.idx) {
+                            return LRESULT(0);
+                        }
                         if tg.idx == 0 {
                             post(h, WM_CLOSE, 0, 0);
                         } else if tg.idx == 1 {

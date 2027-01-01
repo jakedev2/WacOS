@@ -15,8 +15,8 @@ use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, VK_LBUTTON};
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, IsWindow, KillTimer, SetTimer, WindowFromPoint, SM_SWAPBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_LBUTTON};
+use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, IsWindow, KillTimer, PostMessageW, PostQuitMessage, SetTimer, TranslateMessage, WindowFromPoint, MSG, SM_SWAPBUTTON, WM_LBUTTONUP, WM_MOUSEMOVE};
 
 use crate::liquido::{self, rubber_band, v2, Spring, Spring2d, Tuning, V2};
 use crate::{col, Ponto};
@@ -37,14 +37,11 @@ pub struct Gota {
     /// where the pointer is, from the centre
     em: V2,
 }
-/// what to do with the drawing this frame
+/// what to do with the drawing this frame: the button stays upright, only its width, height and place change
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Forma {
     pub desloca: V2,
-    /// the direction of the pull (unit vector)
-    pub eixo: V2,
-    pub ao_longo: f32,
-    pub de_lado: f32,
+    pub escala: V2,
     pub luz: f32,
 }
 impl Gota {
@@ -67,23 +64,24 @@ impl Gota {
     }
     pub fn forma(&self, r: f32) -> Forma {
         let p = self.puxa.value();
-        let l = p.length();
-        let eixo = if l > 1e-3 { p * (1.0 / l) } else { v2(1.0, 0.0) };
-        // log stretch: along the pull, and half of it back across
-        let e = ESTICA_MAX * (1.0 - (-l / (r * 1.1)).exp());
+        // log stretch of each side by itself: along the pull, and half of it back across
+        let e = |d: f32| ESTICA_MAX * (1.0 - (-d.abs() / (r * 1.1)).exp());
+        let (ex, ey) = (e(p.x), e(p.y));
+        // the side away from the pointer stays almost where it was: that is where the drop is held
+        let anda = |d: f32, e: f32| d.signum() * r * (e.exp() - 1.0) * 0.8 + d * 0.18;
         let incha = 1.0 + 0.14 * self.incha.value;
-        // the far side stays almost where it was: the drop is pulled by one side
-        let anda = r * (e.exp() - 1.0) * 0.8 + l * 0.18;
-        Forma { desloca: eixo * anda, eixo, ao_longo: e.exp() * incha, de_lado: (-0.5 * e).exp() * incha, luz: self.luz.value.clamp(0.0, 1.0) }
+        Forma {
+            desloca: v2(anda(p.x, ex), anda(p.y, ey)),
+            escala: v2((ex - 0.5 * ey).exp(), (ey - 0.5 * ex).exp()) * incha,
+            luz: self.luz.value.clamp(0.0, 1.0),
+        }
     }
 }
 impl Forma {
     /// the transform around the centre `c`
     pub fn matriz(&self, c: V2) -> Matrix3x2 {
-        let (u, a, b) = (self.eixo, self.ao_longo, self.de_lado);
-        // b·I + (a − b)·u·uᵀ
-        let (m11, m12, m22) = (b + (a - b) * u.x * u.x, (a - b) * u.x * u.y, b + (a - b) * u.y * u.y);
-        Matrix3x2 { M11: m11, M12: m12, M21: m12, M22: m22, M31: c.x + self.desloca.x - c.x * m11 - c.y * m12, M32: c.y + self.desloca.y - c.x * m12 - c.y * m22 }
+        let s = self.escala;
+        Matrix3x2 { M11: s.x, M12: 0.0, M21: 0.0, M22: s.y, M31: c.x + self.desloca.x - c.x * s.x, M32: c.y + self.desloca.y - c.y * s.y }
     }
 }
 
@@ -205,7 +203,7 @@ pub fn puxar_com(rt: &ID2D1RenderTarget, h: HWND, k: i32, c: Ponto, r: f32, liga
     });
     if let Some(mut f) = forma {
         if parado {
-            (f.desloca, f.ao_longo, f.de_lado) = (V2::ZERO, 1.0, 1.0);
+            (f.desloca, f.escala) = (V2::ZERO, V2::splat(1.0));
         }
         p.luz = f.luz;
         p.antes = Some(m);
@@ -229,6 +227,50 @@ impl Drop for Puxada<'_> {
                 }
             }
             self.rt.SetTransform(&antes);
+        }
+    }
+}
+/// For the apps that act as soon as a window button is pressed: with the experimental glass on, holds the press (the
+/// button stretches meanwhile) until the mouse is let go, as on the Mac. True = let go over the button: do it.
+pub fn segurar(h: HWND, k: i32) -> bool {
+    let baixo = unsafe { GetKeyState(if GetSystemMetrics(SM_SWAPBUTTON) != 0 { 2 } else { VK_LBUTTON.0 as i32 }) < 0 };
+    // not a press of the mouse (a key, a menu): nothing to wait for
+    if !liquido::apple() || !baixo {
+        return true;
+    }
+    let achou = ESTADO.with(|e| e.borrow().botoes.iter().find(|b| b.h == h.0 as isize && b.k == k).map(|b| (b.c, b.r)));
+    let Some((c, r)) = achou else { return true };
+    unsafe {
+        SetCapture(h);
+        let _ = InvalidateRect(h, None, false);
+        let mut m = MSG::default();
+        loop {
+            match GetMessageW(&mut m, None, 0, 0).0 {
+                0 => {
+                    PostQuitMessage(m.wParam.0 as i32);
+                    return false;
+                }
+                -1 => return false,
+                _ => {}
+            }
+            match m.message {
+                // the app would start a drag or change what is under the pointer
+                WM_MOUSEMOVE if m.hwnd == h => {}
+                WM_LBUTTONUP => {
+                    let _ = ReleaseCapture();
+                    let _ = InvalidateRect(h, None, false);
+                    // the app still gets the end of its click, after this
+                    let _ = PostMessageW(h, WM_LBUTTONUP, m.wParam, m.lParam);
+                    return (no_cliente(h, m.pt) - c).length() <= r * 1.5;
+                }
+                _ => {
+                    let _ = TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+            }
+            if !IsWindow(h).as_bool() || GetCapture() != h {
+                return false;
+            }
         }
     }
 }
@@ -288,12 +330,12 @@ mod testes {
             g.passo(Some(v2(40.0, 0.0)), v2(40.0, 0.0), 7.0, 1.0 / 120.0);
         }
         let f = g.forma(7.0);
-        assert!(f.ao_longo > 1.3 && f.ao_longo < 1.75, "{f:?}");
-        assert!(f.de_lado < f.ao_longo * 0.75, "{f:?}");
+        assert!(f.escala.x > 1.3 && f.escala.x < 1.75, "{f:?}");
+        assert!(f.escala.y < f.escala.x * 0.75, "{f:?}");
         // it follows the pointer, but does not leave with it
         assert!(f.desloca.x > 2.0 && f.desloca.x < 7.0 && f.desloca.y.abs() < 0.01, "{f:?}");
         // the far side stays near its place
-        let longe = f.desloca.x - 7.0 * f.ao_longo;
+        let longe = f.desloca.x - 7.0 * f.escala.x;
         assert!((-9.5..-4.0).contains(&longe), "{longe}");
     }
     #[test]
@@ -311,18 +353,24 @@ mod testes {
         solta(&mut g, 600);
         assert!(!g.passo(None, V2::ZERO, 7.0, 1.0 / 120.0));
         let f = g.forma(7.0);
-        assert!((f.ao_longo - 1.0).abs() < 0.01 && f.desloca.length() < 0.05, "{f:?}");
+        assert!((f.escala.x - 1.0).abs() < 0.01 && (f.escala.y - 1.0).abs() < 0.01 && f.desloca.length() < 0.05, "{f:?}");
     }
+    /// pulled any way, the button never turns: a horizontal line in it stays horizontal
     #[test]
-    fn a_matriz_gira_para_o_eixo() {
-        let f = Forma { desloca: v2(3.0, 4.0), eixo: v2(0.6, 0.8), ao_longo: 1.5, de_lado: 0.8, luz: 0.0 };
-        let m = f.matriz(v2(20.0, 10.0));
-        let leva = |x: f32, y: f32| v2(x * m.M11 + y * m.M21 + m.M31, x * m.M12 + y * m.M22 + m.M32);
-        let c = leva(20.0, 10.0);
-        assert!((c.x - 23.0).abs() < 1e-3 && (c.y - 14.0).abs() < 1e-3);
-        let p = leva(20.6, 10.8) - c; // one unit along the axis
-        assert!((p.length() - 1.5).abs() < 1e-3);
-        let q = leva(19.2, 10.6) - c; // one unit across
-        assert!((q.length() - 0.8).abs() < 1e-3);
+    fn nunca_gira() {
+        for a in 0..24 {
+            let d = a as f32 * std::f32::consts::TAU / 24.0;
+            let p = v2(d.cos(), d.sin()) * 25.0;
+            let mut g = Gota::default();
+            for _ in 0..120 {
+                g.passo(Some(p), p, 7.0, 1.0 / 120.0);
+            }
+            let f = g.forma(7.0);
+            let m = f.matriz(v2(20.0, 10.0));
+            assert_eq!((m.M12, m.M21), (0.0, 0.0));
+            // the centre goes towards the pointer and the far side stays near its place
+            assert!(f.desloca.x * d.cos() + f.desloca.y * d.sin() > 1.5, "{a}: {f:?}");
+            assert!((20.0 * m.M11 + m.M31 - 20.0 - f.desloca.x).abs() < 1e-3 && (10.0 * m.M22 + m.M32 - 10.0 - f.desloca.y).abs() < 1e-3);
+        }
     }
 }

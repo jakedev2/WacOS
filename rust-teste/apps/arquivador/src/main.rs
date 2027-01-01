@@ -1042,6 +1042,15 @@ fn choose(action: Action) {
         dialogs::choose(action);
         return;
     }
+    let luz = match action {
+        Action::Close => 0,
+        Action::Minimize => 1,
+        Action::Zoom => 2,
+        _ => -1,
+    };
+    if luz >= 0 && !comum::elastico::segurar(ui::wnd(), luz) {
+        return;
+    }
     unsafe {
         match action {
             Action::Close => {

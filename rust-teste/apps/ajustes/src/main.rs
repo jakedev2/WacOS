@@ -3550,6 +3550,7 @@ fn render_leopard(rt: &ID2D1RenderTarget) {
             }
             continue;
         }
+        let _puxa = comum::elastico::puxar(rt, a().hwnd, k as i32, p, 7.0);
         unsafe {
             fill_ellipse(&c, p, 7.0, if a().win_active || a().hover_lights { on[k] } else { col(0.75, 0.75, 0.75, 1.0) });
             semaforo::gloss(rt, p, 7.0, &br);
@@ -4158,7 +4159,11 @@ fn click(p: Ponto) {
     let hw = a().hwnd;
     match h.kind {
         H::Light => unsafe {
-            match h.a {
+            let k = h.a;
+            if !comum::elastico::segurar(hw, k) {
+                return;
+            }
+            match k {
                 0 => {
                     let _ = PostMessageW(hw, WM_CLOSE, WPARAM(0), LPARAM(0));
                 }

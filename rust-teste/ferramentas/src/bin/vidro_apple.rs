@@ -182,7 +182,7 @@ fn main() -> Result<()> {
         let t = Tela::nova(400, 400)?;
         let mut pior = 0.0f32;
         // (slider; light: transmittance, chroma; dark: transmittance small and large, lift, chroma)
-        for (pos, lt, lk, dp, dg, dl, dk) in [(0.0f32, 0.592f32, 1.17f32, 0.597f32, 0.447f32, 1.0f32, 1.02f32), (0.5, 0.468, 0.982, 0.596, 0.346, 1.58, 0.955), (1.0, 0.286, 0.751, 0.295, 0.195, 1.13, 0.572)] {
+        for (pos, lt, lk, dp, dg, dl, dk) in [(0.0f32, 0.592f32, 1.17f32, 0.597f32, 0.447f32, 1.0f32, 1.02f32), (0.25, 0.530, 1.076, 0.5965, 0.3965, 1.29, 0.9875), (0.5, 0.468, 0.982, 0.596, 0.346, 1.58, 0.955), (1.0, 0.286, 0.751, 0.295, 0.195, 1.13, 0.572)] {
         liquido::forcar_apple(Some(true), Some(pos));
         for escuro in [0.0f32, 1.0] {
             for c in [[0.0f32, 0.0, 0.0], [1.0, 1.0, 1.0], [0.5, 0.5, 0.5], [0.2, 0.5, 0.8], [0.7, 0.45, 0.3]] {
@@ -196,7 +196,7 @@ fn main() -> Result<()> {
                 let saiu = [px[i + 2] as f32, px[i + 1] as f32, px[i] as f32];
                 let b = c.map(|v| (v * 255.0).round() / 255.0);
                 let yy = 0.2126 * b[0] + 0.7152 * b[1] + 0.0722 * b[2];
-                let (e, tt, lift, k) = if escuro < 0.5 { ((1.0 - lt) * 0.99, lt, 0.13, lk) } else { (32.0 / 255.0, dp + (dg - dp) * liquido::smoothstep(75.0, 105.0, 90.0), dl, dk) };
+                let (e, tt, lift, k) = if pos == 0.0 { (0.126, 0.954, 0.0, 1.057) } else if escuro < 0.5 { ((1.0 - lt) * 0.99, lt, 0.13, lk) } else { (32.0 / 255.0, dp + (dg - dp) * liquido::smoothstep(75.0, 105.0, 90.0), dl, dk) };
                 let quer = b.map(|v| ((e + tt * (yy + lift * yy * (1.0 - yy)) + k * (v - yy)).clamp(0.0, 1.0)) * 255.0);
                 let dif = (0..3).map(|j| (saiu[j] - quer[j]).abs()).fold(0.0, f32::max);
                 pior = pior.max(dif);
@@ -204,23 +204,25 @@ fn main() -> Result<()> {
             }
         }
         }
-        liquido::forcar_apple(Some(true), Some(0.0));
         println!("face: worst difference {pior:.1}/255");
         // the blur: a black/white edge under a large glass; the distance between 16 % and 84 % of the step is 2 sigma
+        for (pos, lift, pede) in [(0.0f32, 0.0f32, 0.35f32), (0.25, 0.13, 1.6 * 4.0 * 0.25f32.exp())] {
+        liquido::forcar_apple(Some(true), Some(pos));
         let t = Tela::nova(1200, 1000)?;
         t.dc.BeginDraw();
         t.dc.Clear(Some(&col(0.0, 0.0, 0.0, 1.0)));
         t.dc.FillRectangle(&rf(300.0, 0.0, 600.0, 500.0), &t.dc.CreateSolidColorBrush(&col(1.0, 1.0, 1.0, 1.0), None)?);
-        let g = Vidro::new(rf(50.0, 50.0, 550.0, 450.0), Corner::Radius(24.0), Material::THICK).darkness(1.0);
+        let g = Vidro::new(rf(50.0, 50.0, 550.0, 450.0), Corner::Radius(24.0), Material::THICK).darkness(0.0);
         comum::liquido_gpu::desenhar(&t.dc, &g, comum::liquido_gpu::Fundo::Alvo, 0);
         t.dc.EndDraw(None, None)?;
         let px = t.ler()?;
         let linha: Vec<f32> = (400..800).map(|x| px[(500 * 1200 + x) * 4] as f32).collect();
         let (lo, hi) = (linha[0], linha[399]);
-        // undo the face's lift (1.0 in the dark): L = Y + Y (1 - Y) = 1 - (1 - Y)^2
-        let y: Vec<f32> = linha.iter().map(|v| 1.0 - (1.0 - ((v - lo) / (hi - lo)).clamp(0.0, 1.0)).sqrt()).collect();
+        // undo the face's lift: L = Y + a Y (1 - Y)
+        let y: Vec<f32> = linha.iter().map(|v| ((v - lo) / (hi - lo)).clamp(0.0, 1.0)).map(|l| if lift == 0.0 { l } else { (1.0 + lift - ((1.0 + lift) * (1.0 + lift) - 4.0 * lift * l).sqrt()) / (2.0 * lift) }).collect();
         let passa = |k: f32| y.iter().position(|v| *v >= k).unwrap_or(0) as f32;
-        println!("blur: sigma {:.1} px measured, {:.1} px asked for", (passa(0.841) - passa(0.159)) / 2.0, 1.6 * 4.0 * S);
+        println!("blur at {pos}: sigma {:.1} px measured, {:.1} px asked for", (passa(0.841) - passa(0.159)) / 2.0, pede * S);
+        }
     }
     Ok(())
 }

@@ -3053,6 +3053,9 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 for k in 0..3 {
                     let c = light_center(k);
                     if (p.x - c.x).abs() <= 8.0 && (p.y - c.y).abs() <= 8.0 {
+                        if !comum::elastico::segurar(h, k) {
+                            return LRESULT(0);
+                        }
                         match k {
                             0 => {
                                 let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
