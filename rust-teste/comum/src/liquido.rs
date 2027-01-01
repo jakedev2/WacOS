@@ -1488,7 +1488,8 @@ fn receita(inst: &mut Inst, m: &Material, d: f32, lado: f32, solid: f32, presenc
     let frost = posicao_apple();
     // Apple keeps some frost at the Clear end of its slider; here the last quarter of the way fades to the blur and the
     // face of its clear variant, so that all the way to Clear is clear (the bending stays the one of regular glass)
-    let solto = claro.max(1.0 - smoothstep(0.0, 0.25, frost));
+    // (with "Reduce transparency" the glass is solid at any place of the slider)
+    let solto = claro.max(1.0 - smoothstep(0.0, 0.25, frost)) * (1.0 - solid);
     let (altura, desvio) = if lente {
         ((8.0f32).min(meia * 0.5), (34.5f32).min(meia))
     } else {
@@ -1504,16 +1505,17 @@ fn receita(inst: &mut Inst, m: &Material, d: f32, lado: f32, solid: f32, presenc
     let regular = base * cresce;
     let sigma = if lente { 0.0 } else { lerp(regular, 0.35, solto) + 12.0 * solid };
     inst.disp[1] = SIGMA_PARA_RAIO * sigma * s * presence.sqrt();
-    // the face: light glass is a near-white wash, dark glass a constant 32/255 that gets denser with size
-    let grande = smoothstep(75.0, 105.0, lado);
+    // The face. Light glass is a near-white wash that gets denser towards Tinted. Apple's regular dark glass gets darker
+    // on that way; dark glass here has the face of Apple's clear variant at any place of the slider, which "only blurs"
+    // there (asked for by a user: more blur, not darker)
     let t_claro = deslizador(frost, 0.592, 0.468, 0.286);
-    let t_escuro = deslizador(frost, lerp(0.597, 0.447, grande), lerp(0.596, 0.346, grande), lerp(0.295, 0.195, grande));
     let limpa = if lente { (0.0, 1.0) } else { (0.126, 0.954) };
     let fosco = 1.0 - 0.9 * solid;
-    let t = lerp(lerp(t_claro * fosco, t_escuro * fosco, d), limpa.1, solto);
-    let e = lerp(lerp((1.0 - t_claro * fosco) * 0.99, 32.0 / 255.0, d), limpa.0, solto);
-    let lift = lerp(lerp(0.13, deslizador(frost, 1.0, 1.58, 1.13), d), 0.0, solto);
-    let croma = lerp(lerp(deslizador(frost, 1.17, 0.982, 0.751), deslizador(frost, 1.02, 0.955, 0.572), d), if lente { 1.0 } else { 1.057 }, solto);
+    let limpo = solto.max(d);
+    let t = lerp(t_claro, limpa.1, limpo) * fosco;
+    let e = lerp((1.0 - t_claro * fosco) * 0.99, limpa.0, limpo);
+    let lift = lerp(0.13, 0.0, limpo);
+    let croma = lerp(deslizador(frost, 1.17, 0.982, 0.751), if lente { 1.0 } else { 1.057 }, limpo) * fosco;
     inst.maca = [1.0, lente as u32 as f32, lift, croma];
     let hc = if aumentar_contraste() { 0.4 } else { 0.0 };
     inst.cara = [e, t, (lerp(lerp(0.43, 0.88, d), 0.36, claro) + hc).min(1.0), lerp(lerp(0.77, 1.0, d), 1.0, claro) * (1.0 - hc)];

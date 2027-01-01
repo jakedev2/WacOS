@@ -181,8 +181,8 @@ fn main() -> Result<()> {
         // the face over solid colours against the published formula, in the middle of a 90 pt glass
         let t = Tela::nova(400, 400)?;
         let mut pior = 0.0f32;
-        // (slider; light: transmittance, chroma; dark: transmittance small and large, lift, chroma)
-        for (pos, lt, lk, dp, dg, dl, dk) in [(0.0f32, 0.592f32, 1.17f32, 0.597f32, 0.447f32, 1.0f32, 1.02f32), (0.25, 0.530, 1.076, 0.5965, 0.3965, 1.29, 0.9875), (0.5, 0.468, 0.982, 0.596, 0.346, 1.58, 0.955), (1.0, 0.286, 0.751, 0.295, 0.195, 1.13, 0.572)] {
+        // (slider; light: transmittance, chroma); dark glass is Apple's clear face at any place of the slider
+        for (pos, lt, lk) in [(0.0f32, 0.592f32, 1.17f32), (0.25, 0.530, 1.076), (0.5, 0.468, 0.982), (1.0, 0.286, 0.751)] {
         liquido::forcar_apple(Some(true), Some(pos));
         for escuro in [0.0f32, 1.0] {
             for c in [[0.0f32, 0.0, 0.0], [1.0, 1.0, 1.0], [0.5, 0.5, 0.5], [0.2, 0.5, 0.8], [0.7, 0.45, 0.3]] {
@@ -196,7 +196,7 @@ fn main() -> Result<()> {
                 let saiu = [px[i + 2] as f32, px[i + 1] as f32, px[i] as f32];
                 let b = c.map(|v| (v * 255.0).round() / 255.0);
                 let yy = 0.2126 * b[0] + 0.7152 * b[1] + 0.0722 * b[2];
-                let (e, tt, lift, k) = if pos == 0.0 { (0.126, 0.954, 0.0, 1.057) } else if escuro < 0.5 { ((1.0 - lt) * 0.99, lt, 0.13, lk) } else { (32.0 / 255.0, dp + (dg - dp) * liquido::smoothstep(75.0, 105.0, 90.0), dl, dk) };
+                let (e, tt, lift, k) = if pos == 0.0 || escuro > 0.5 { (0.126, 0.954, 0.0, 1.057) } else { ((1.0 - lt) * 0.99, lt, 0.13, lk) };
                 let quer = b.map(|v| ((e + tt * (yy + lift * yy * (1.0 - yy)) + k * (v - yy)).clamp(0.0, 1.0)) * 255.0);
                 let dif = (0..3).map(|j| (saiu[j] - quer[j]).abs()).fold(0.0, f32::max);
                 pior = pior.max(dif);
