@@ -83,7 +83,7 @@ $bin = Join-Path $dist 'bin'
 New-Item -ItemType Directory -Force $bin | Out-Null
 # fora da release (-Unica): o WacOSTroca (não há outra edição para trocar) e os apps que ainda não estão prontos.
 # O Safari voltou ao pacote em 18/12/2026 (pronto para a build 72, pedido do usuário); a janela de teste dos controles fica fora.
-$foraDaRelease = @('WacOSTroca.exe', 'WacOSKitGallery.exe', 'WacOSControlesTeste.exe', 'WacOSLiquidoTeste.exe')
+$foraDaRelease = @('WacOSTroca.exe', 'WacOSKitGallery.exe', 'WacOSControlesTeste.exe', 'WacOSLiquidoTeste.exe', 'WacOSVidroApple.exe')
 # -SemSafari (19/12/2026): a build 72 sai sem o Safari (o usuário ainda não liberou); a instalação do PC continua com ele.
 if ($SemSafari) { $foraDaRelease += 'WacOSSafari.exe' }
 Get-ChildItem $t64 -Filter 'WacOS*.exe' | Where-Object { -not ($Unica -and $foraDaRelease -contains $_.Name) } | Copy-Item -Destination $bin -Force
